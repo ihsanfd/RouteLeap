@@ -91,13 +91,31 @@ def probe_apps(*, endpoint, address, direct, destination, port):
         check("outside", None, uid, False)
         check("sibling in routed slice", sibling, uid, True)
         counters(False)
+        check("selected without sibling", scope, uid, True)
+        isolated = counters(True)
+        print("Individual application packets:", isolated, flush=True)
+        if isolated["udp_tx"] != 1 or isolated["udp_rx"] != 1:
+            # Synthetic namespaces only. Classify additional packets by port
+            # and interface, without recording any payload.
+            group_id = group + "/" + scope.name
+            for hook, test in (("tx", "udp dport"), ("rx", "udp sport")):
+                for test_port in (port, 51820):
+                    apps._nft(f'add rule {routes.table} rlobs_{hook} {test} {test_port} '
+                              f'socket cgroupv2 level 2 "{group_id}" counter\n')
+            check("selected control", scope, uid, True)
+            for hook in ("tx","rx"):
+                print(apps._run(["/usr/sbin/nft", "-n", "list", "chain",
+                                 *routes.table.split(), "rlobs_" + hook]), flush=True)
+            print("Control application packets:", counters(True), flush=True)
+            raise AssertionError("Unexpected number of packets in the single-app control")
         with ThreadPoolExecutor(max_workers=2) as pool:
             simultaneous = pool.submit(check, "sibling during observation", sibling, uid, True)
             check("selected", scope, uid, True)
             simultaneous.result()
         measured = counters(True)
-        if measured["udp_tx"] != 1 or measured["udp_rx"] != 1:
-            raise AssertionError("Simultaneous app contaminated selected UDP counters")
+        print("Cumulative packets after concurrent launches:", measured, flush=True)
+        if measured["udp_tx"] != 2 or measured["udp_rx"] != 2:
+            raise AssertionError("Unexpected UDP packet count during concurrent launches")
         # Leave the observer unpolled for a full minute. Check the kernel
         # expiry independently before the helper gets a chance to clean up.
         time.sleep(max(0, started + 61.5 - time.monotonic()))
