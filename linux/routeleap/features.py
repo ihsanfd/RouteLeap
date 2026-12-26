@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Coordinate per-user discovery, application selection and explicit site repair."""
+import concurrent.futures
+import time
+from .appwatch import validate_app_rules
+from .filters import Filters, protected, public_name
+from .discovery import Discovery, valid_scopes
+from . import doctor
+
+
+class Features:
+    def __init__(self, engine, options, send):
+        if not isinstance(options, dict):
+            raise ValueError("Invalid session options.")
+        self.engine, self.send, self.net = engine, send, engine.net
+        self.filters = Filters(options.get("ads", False), options.get("trackers", False),
+                               options.get("custom", ""))
+        self.discovery = Discovery(engine, self.filters)
+        self.dns = None
+        self.checks = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.job = None
+        self.next_app = 0
+        self.configured = False
+        self.app_rules = validate_app_rules(options.get("app_rules", []))
+        self.apps_changed = False
+        self.startup = options.get("check_tunnel") is True
+        self.verified = None
+        self.expires = 0
+
+    def start(self, options):
+        self.configure(self.engine.rules, options.get("scopes", []), options.get("learning", False))
+        cached = options.get("cached", [])
+        if not isinstance(cached, list) or len(cached) > 128:
+            raise ValueError("Invalid saved sites.")
+        for host in cached:
+            if not public_name(host):
+                raise ValueError("Invalid saved site.")
+            self.discovery.queue(host, (), 60, cached=True)
+        if self.startup:
+            self.request("www.cloudflare.com", True)
+
+    def configure(self, rules, scopes, learning, reset=False):
+        valid_scopes(scopes, rules)
+        if learning or scopes or self.filters.entries or self.filters.builtins:
+            if self.dns is None:
+                from .dnsproxy import DNSProxy
+                proxy = DNSProxy(self.net.uid)
+                proxy.filters = self.filters
+                proxy.start()
+                self.dns = proxy
+        elif self.dns:
+            self.dns.close()
+            self.dns = None
+        if self.dns:
+            self.dns.drain()
+        if self.job:
+            self.job[2].cancel()
+            self.job = None
+        self.engine.extra = []
+        self.discovery.configure(rules, scopes, learning, reset)
+        # Already covered manual subdomains survive learning resets.
+        self.discovery.last_apply = 0
+        self.discovery.tick()
+
+    def request(self, host, tunnel_only=False):
+        if self.job:
+            self.send("info", message="Wait for the active diagnostic to finish.")
+            return
+        if (not public_name(host) or protected(host) or self.filters.blocked(host) or
+                self.discovery.names.get(host) == "direct"):
+            self.send("report", host=host if public_name(host) else "", direct="excluded",
+                      tunnel="skipped", proof=False, repaired=False)
+            return
+        self.job = (host, tunnel_only, self.checks.submit(doctor.check, host, self.net, tunnel_only))
+
+    def _report(self):
+        host, tunnel_only, job = self.job
+        self.job = None
+        try:
+            report = job.result()
+        except (ValueError, OSError):
+            report = dict(direct="unknown", tunnel="unknown", proof=False)
+        if tunnel_only:
+            self.verified = report["tunnel"] == "ok"
+            self.expires = time.monotonic() + 180
+        elif report["proof"] and host not in self.discovery.names:
+            # A diagnostic result alone is not a route. Resolve again and repeat
+            # verified TLS under the normal shared-IP and exclusion policy.
+            self.discovery.records.pop(host, None)
+            self.discovery.queue(host, (), 60, cached=True)
+            self.job = (host, None, job)
+            return False
+        repaired = bool(not tunnel_only and report["proof"] and
+                        any(i["target"] == host and i["result"] == "tunnel" for i in self.engine.items))
+        self.send("report", host=host, repaired=repaired, **report)
+        return True
+
+    def tick(self):
+        changed = False
+        now = time.monotonic()
+        if self.net.app_started and now >= self.next_app:
+            apps = self.net.apps
+            old = apps.app_status
+            if not self.configured:
+                apps.set_rules(self.app_rules)
+                self.configured = True
+            elif self.app_rules:
+                apps.refresh()
+            changed = old != apps.app_status
+            self.next_app = now + 1
+        if self.dns and not self.dns.status()["active"]:
+            raise RuntimeError("DNS observer stopped. Returning to the original configuration.")
+        changed |= self.discovery.tick(self.dns.drain() if self.dns else ())
+        if self.job and self.job[2].done() and not self.engine.pending:
+            host, kind, job = self.job
+            if kind is None:
+                if host in self.discovery.pending or self.discovery.dirty:
+                    return changed
+                # Second step, after a verified repair decision has been applied.
+                self.job = None
+                repaired = any(i["target"] == host and i["result"] == "tunnel" for i in self.engine.items)
+                self.send("report", host=host, repaired=repaired, **job.result())
+                return True
+            changed |= self._report()
+        return changed
+
+    def status(self):
+        return dict(dns=self.dns.status() if self.dns else {}, held=self.discovery.held,
+                    learning=self.discovery.enabled, checking=bool(self.job),
+                    verified=self.verified if time.monotonic() < self.expires else None,
+                    applications=self.net.apps.app_status if self.net.app_started else [])
+
+    def close(self):
+        self.checks.shutdown(wait=False, cancel_futures=True)
+        self.discovery.close()
+        if self.dns:
+            self.dns.close()

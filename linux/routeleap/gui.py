@@ -11,7 +11,8 @@ from pathlib import Path
 
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
-from . import updates
+from . import vault, preferences
+from . import updates, update_ui
 
 MODES = ('tunnel', 'direct', 'auto')
 MAX_RULES = 64
@@ -71,9 +72,14 @@ def read_config(path):
     with os.fdopen(fd, 'r', encoding='utf-8') as stream:
         info = os.fstat(stream.fileno())
         if (info.st_uid != os.getuid() or info.st_mode & 0o077 or
-                not stat.S_ISREG(info.st_mode) or info.st_size > 262144):
+                not stat.S_ISREG(info.st_mode) or info.st_size > vault.LIMIT):
             raise PermissionError()
         d = json.load(stream)
+    slot = None
+    if isinstance(d, dict) and 'format' in d:
+        d, slot = vault.open_data(d)
+    elif not isinstance(d, dict) or set(d) - {'language','profile','apps','app_mode','rules','game'}:
+        raise ValueError("Invalid legacy preferences")
     if (not isinstance(d, dict) or d.get('language') not in ('tr', 'en') or
             not isinstance(d.get('app_mode'), bool) or
             not isinstance(d.get('game', False), bool) or
@@ -95,7 +101,8 @@ def read_config(path):
             raise ValueError()
         seen.add(row['target'])
     d.setdefault('game', False)
-    return {k: d[k] for k in ('language', 'profile', 'apps', 'app_mode', 'rules', 'game')}
+    return dict({k: d[k] for k in ('language', 'profile', 'apps', 'app_mode', 'rules', 'game')},
+                **preferences.validate(d), _vault=slot)
 
 
 def write_config(path, data):
@@ -103,9 +110,9 @@ def write_config(path, data):
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.panel-')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(data, stream, ensure_ascii=True)
-            if stream.tell() > 262144:
-                raise ValueError()
+            slot = data.get('_vault') or vault.create()
+            stream.write(vault.seal({k: v for k, v in data.items() if k != '_vault'}, slot))
+            data['_vault'] = slot
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -267,7 +274,7 @@ class Panel(W.QWidget):
             self.config = read_config(self.path)
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             self.readonly = not isinstance(exc, FileNotFoundError)
-            self.config = dict(profile='', rules=[], apps=[], app_mode=False, game=False,
+            self.config = dict(**preferences.defaults(), _vault=None, profile='', rules=[], apps=[], app_mode=False, game=False,
                                language='tr' if C.QLocale.system().name().startswith('tr') else 'en')
         self.status = {'state': 'offline'}
         self.setObjectName('window')
@@ -282,8 +289,17 @@ class Panel(W.QWidget):
         logo.setPixmap(self.windowIcon().pixmap(34, 34))
         self.lang = button(self.switch_language)
         self.release_reply = None
+        self.upgrading = self.automatic = False
+        self.release_timer = C.QTimer(self)
+        self.release_timer.timeout.connect(self.scheduled_release)
+        self.auto_check = W.QCheckBox()
+        self.auto_check.setChecked(self.config.get('auto_check') is True)
+        self.auto_check.clicked.connect(self.change_checks)
+        if self.auto_check.isChecked():
+            self.release_timer.start(10000)
         self.check_updates = button(self.check_release)
-        row(layout, logo, label('title', 'RouteLeap'), label('tag', 'Linux Preview 0.1.0'), None, self.check_updates, self.lang)
+        row(layout, logo, label('title', 'RouteLeap'), label('tag', 'Linux Preview 0.1.0'), None,
+            self.auto_check, self.check_updates, self.lang)
 
         hero = W.QFrame()
         hero.setObjectName('hero')
@@ -383,7 +399,7 @@ class Panel(W.QWidget):
         self.hint()
         self.timer = C.QTimer(self)
         self.timer.timeout.connect(self.poll)
-        self.timer.start(300)
+        self.timer.start(160)
 
     def page(self):
         page = W.QWidget()
@@ -403,6 +419,9 @@ class Panel(W.QWidget):
         t = self.t
         self.lang.setText(t('Türkçe', 'English'))
         self.update_caption()
+        self.auto_check.setText(t('Check every 12 h', '12 saatte bir denetle'))
+        self.auto_check.setToolTip(t('Check GitHub while RouteLeap is running. Installation requires confirmation.',
+                                     'RouteLeap açıkken GitHub denetlenir. Kurulum için onay gerekir.'))
         self.check_updates.setToolTip(t('Check public Linux releases on GitHub. No automatic downloads.',
                                         'GitHub’da yayımlanan Linux sürümlerini kontrol et. Otomatik indirme yapılmaz.'))
         for i, name in enumerate((t('Sites', 'Siteler'), t('Applications', 'Uygulamalar'),
@@ -452,8 +471,8 @@ class Panel(W.QWidget):
         self.message.setObjectName('small')
         self.message.setStyleSheet('color:#4c6861;font-size:13px')
         text = self.t('Choose a WireGuard .conf file to begin.', 'Başlamak için bir WireGuard .conf dosyası seçin.')
-        if self.config['profile']:
-            text = self.t('IPv4 only. Rules and paths are saved locally.', 'Yalnızca IPv4. Kurallar ve dosya yolları yerel olarak saklanır.')
+        if self.config['profile'] or self.config['active'] >= 0:
+            text = self.t('IPv4 only. Settings are protected by your desktop keyring.', 'Yalnızca IPv4. Ayarları masaüstü anahtarlığınız korur.')
             if self.tray:
                 text += self.t(' Close to hide in the tray.', ' Kapatınca sistem tepsisine gizlenir.')
         if self.readonly:
@@ -471,11 +490,27 @@ class Panel(W.QWidget):
         self.history.clear()
         self.hint()
 
+    def ensure_vault(self):
+        if self.readonly:
+            return False
+        try:
+            if not self.config.get('_vault'):
+                self.config['_vault'] = vault.create()
+            vault._existing(self.config['_vault'])
+            return True
+        except (vault.Locked, ValueError):
+            self.log(self.t('Unlock the desktop keyring first.', 'Önce masaüstü anahtarlığının kilidini açın.'), True)
+            return False
+
     def save(self, **change):
         new = dict(self.config, **change)
         if not self.readonly:
             try:
                 write_config(self.path, new)
+            except vault.Locked:
+                self.log(self.t('Desktop keyring unavailable. Unlock it before saving.',
+                                'Masaüstü anahtarlığına erişilemiyor. Kaydetmeden önce kilidini açın.'), True)
+                return False
             except (OSError, ValueError):
                 self.log(self.t('Could not save preferences. No changes applied.', 'Tercihler kaydedilemedi. Değişiklik uygulanmadı.'), True)
                 return False
@@ -494,41 +529,71 @@ class Panel(W.QWidget):
         self.check_updates.setText(self.t('Checking…', 'Kontrol ediliyor…') if checking
                                    else self.t('Check for updates', 'Güncellemeleri denetle'))
 
-    def check_release(self):
-        if self.release_reply is None:
-            self.release_reply = updates.start(self, self.release_result)
-            self.update_caption()
+    def change_checks(self, enabled):
+        if not self.save(auto_check=enabled):
+            self.auto_check.setChecked(not enabled)
+        elif enabled:
+            self.scheduled_release()
+        else:
+            self.release_timer.stop()
+            if self.automatic and self.release_reply is not None:
+                self.release_reply.abort()
+
+    def scheduled_release(self):
+        if self.closed or not self.auto_check.isChecked():
+            return
+        self.release_timer.start(60000)
+        if updates.due(self.config, C.QDateTime.currentSecsSinceEpoch()):
+            self.check_release(True)
+
+    def check_release(self, automatic=False):
+        if self.release_reply is not None or self.closed or self.upgrading:
+            return
+        if self.auto_check.isChecked() and not self.save(last_check=C.QDateTime.currentSecsSinceEpoch()):
+            self.release_timer.stop()
+            return
+        self.automatic = automatic
+        self.release_reply = updates.start(self, self.release_result)
+        self.update_caption()
 
     def release_result(self, success, tag):
         self.release_reply = None
         if self.closed:
             return
         self.update_caption()
+        if self.automatic:
+            if self.auto_check.isChecked() and success and tag:
+                message = self.t('Linux update available', 'Linux güncellemesi var') + ' · ' + tag
+                self.log(message)
+                if self.tray:
+                    self.tray.showMessage('RouteLeap', message)
+            return
         if not success:
             self.log(self.t('Could not check Linux releases on GitHub. Try again later.',
                             'GitHub’daki Linux sürümleri kontrol edilemedi. Daha sonra tekrar deneyin.'), True)
         elif not tag:
             self.log(self.t('No newer Linux release found.', 'Daha yeni bir Linux sürümü bulunamadı.'))
         else:
-            url = updates.page(tag)
             title = self.t('Linux update available', 'Linux güncellemesi var')
             self.log(title + ' · ' + tag)
-            answer = W.QMessageBox.question(
-                self, title, self.t('Open the release page in your browser?',
-                                    'Sürüm sayfası tarayıcıda açılsın mı?') + '\n\n' + url,
-                W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No)
-            if answer == W.QMessageBox.Yes and not G.QDesktopServices.openUrl(C.QUrl(url)):
-                self.log(self.t('Could not open the browser.', 'Tarayıcı açılamadı.'), True)
+            update_ui.prompt(self, tag)
 
     def select_profile(self):
         file, _ = W.QFileDialog.getOpenFileName(self, self.choose.text(), '', 'WireGuard (*.conf)')
         if file and file.isprintable() and file.startswith('/'):
-            self.save(profile=file)
+            self.save(profile=file, active=-1)
 
     def toggle(self):
         if self.status['state'] == 'offline':
-            if not self.config['profile']:
+            if not self.config['profile'] and self.config['active'] == -1:
                 self.select_profile()
+                return
+            try:
+                self.session.options = preferences.options(self.config)
+                idx = self.config['active']
+                self.session.managed = self.config['slots'][idx]['text'] if idx >= 0 else None
+            except ValueError as exc:
+                self.log(str(exc), True)
                 return
             if self.call(self.session.connect, self.config['profile'], self.config['rules'], self.config['app_mode'], self.config['game']):
                 self.status = {'state': 'connecting'}
@@ -726,12 +791,14 @@ class Panel(W.QWidget):
         t, s = self.t, self.status
         state = s['state']
         self.state.setText(self.name(state))
-        self.connect_button.setEnabled(bool(self.config['profile']) and state != 'disconnecting')
+        self.connect_button.setEnabled(bool(self.config['profile'] or self.config['active'] >= 0) and state != 'disconnecting')
         self.connect_button.setText({'ready': t('Disconnect', 'Bağlantıyı kes'),
                                      'connecting': t('Cancel', 'İptal'),
                                      'disconnecting': self.name('disconnecting')}.get(
                                       state, t('Connect', 'Bağlan')))
         path = self.config['profile']
+        if self.config['active'] >= 0:
+            path = self.config['slots'][self.config['active']]['name']
         self.profile.setText(Path(path).name if path else t('WireGuard • .conf', 'WireGuard • .conf'))
         self.profile.setToolTip(path.replace('&', '&amp;').replace('<', '&lt;'))
         values = (t('Observed', 'Gözlendi') if s.get('handshake') else t('Waiting', 'Bekleniyor'),
@@ -754,6 +821,7 @@ class Panel(W.QWidget):
     def poll(self):
         try:
             events = self.session.poll()
+            self.timer.setInterval(2 if getattr(self.session, 'outgoing', None) else 160)
         except Exception as exc:
             self.log(str(exc), True)
             return
@@ -778,17 +846,23 @@ class Panel(W.QWidget):
             self.restore()
 
     def quit(self):
+        if self.upgrading:
+            return
         self.quitting = True
         self.close()
         W.QApplication.quit()
 
     def closeEvent(self, event):
+        if self.upgrading:
+            event.ignore()
+            return
         if not self.quitting and self.tray is not None and W.QSystemTrayIcon.isSystemTrayAvailable():
             event.ignore()
             self.hide()
             return
         if not self.closed:
             self.closed = True
+            self.release_timer.stop()
             self.timer.stop()
             if self.release_reply is not None:
                 self.release_reply.abort()

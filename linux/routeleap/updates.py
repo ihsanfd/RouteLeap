@@ -1,26 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Manual, read-only release discovery. The panel never retrieves assets."""
+"""Read-only GitHub release discovery. Installation requires a separate confirmation."""
 import json
-import re
 
 from PyQt5 import QtCore as C, QtNetwork as N
 
-from . import __version__
+from .upgrade import CURRENT, version
 
 API = 'https://api.github.com/repos/ihsanfd/RouteLeap/releases?per_page=100'
 RELEASES = 'https://github.com/ihsanfd/RouteLeap/releases/tag/'
-CURRENT = 'linux-v' + __version__
 MAX_BYTES = 2 * 1024 * 1024
-_NUMBER = r'(0|[1-9][0-9]{0,8})'
-_TAG = re.compile(r'linux-v' + r'\.'.join([_NUMBER] * 3) + r'(?:-preview\.([1-9][0-9]{0,8}))?')
+INTERVAL = 12 * 3600
 
 
-def version(tag):
-    match = _TAG.fullmatch(tag) if isinstance(tag, str) else None
-    if not match:
-        raise ValueError('Invalid Linux tag')
-    major, minor, patch, preview = match.groups()
-    return int(major), int(minor), int(patch), preview is None, int(preview or 0)
+def due(config, now):
+    last = config.get('last_check', 0)
+    return (config.get('auto_check') is True and type(last) is int and
+            (not last or last > now or now - last >= INTERVAL))
 
 
 def page(tag):

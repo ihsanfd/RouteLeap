@@ -34,13 +34,16 @@ class Session:
         self.approved = self.closing = False
         self.launched = []
         self.observed = None
+        self.scopes = {}
+        self.options = {}
+        self.managed = None
         self.reported = False
 
     def _enqueue(self, obj):
         if not self.child or self.closing:
             raise ValueError("No active session.")
         message = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-        if len(message) + len(self.outgoing) > 180000:
+        if len(message) + len(self.outgoing) > 9 * 1024 * 1024:
             raise ValueError("Session busy. Retry after the pending change.")
         self.outgoing += message
 
@@ -50,7 +53,10 @@ class Session:
         if game and apps_enabled:
             raise ValueError("Game mode and whole-app routing cannot run together.")
         validate(rules)
-        profile = read_profile(profile_path)
+        profile = self.managed if self.managed else read_profile(profile_path)
+        self.managed = None
+        parse_profile(profile)
+        self.scopes = {}
         if apps_enabled:
             apps.prepare_slice()
         self.child = subprocess.Popen(
@@ -61,11 +67,32 @@ class Session:
         os.set_blocking(self.child.stdin.fileno(), False)
         self.approved = self.closing = self.reported = self.active_apps = False
         self.outgoing = self.incoming = b""
-        self._enqueue(dict(op="connect", profile=profile, rules=rules, apps=apps_enabled, game=game))
+        payload = dict(op="connect", profile=profile, rules=rules, apps=apps_enabled, game=game)
+        if self.options:
+            payload["options"] = self.options
+        try:
+            self._enqueue(payload)
+        except Exception:
+            self.disconnect()
+            raise
 
     def update(self, rules):
         validate(rules)
-        self._enqueue(dict(op="update", rules=rules))
+        self._enqueue(dict(op="update", rules=rules, scopes=self.options.get("scopes", []),
+                           learning=self.options.get("learning", False)))
+
+    def watch(self, rules):
+        self._enqueue(dict(op="apps", rules=rules))
+        self.options["app_rules"] = rules
+
+    def repair(self, host):
+        self._enqueue(dict(op="repair", host=host))
+
+    def cancel_check(self):
+        self._enqueue(dict(op="cancel_check"))
+
+    def check_tunnel(self):
+        self._enqueue(dict(op="check_tunnel"))
 
     def diagnose(self):
         self._enqueue(dict(op="diagnose"))
@@ -76,12 +103,22 @@ class Session:
     def launch(self, executable_path):
         if not self.active_apps or self.closing:
             raise ValueError("Enable app routing and reconnect first.")
-        process = apps.launch(executable_path)
+        name = os.path.basename(executable_path)
+        direct = any(rule["mode"] == "direct" and
+                     (rule["path"] == executable_path or rule["match"] == "name"
+                      and os.path.basename(rule["path"]) == name)
+                     for rule in self.options.get("app_rules", []))
+        process = apps.launch(executable_path, "direct") if direct else apps.launch(executable_path)
         process.routeleap_path = executable_path
         self.launched.append(process)
 
     def observe(self, executable_path):
         if self.active_apps and not self.closing:
+            if self.scopes.get(executable_path):
+                token = self.scopes[executable_path]
+                self._enqueue(dict(op="observe", scope=token))
+                self.observed = (token, executable_path)
+                return
             for process in reversed(self.launched):
                 if process.routeleap_path == executable_path and process.poll() is None:
                     # Only the launch identifier crosses the privilege boundary.
@@ -129,6 +166,8 @@ class Session:
                     continue
                 if event.get("event") == "status":
                     self.active_apps = event.get("apps", False)
+                    self.scopes = {rule["path"]: row["scope"] for rule, row in zip(
+                        self.options.get("app_rules", []), event.get("applications", [])) if row.get("scope")}
                     sample = event.pop("observation", None)
                     if sample and self.observed and sample.pop("scope", None) == self.observed[0]:
                         event["observation"] = dict(sample, executable=self.observed[1])
@@ -145,6 +184,8 @@ class Session:
             self.outgoing = self.incoming = b""
             self.active_apps = False
             self.observed = None
+            self.scopes = {}
+            self.options = {}
             events.append(dict(event="status", state="offline"))
         elif self.outgoing and self.approved:
             try:

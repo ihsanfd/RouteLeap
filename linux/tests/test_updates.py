@@ -116,3 +116,14 @@ class NetworkTest(unittest.TestCase):
                     reply.finished.emit()
                 self.assertFalse(timer.isActive())
                 callback.assert_called_once_with(*expected)
+
+
+class ScheduleTest(unittest.TestCase):
+    def test_opt_in_twelve_hours(self):
+        now = 100000
+        for invalid in (None, 'yes', 1, False):
+            self.assertFalse(updates.due(dict(auto_check=invalid), now))
+        self.assertTrue(updates.due(dict(auto_check=True), now))
+        self.assertTrue(updates.due(dict(auto_check=True, last_check=now - 43200), now))
+        self.assertFalse(updates.due(dict(auto_check=True, last_check=now - 43199), now))
+        self.assertTrue(updates.due(dict(auto_check=True, last_check=now + 12), now))

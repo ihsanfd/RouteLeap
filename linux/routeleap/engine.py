@@ -114,6 +114,9 @@ class Decisions:
     def __init__(self, net):
         self.net = net
         self.rules = []
+        self.rows = []
+        self.extra = []
+        self.reset = False
         self.items = []
         self.learned = 0
         self.next_refresh = 0
@@ -170,19 +173,31 @@ class Decisions:
             rows.append((rule, observed))
         self.abort()
         self.next_refresh = time.monotonic() + REFRESH
+        self.rows = rows
+        self.publish()
+        return True
+
+    def publish(self):
+        rows = self.rows + self.extra
         results = verdicts(rows)
         manual, auto, exceptions = set(), set(), set()
         learned = 0
         items = []
-        for (rule, observations), result in zip(rows, results):
+        for idx, ((rule, observations), result) in enumerate(zip(rows, results)):
+            dynamic = idx >= len(self.rows)
             if result == "tunnel":
                 if rule["mode"] == "auto":
                     auto.update(observations)
                     learned += 1
                 else:
                     manual.update(observations)
-            else:
+            elif not dynamic:
                 exceptions.update(observations)
+            if dynamic:
+                if result in ("tunnel", "conflict"):
+                    items.append(dict(target=rule["target"], result=result,
+                                      source="learned" if rule["mode"] == "auto" else "scope"))
+                continue
             if self.reset and rule["mode"] == "auto":
                 result = "pending"
             items.append({"target": rule["target"], "result": result})

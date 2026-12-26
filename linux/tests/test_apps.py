@@ -18,6 +18,9 @@ class TestApps(unittest.TestCase):
         self.group = cgroup / apps._cgroup(1000)
         self.group.mkdir(parents=True)
         (self.group / "cgroup.procs").touch()
+        direct = self.group.parent / "routeleapdirect.slice"
+        direct.mkdir()
+        (direct / "cgroup.procs").touch()
         for item in (patch.object(apps, "_CGROUP", cgroup),
                      patch.object(apps, "_nft"),
                      patch.object(apps, "_local_networks", return_value={"8.8.8.0/24"})):
@@ -88,7 +91,8 @@ class TestApps(unittest.TestCase):
         with patch.object(subprocess, "run") as run:
             apps.prepare_slice()
             self.assertEqual(run.call_args.args[0],
-                             ["/usr/bin/systemctl", "--user", "start", "routeleap.slice"])
+                             ["/usr/bin/systemctl", "--user", "start", "routeleap.slice",
+                              "routeleapdirect.slice"])
         with patch.object(subprocess, "Popen") as popen:
             with self.assertRaises(ValueError):
                 apps.launch("relative")

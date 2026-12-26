@@ -45,6 +45,7 @@ class Network:
         self.lock = self.index = self.apps = None
         self.app_started = False
         self.routes = set()
+        self.next_check = 0
         self.rules = []
 
     def _claim(self):
@@ -119,6 +120,7 @@ class Network:
             else:
                 self.apps.start(exceptions)
                 self.app_started = True
+        additions = wanted - self.routes
         for addr in sorted(self.routes - wanted):
             ip("route", "del", "table", SITES, addr + "/32", "dev", IFACE)
             self.routes.remove(addr)
@@ -127,7 +129,11 @@ class Network:
             self.routes.add(addr)
         # Other higher-priority routing policies may win. Never report a path
         # solely because an entry exists in one table.
-        for addr in sorted(wanted):
+        now = time.monotonic()
+        validate = wanted if now >= self.next_check else additions
+        if now >= self.next_check:
+            self.next_check = now + 45
+        for addr in sorted(validate):
             ports = ("ipproto", "tcp", "dport", "443") if self.game else ()
             route = json.loads(ip("-j", "route", "get", addr, "uid", str(self.uid), *ports))
             if not route or route[0].get("dev") != IFACE:

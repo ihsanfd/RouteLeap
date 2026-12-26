@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Optional cgroup/nft test, called by integration.py inside its isolated client."""
-import importlib.util
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import secrets
+import select
+import shutil
+import tempfile
 import subprocess
 import sys
 import time
@@ -41,17 +44,21 @@ def probe_apps(*, endpoint, address, direct, destination, port):
     if os.geteuid() != 0 or os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net"):
         raise RuntimeError("Only run the app probe in the integration network namespace")
     base = Path("/usr/lib/routeleap")
-    module = base / "routeleap/apps.py"
-    if not module.is_file():
-        module = base / "apps.py"
-    spec = importlib.util.spec_from_file_location("installed_rl_apps", module)
-    apps = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(apps)
+    sys.path.insert(0, str(base))
+    try:
+        from routeleap import apps
+    finally:
+        sys.path.pop(0)
     uid = 65534
     wg_port = int(subprocess.check_output(["wg", "show", "rlwg0", "listen-port"], timeout=5))
     routes = apps.AppRoutes(uid, endpoint, address, wg_port)
     group = "routeleap-test-" + secrets.token_hex(10) + ".slice"
-    parent = Path("/sys/fs/cgroup") / group
+    home = Path("/sys/fs/cgroup") / group
+    parent = home / "routeleap.slice"
+    direct_parent = home / "routeleapdirect.slice"
+    apps_parent = home / "app.slice"
+    direct_child = direct_parent / ("rldirect-" + secrets.token_hex(16) + ".scope")
+    selected, other = (apps_parent / ("app-" + name + ".scope") for name in ("first", "second"))
     scope = parent / ("rlapp-" + secrets.token_hex(16) + ".scope")
     sibling = parent / ("rlapp-" + secrets.token_hex(16) + ".scope")
 
@@ -132,11 +139,11 @@ def probe_apps(*, endpoint, address, direct, destination, port):
               "real 60s kernel expiry without polling and cancellation", flush=True)
 
     baseline = objects()
-    parent.mkdir()
+    home.mkdir()
     try:
-        scope.mkdir()
-        sibling.mkdir()
-        with patch.object(apps, "_cgroup", return_value=group):
+        for folder in (parent, direct_parent, apps_parent, scope, sibling, direct_child, selected, other):
+            folder.mkdir()
+        with patch.object(apps, "_cgroup", return_value=group + "/routeleap.slice"):
             try:
                 routes.start()
                 observe()
@@ -145,6 +152,7 @@ def probe_apps(*, endpoint, address, direct, destination, port):
                 check("exclusion", scope, uid, False)
                 routes.exclude(set())
                 check("restored", scope, uid, True)
+                _test_auto(routes, selected, other, destination, port, direct, address, check, direct_child)
                 routes.observe(scope.name)  # Closing while observing must clean up too.
             finally:
                 routes.close()
@@ -152,7 +160,137 @@ def probe_apps(*, endpoint, address, direct, destination, port):
             if objects() != baseline:
                 raise AssertionError("App cleanup changed the original nft ruleset")
     finally:
-        for directory in (sibling, scope, parent):
+        for directory in (other, selected, direct_child, sibling, scope,
+                          apps_parent, direct_parent, parent, home):
             if directory.exists():
                 directory.rmdir()
     print("PASS: TCP/UDP app cgroup, UID, exclusions, restore and cleanup", flush=True)
+
+
+# Two private executable copies allow testing same-name/different-path processes
+# without relying on any real installed desktop application. They run the same
+# isolated TCP/UDP client as above under the unprivileged test account.
+_WATCH = """
+import json, socket, sys
+dest, port = sys.argv[1:]
+print("ready", flush=True)
+for line in sys.stdin:
+    token = line.strip()
+""" + "\n".join("    " + line for line in _CHILD[_CHILD.index("port = int"):].splitlines())
+
+
+@contextmanager
+def _fixture(exe, scope, uid, destination, port):
+    def prepare():
+        # This is the fixture launcher, not the app discovery implementation.
+        (scope / "cgroup.procs").write_text(str(os.getpid()))
+        os.setgroups([])
+        os.setgid(uid)
+        os.setuid(uid)
+
+    with subprocess.Popen([exe, "-I", "-u", "-c", _WATCH, destination, str(port)],
+                          preexec_fn=prepare, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          cwd="/", text=True) as child:
+        try:
+            def read():
+                if not select.select([child.stdout], [], [], 11)[0]:
+                    raise AssertionError("Application traffic timed out")
+                return child.stdout.readline().rstrip()
+
+            if read() != "ready":
+                raise AssertionError("Could not start test application")
+
+            def check(ip, interface):
+                message = secrets.token_hex(12) + "\n"
+                child.stdin.write(message)
+                child.stdin.flush()
+                if json.loads(read()) != [[ip, message], [ip, interface, message]]:
+                    raise AssertionError("Unexpected automatic application route")
+                if (scope / "cgroup.procs").read_text().split().count(str(child.pid)) != 1:
+                    raise AssertionError("App was moved out of its original scope")
+
+            yield check
+        finally:
+            child.stdin.close()
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+
+
+def _test_auto(routes, selected, other, destination, port, direct, address, check, direct_child):
+    uid = routes.uid
+
+    def expect(rows, count, state="matched"):
+        if len(rows) != 1 or rows[0]["state"] != state or rows[0]["count"] != count:
+            raise AssertionError("Unexpected discovery state: " + repr(rows))
+        return rows[0]["scope"]
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        root.chmod(0o711)
+        name = "rlfixture-" + secrets.token_hex(8)
+        first, second = root / name, root / "second" / name
+        second.parent.mkdir(mode=0o755)
+        second.parent.chmod(0o711)
+        for exe in (first, second):
+            shutil.copyfile(sys.executable, exe)
+            exe.chmod(0o755)
+        path = dict(path=str(first), match="path", mode="tunnel")
+        by_name = dict(path, match="name")
+        bypass = dict(path, mode="direct")
+        with _fixture(first, selected, uid, destination, port) as one:
+            one(direct, "rlpeer")
+            token = expect(routes.set_rules([path]), 1)
+            routes.observe(token)
+            one(address, "rlwgpeer")
+            with _fixture(second, other, uid, destination, port) as two:
+                expect(routes.refresh(), 1)
+                two(direct, "rlpeer")
+                report = routes.read_observation()
+                if report["udp_rx"] != 1 or report["udp_tx"] != 1:
+                    raise AssertionError("Discovery observation included a non-selected executable")
+                routes.stop_observation()
+                expect(routes.set_rules([by_name]), 2)
+                two(address, "rlwgpeer")
+                # Direct beats a conflicting all-name rule for the selected path only.
+                a, b = routes.set_rules([by_name, bypass])
+                if a["state"] != "conflict" or a["count"] != 1 or b["count"] != 1:
+                    raise AssertionError("Direct app exception lost priority")
+                one(direct, "rlpeer")
+                two(address, "rlwgpeer")
+                # Give this synthetic user the same site-routing policy as the
+                # active helper, below the helper's two existing fwmark rules.
+                rule = ["pref", "16574", "to", destination + "/32", "uidrange",
+                        f"{uid}-{uid}", "lookup", "48932"]
+
+                def policy(op):
+                    subprocess.run(["/usr/sbin/ip", "-4", "rule", op, *rule],
+                                   check=True, timeout=5)
+
+                policy("add")
+                try:
+                    expect(routes.set_rules([bypass]), 1)
+                    two(address, "rlwgpeer")
+                    one(direct, "rlpeer")
+                    check("direct panel versus site", direct_child, uid, False)
+                    routes.set_rules([])
+                    one(address, "rlwgpeer")
+                finally:
+                    policy("del")
+            expect(routes.set_rules([path]), 1)
+            with _fixture(second, selected, uid, destination, port):
+                expect(routes.refresh(), 0, "shared")
+                one(direct, "rlpeer")
+            expect(routes.refresh(), 1)
+            one(address, "rlwgpeer")
+        expect(routes.refresh(), 0, "waiting")
+        with _fixture(first, other, uid, destination, port) as new:
+            expect(routes.refresh(), 1)
+            new(address, "rlwgpeer")
+            routes.set_rules([])
+            new(direct, "rlpeer")
+    print("PASS: existing and new app paths, same-name executables, direct over site, "
+          "shared-scope refusal, selected counters, unchanged cgroups", flush=True)

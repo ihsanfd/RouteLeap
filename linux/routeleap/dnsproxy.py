@@ -1,0 +1,334 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Optional per-user DNS view of the systemd-resolved IPv4 stubs.
+
+No changes to resolver settings. Loopback ports are translated statelessly in
+OUTPUT: a cached UDP tuple must not continue pointing at a dead proxy after a
+crash. A short nft element lease expires even if this process is stopped.
+"""
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import math
+import os
+from pathlib import Path
+import pwd
+import secrets
+import selectors
+import socket
+import subprocess
+import threading
+import time
+
+import dns.exception
+import dns.flags
+import dns.message
+import dns.opcode
+import dns.rcode
+import dns.rdataclass
+import dns.rdatatype
+
+from .filters import Filters, protected, public_name
+
+_STUBS = ("127.0.0.53", "127.0.0.54")
+_LEASE = 9
+_WORKERS = 16
+_MAX_OBS = 256
+
+
+def _stubs(uid):
+    """Don't install a redirect without a trusted, separate upstream on both transports."""
+    trusted = {0}
+    try:
+        trusted.add(pwd.getpwnam("systemd-resolve").pw_uid)
+    except KeyError:
+        pass
+    addresses = set(_STUBS)
+    for proto, state in (("tcp", "0A"), ("udp", "07")):
+        found = set()
+        with Path("/proc/net/" + proto).open("r", encoding="ascii") as table:
+            next(table)
+            for line in table:
+                row = line.split()
+                addr, port = row[1].split(":")
+                if port != "0035" or row[3] != state:
+                    continue
+                address = socket.inet_ntoa(int(addr, 16).to_bytes(4, os.sys.byteorder))
+                if address in _STUBS:
+                    if int(row[7]) not in trusted or int(row[7]) == uid:
+                        raise RuntimeError("The DNS stub must run separately from the desktop user.")
+                    found.add(address)
+        addresses.intersection_update(found)
+    if not addresses:
+        raise RuntimeError("DNS filtering needs a local systemd-resolved IPv4 stub on UDP and TCP.")
+    return sorted(addresses)
+
+
+def _nft(script):
+    try:
+        subprocess.run(["/usr/sbin/nft", "-f", "-"], input=script, text=True, check=True,
+                       capture_output=True, timeout=2, env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("Cannot manage RouteLeap's temporary DNS rules.") from None
+
+
+def _redirect(table, uid, port):
+    rules = [
+        f"create table {table}",
+        f"add set {table} online {{ type ipv4_addr; flags timeout; timeout {_LEASE}s; }}",
+        f"add chain {table} local_out {{ type filter hook output priority raw; policy accept; }}",
+        f"add chain {table} local_in {{ type filter hook input priority filter; policy accept; }}",
+    ]
+    for proto in ("udp", "tcp"):
+        # Refuse direct access to the listener before mapping the selected UID.
+        # Rewrite only loopback traffic. Root's forwarded queries bypass this hook.
+        rules += [
+            f'add rule {table} local_in iifname != "lo" ip daddr @online {proto} dport {port} drop',
+            f"add rule {table} local_out ip daddr @online {proto} dport {port} drop",
+            f"add rule {table} local_out ip saddr @online ip daddr 127.0.0.0/8 "
+            f"{proto} sport {port} {proto} sport set 53 return",
+            f"add rule {table} local_out meta skuid {uid} ip saddr 127.0.0.0/8 "
+            f"ip daddr @online {proto} dport 53 {proto} dport set {port}",
+        ]
+    return "\n".join(rules) + "\n"
+
+
+def _answer(question, code):
+    reply = dns.message.make_response(question)
+    reply.flags |= dns.flags.RA
+    reply.set_rcode(code)
+    return reply.to_wire()
+
+
+def _observed(question, reply):
+    """Follow only the queried name's answer chain, never authority/additional glue."""
+    if (reply.rcode() != dns.rcode.NOERROR or reply.flags & dns.flags.TC
+            or question.rdtype != dns.rdatatype.A or question.rdclass != dns.rdataclass.IN):
+        return None
+    name = question.name
+    original = name.to_text(omit_final_dot=True).lower()
+    ttl = 300
+    for _ in range(9):
+        label = name.to_text(omit_final_dot=True).lower()
+        if not public_name(label) or protected(label):
+            return None
+        rrsets = [s for s in reply.answer if s.name == name and s.rdclass == dns.rdataclass.IN
+                  and s.rdtype in (dns.rdatatype.A, dns.rdatatype.CNAME)]
+        if len(rrsets) != 1:
+            return None
+        records = rrsets[0]
+        ttl = min(ttl, records.ttl)
+        if ttl <= 0 or not 1 <= len(records) <= 16:
+            return None
+        if records.rdtype == dns.rdatatype.CNAME:
+            name = records[0].target
+            continue
+        addresses = tuple(record.address for record in records)
+        for address in addresses:
+            ip = ipaddress.IPv4Address(address)
+            if (not ip.is_global or ip.is_multicast or ip.is_reserved
+                    or address.startswith(("192.0.0.", "192.88.99."))):
+                return None
+        return original, addresses, ttl
+    return None
+
+
+def _read(sock, n, deadline):
+    buf = bytearray()
+    while len(buf) < n:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError()
+        sock.settimeout(left)
+        piece = sock.recv(n - len(buf))
+        if not piece:
+            raise EOFError()
+        buf += piece
+    return bytes(buf)
+
+
+def _frame(sock):
+    deadline = time.monotonic() + 3
+    return _read(sock, int.from_bytes(_read(sock, 2, deadline), "big"), deadline)
+
+
+def _send(sock, payload):
+    sock.settimeout(1)
+    sock.sendall(len(payload).to_bytes(2, "big") + payload)
+
+
+def _upstream(stub, data, tcp):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.connect((stub, 53))
+        if tcp:
+            _send(sock, data)
+            return _frame(sock)
+        sock.send(data)
+        return sock.recv(65535)
+
+
+class DNSProxy:
+    def __init__(self, uid, ads=False, trackers=False, custom=""):
+        if type(uid) is not int or not 0 < uid < 4294967295:
+            raise ValueError("DNS filtering requires a desktop user.")
+        self.uid = uid
+        self.filters = Filters(ads, trackers, custom)
+        self.table = f"ip rldns_{uid}_{secrets.token_hex(6)}"
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._pending = OrderedDict()
+        self._blocked = self._seen = 0
+        self._slots = threading.BoundedSemaphore(_WORKERS)
+        self._sockets = []
+        self._thread = self._pool = self._selector = None
+        self._installed = False
+        self._expires = 0
+
+    def update(self, ads, trackers, custom):
+        policy = Filters(ads, trackers, custom)
+        with self._lock:
+            self.filters = policy
+            self._pending.clear()
+
+    def drain(self):
+        now = time.monotonic()
+        with self._lock:
+            batch = [(name, ips, math.ceil(until - now))
+                     for name, (ips, until) in self._pending.items() if until > now]
+            self._pending.clear()
+        return batch
+
+    def status(self):
+        with self._lock:
+            return {"active": not self._stop.is_set() and time.monotonic() < self._expires,
+                    "seen": self._seen, "blocked": self._blocked}
+
+    def _resolve(self, stub, data, tcp):
+        request = dns.message.from_wire(data)
+        if request.flags & dns.flags.QR or request.opcode() != dns.opcode.QUERY or len(request.question) != 1:
+            return None
+        question = request.question[0]
+        name = question.name.to_text(omit_final_dot=True)
+        with self._lock:
+            policy = self.filters
+            self._seen += 1
+            blocked = question.rdclass == dns.rdataclass.IN and policy.blocked(name)
+            if blocked:
+                self._blocked += 1
+        if blocked:
+            return _answer(request, dns.rcode.NXDOMAIN)
+        try:
+            raw = _upstream(stub, data, tcp)
+            reply = dns.message.from_wire(raw)
+            if not request.is_response(reply):
+                return _answer(request, dns.rcode.SERVFAIL)
+            observation = _observed(question, reply)
+            if observation:
+                host, addresses, ttl = observation
+                with self._lock:
+                    if self.filters is policy and not self._stop.is_set():
+                        self._pending[host] = addresses, time.monotonic() + ttl
+                        self._pending.move_to_end(host)
+                        if len(self._pending) > _MAX_OBS:
+                            self._pending.popitem(last=False)
+            return raw
+        except (OSError, EOFError, ValueError, dns.exception.DNSException):
+            return _answer(request, dns.rcode.SERVFAIL)
+
+    def _serve(self, sock, peer, data):
+        tcp = data is None
+        try:
+            if not peer[0].startswith("127.") or self._stop.is_set():
+                return
+            stub = sock.getsockname()[0]
+            for _ in range(8 if tcp else 1):
+                if self._stop.is_set():
+                    break
+                raw = self._resolve(stub, _frame(sock) if tcp else data, tcp)
+                if raw is None or self._stop.is_set():
+                    break
+                if tcp:
+                    _send(sock, raw)
+                else:
+                    sock.sendto(raw, peer)
+        except (OSError, EOFError, ValueError, dns.exception.DNSException):
+            pass
+        finally:
+            if tcp:
+                sock.close()
+            self._slots.release()
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now >= self._expires:
+                    break
+                if now + 6 >= self._expires:
+                    _nft(self._renew)
+                    self._expires = now + _LEASE
+                for key, _ in self._selector.select(0.25):
+                    sock = key.fileobj
+                    try:
+                        if sock.type == socket.SOCK_STREAM:
+                            sock, peer = sock.accept()
+                            data = None
+                        else:
+                            data, peer = sock.recvfrom(65535)
+                    except BlockingIOError:
+                        continue
+                    if self._slots.acquire(False):
+                        self._pool.submit(self._serve, sock, peer, data)
+                    elif data is None:
+                        sock.close()
+        finally:
+            self._stop.set()
+
+    def start(self):
+        if os.geteuid() != 0 or self._selector is not None or self._stop.is_set():
+            raise RuntimeError("Cannot start a DNS session.")
+        stubs = _stubs(self.uid)
+        self._selector = selectors.DefaultSelector()
+        try:
+            self.port = 0
+            for address in stubs:
+                for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                    sock = socket.socket(socket.AF_INET, kind)
+                    self._sockets.append(sock)
+                    sock.bind((address, self.port))
+                    self.port = sock.getsockname()[1]
+                    if self.port < 1024:
+                        raise RuntimeError("No private DNS port available.")
+                    sock.setblocking(False)
+                    if kind == socket.SOCK_STREAM:
+                        sock.listen(_WORKERS)
+                    self._selector.register(sock, selectors.EVENT_READ)
+            self._pool = ThreadPoolExecutor(max_workers=_WORKERS)
+            self._renew = (f"flush set {self.table} online\n"
+                           f"add element {self.table} online {{ {', '.join(stubs)} }}\n")
+            self._expires = time.monotonic() + _LEASE
+            _nft(_redirect(self.table, self.uid, self.port) + self._renew)
+            self._installed = True
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        except Exception:
+            self.close()
+            raise RuntimeError("Could not enable per-user DNS filtering.") from None
+
+    def close(self):
+        self._stop.set()
+        if self._thread and self._thread.ident is not None:
+            self._thread.join()
+        try:
+            if self._installed:
+                _nft(f"delete table {self.table}\n")
+                self._installed = False
+        finally:
+            if self._selector:
+                self._selector.close()
+            for sock in self._sockets:
+                sock.close()
+            if self._pool:
+                self._pool.shutdown(wait=False)
+            with self._lock:
+                self._pending.clear()

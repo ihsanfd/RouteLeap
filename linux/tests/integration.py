@@ -369,6 +369,73 @@ def automatic_checks(worker, reader):
     paths("learned route cleared")
 
 
+def doctor_check(profile):
+    """Check a real helper repair decision and its data path in the TLS fixtures."""
+    before = snapshot()
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    reader = Events(worker.stdout)
+
+    def report(host, direct, tunnel, proof, repaired):
+        send(worker.stdin, {"op": "repair", "host": host})
+        end = time.monotonic() + 25
+        while True:
+            result = reader.read(end)
+            require(result["event"] != "error", "doctor error: " + result.get("message", "")[:150])
+            if result["event"] == "report":
+                break
+        require(result["host"] == host and result["direct"] == direct
+                and result["tunnel"] == tunnel and result["proof"] is proof
+                and result["repaired"] is repaired, f"Unexpected doctor result for {host}")
+        # Ask for a fresh status even if the helper already published one.
+        send(worker.stdin, {"op": "status"})
+
+    try:
+        send(worker.stdin, {"op": "connect", "profile": profile, "rules": [], "apps": False})
+        initial = expect_ready(reader, None, expected={})
+        require(not initial["items"] and initial["routes"] == 0, "Doctor baseline has active rules")
+        verify_tls(SECOND, HEALTHY, CLIENT_ADDR)
+        try:
+            with socket.create_connection((FIRST, 443), timeout=3):
+                raise AssertionError("Doctor fixture accepted direct TLS")
+        except ConnectionRefusedError:
+            pass
+        report(HEALTHY, "ok", "ok", False, False)
+        healthy = expect_ready(reader, None, expected={})
+        require(not healthy["items"] and healthy["learned"] == 0 and healthy["routes"] == 0,
+                "Healthy site must not trigger a repair")
+        paths("doctor healthy control")
+        report(DOMAIN, "no-return", "ok", True, True)
+        current = expect_ready(reader, None, expected={DOMAIN: "tunnel"})
+        require(current["items"] == [dict(target=DOMAIN, result="tunnel", source="learned")]
+                and current["routes"] == 1 and current["learned"] == 1,
+                "Doctor did not install exactly the verified learned route")
+        verify_tls(FIRST, DOMAIN, WG_CLIENT)
+        verify_tls(SECOND, HEALTHY, CLIENT_ADDR)
+        paths("doctor verified repair", FIRST)
+        send(worker.stdin, {"op": "reset"})
+        end = time.monotonic() + 20
+        while True:
+            result = reader.read(end)
+            require(result["event"] != "error", "Doctor reset failed")
+            if result["event"] == "status" and not result["items"] and not result["routes"]:
+                break
+        send(worker.stdin, {"op": "update", "rules": [dict(target=DOMAIN, mode="direct")]})
+        expect_ready(reader, None, expected={DOMAIN: "direct"})
+        report(DOMAIN, "excluded", "skipped", False, False)
+        veto = expect_ready(reader, None, expected={DOMAIN: "direct"})
+        require(len(veto["items"]) == 1 and veto["learned"] == 0 and veto["routes"] == 0,
+                "Doctor overrode the direct rule")
+        paths("doctor direct exception")
+        send(worker.stdin, {"op": "disconnect"})
+        require(worker.wait(timeout=10) == 0, "Doctor disconnect failed")
+        require(snapshot() == before, "Doctor session left network state behind")
+        print("PASS: doctor healthy control, verified repair, reset and direct veto", flush=True)
+    finally:
+        terminate(worker)
+        worker.stdin.close()
+        worker.stdout.close()
+
+
 def game_check(profile):
     """Reuse the TLS fixtures from --auto in a separate Game session."""
     before = snapshot()
@@ -400,6 +467,76 @@ def game_check(profile):
         terminate(worker)
         worker.stdin.close()
         worker.stdout.close()
+
+
+def learning_check(profile):
+    """An ordinary user's real DNS queries feed the installed helper and Rust policy."""
+    before = snapshot()
+    fixture = runpy.run_path(str(Path(__file__).with_name("dns_integration.py")))
+    ask, user = fixture["ask"], fixture["USER"]
+    # Root verifies these names independently using the already private hosts file.
+    # No resolv.conf change: the unprivileged client explicitly addresses each stub.
+    hosts = Path("/dev/shm/routeleap-hosts")
+    require(os.path.samefile(hosts, "/etc/hosts") and not hosts.is_symlink()
+            and run("findmnt", "-n", "-o", "FSTYPE", "-T", hosts) == "tmpfs",
+            "missing private DNS fixture")
+    parent = "routeleap.net"
+    with hosts.open("a", encoding="ascii") as stream:
+        stream.write(f"{CONTROL} {parent}\n")
+
+    def route(addr, iface):
+        actual = json.loads(ip("-j", "-4", "route", "get", addr, "uid", str(user)))[0]
+        require(actual["dev"] == iface, f"wrong desktop-user route for {addr}")
+
+    with fixture["stubs"]({DOMAIN: FIRST, HEALTHY: SECOND, parent: CONTROL}):
+        worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  env=dict(os.environ, PKEXEC_UID=str(user)))
+        try:
+            reader = Events(worker.stdout)
+            require(reader.read(time.monotonic() + 10)["event"] == "authorized", "missing handshake")
+            send(worker.stdin, {"op": "connect", "profile": profile, "rules": [], "apps": False,
+                                "options": {"learning": True}})
+            ready = expect_ready(reader, None, expected={})
+            require(ready["dns"]["active"] and not ready["routes"], "observer not ready")
+            route(FIRST, CLIENT_IF)
+            require(ask(HEALTHY) == SECOND and ask(DOMAIN, "127.0.0.54", tcp=True) == FIRST,
+                    "synthetic DNS replies missing")
+            learned = expect_ready(reader, None, expected={DOMAIN: "tunnel"})
+            require(learned["learned"] == learned["routes"] == 1 and learned["dns"]["seen"] >= 2,
+                    "unexpected DNS learning result")
+            route(FIRST, WG_IF)
+            route(SECOND, CLIENT_IF)
+            # Root is not part of the selected UID.
+            paths("DNS learning scoped to desktop UID")
+            send(worker.stdin, {"op": "reset"})
+            end = time.monotonic() + 15
+            while True:
+                event = reader.read(end)
+                require(event["event"] != "error", "learning reset failed")
+                if event["event"] == "status" and not event["routes"] and not event["learned"]:
+                    break
+            route(FIRST, CLIENT_IF)
+            send(worker.stdin, {"op": "update", "rules": [{"mode": "tunnel", "target": parent}],
+                                "scopes": [parent], "learning": False})
+            expect_ready(reader, None, expected={parent: "tunnel"})
+            route(CONTROL, WG_IF)
+            route(SECOND, CLIENT_IF)
+            require(ask(HEALTHY) == SECOND, "missing scoped DNS answer")
+            current = expect_ready(reader, None, expected={parent: "tunnel", HEALTHY: "tunnel"})
+            require(current["routes"] == 2 and not current["learned"] and
+                    dict(target=HEALTHY, result="tunnel", source="scope") in current["items"],
+                    "explicit scope was treated as learned")
+            route(SECOND, WG_IF)
+            route(FIRST, CLIENT_IF)
+            send(worker.stdin, {"op": "disconnect"})
+            require(worker.wait(timeout=10) == 0, "learning disconnect failed")
+            require(snapshot() == before, "observer left network state behind")
+            route(SECOND, CLIENT_IF)
+            print("PASS: DNS-driven TLS learning, desktop UID, reset, manual subdomain and cleanup", flush=True)
+        finally:
+            terminate(worker)
+            worker.stdin.close()
+            worker.stdout.close()
 
 
 def session(profile, abrupt_eof, apps=False, domains=False, auto=False):
@@ -465,6 +602,14 @@ def panel_probe(profile, home):
     app = gui.W.QApplication(["routeleap"])
     app.setStyle("Fusion")
     session = client.Session()
+    # Root fixture has no desktop session. The unprivileged package check
+    # exercises real libsecret separately. Only keyring storage is substituted.
+    ring = {}
+    def backend(action, slot, value=None):
+        if action == "store":
+            ring[slot] = value
+        return ring[slot]
+    gui.vault._secret = backend
     panel = gui.Panel(session, enable_tray=False)
     process = None
 
@@ -582,7 +727,9 @@ def main(domains, auto):
         session(profile, abrupt_eof=False, apps="--apps" in sys.argv, domains=domains, auto=auto)
         session(profile, abrupt_eof=True)
         if auto:
+            doctor_check(profile)
             game_check(profile)
+            learning_check(profile)
         if "--desktop" in sys.argv:
             desktop_check(profile)
         remote.stdin.close()

@@ -63,7 +63,7 @@ fn parse(line: &str) -> Option<Entry<'_>> {
 fn decide(text: &str) -> Option<String> {
     let mut rows = text.lines().map(parse).collect::<Option<Vec<_>>>()?;
     let mut names = BTreeSet::new();
-    if rows.len() > 64 || !rows.iter().all(|r| names.insert(r.name)) { return None; }
+    if rows.len() > 192 || !rows.iter().all(|r| names.insert(r.name)) { return None; }
     // A direct or uncertain decision protects its whole shared address set.
     // Propagate across overlapping multi-address names until stable.
     let mut protected: BTreeSet<_> = rows.iter().filter(|r| r.decision != "tunnel")
@@ -88,7 +88,7 @@ fn decide(text: &str) -> Option<String> {
 
 fn main() {
     let mut text = String::new();
-    if io::stdin().take(131073).read_to_string(&mut text).is_ok() && text.len() <= 131072 {
+    if io::stdin().take(262145).read_to_string(&mut text).is_ok() && text.len() <= 262144 {
         if let Some(result) = decide(&text) {
             print!("{result}");
             return;

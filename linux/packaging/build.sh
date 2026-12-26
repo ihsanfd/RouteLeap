@@ -12,6 +12,9 @@ app="$dest/usr/lib/routeleap"
 mkdir -p "$app/routeleap" "$dest/DEBIAN" dist
 rustc --edition=2021 -C opt-level=2 -C strip=symbols engine/policy.rs -o "$app/policy"
 install -m644 routeleap/*.py "$app/routeleap/"
+install -m644 ../src/public-suffixes.txt "$app/routeleap/"
+install -Dm755 packaging/upgrade "$app/upgrade"
+install -Dm644 packaging/routeleapdirect.slice "$dest/usr/lib/systemd/user/routeleapdirect.slice"
 install -Dm755 packaging/helper "$app/helper"
 install -Dm755 packaging/routeleap "$dest/usr/bin/routeleap"
 install -Dm644 packaging/routeleap.desktop "$dest/usr/share/applications/routeleap.desktop"
@@ -21,16 +24,18 @@ install -Dm644 ../LICENSE "$dest/usr/share/doc/routeleap/copyright"
 install -Dm644 README.md "$dest/usr/share/doc/routeleap/README.md"
 cat >"$dest/DEBIAN/control" <<'EOF'
 Package: routeleap
-Version: 0.1.0~preview.1
+Version: 0.1.0~preview.2
 Architecture: amd64
 Section: net
 Priority: optional
 Maintainer: RouteLeap contributors <ihsanfd@users.noreply.github.com>
 Homepage: https://github.com/ihsanfd/RouteLeap
-Depends: python3 (>= 3.10), python3-pyqt5, wireguard-tools, iproute2, pkexec, nftables, systemd, ca-certificates, libc6 (>= 2.39), libgcc-s1
+Depends: python3 (>= 3.10), python3-pyqt5, python3-cryptography, python3-dnspython, libsecret-tools, wireguard-tools, iproute2, pkexec, nftables, systemd, ca-certificates, libc6 (>= 2.39), libgcc-s1
+Recommends: gnome-keyring | default-dbus-session-bus
+Suggests: gh
 Description: Selective WireGuard desktop client for Linux
  Manage IPv4 routes for selected sites and applications.
  Requires a user-supplied WireGuard configuration and a desktop Polkit agent.
 EOF
-dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0-preview.1_amd64.deb
+dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0-preview.2_amd64.deb
 (cd dist && sha256sum *.deb > SHA256SUMS)

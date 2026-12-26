@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Route only newly launched applications in the signed-in user's own slice."""
+"""Route dedicated desktop scopes and explicit launches for one user."""
 import ipaddress
 import json
 import math
@@ -11,7 +11,11 @@ import stat
 import subprocess
 import time
 
+from .appwatch import Scope, discover, validate_app_rules
+
 _SLICE = "routeleap.slice"
+_DIRECT_SLICE = "routeleapdirect.slice"
+_DIRECT = "0x524c02"
 _CGROUP = Path("/sys/fs/cgroup")
 _MARK = "0x524c01"
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
@@ -33,8 +37,10 @@ def _cgroup(uid):
     return f"user.slice/user-{_uid(uid)}.slice/user@{uid}.service/{_SLICE}"
 
 
-def _check_slice(uid):
+def _check_slice(uid, direct=False):
     name = _cgroup(uid)
+    if direct:
+        name = name.rsplit("/", 1)[0] + "/" + _DIRECT_SLICE
     path = _CGROUP / name
     if (not (_CGROUP / "cgroup.controllers").is_file()
             or not (path / "cgroup.procs").is_file() or path.resolve() != path):
@@ -53,27 +59,31 @@ def prepare_slice():
     uid = _user()
     try:
         subprocess.run(
-            ["/usr/bin/systemctl", "--user", "start", _SLICE],
+            ["/usr/bin/systemctl", "--user", "start", _SLICE, _DIRECT_SLICE],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, check=True, timeout=6,
         )
     except (OSError, subprocess.SubprocessError):
         raise RuntimeError("Cannot start the systemd user slice for apps") from None
     _check_slice(uid)
+    _check_slice(uid, direct=True)
 
 
-def launch(executable_path):
-    _check_slice(_user())
+def launch(executable_path, mode="tunnel"):
+    if mode not in ("direct", "tunnel"):
+        raise ValueError("Choose direct or tunnel")
+    direct = mode == "direct"
+    _check_slice(_user(), direct)
     if not isinstance(executable_path, str) or not os.path.isabs(executable_path):
         raise ValueError("Select a local application executable")
-    mode = os.stat(executable_path).st_mode
-    if (not stat.S_ISREG(mode) or mode & (stat.S_ISUID | stat.S_ISGID)
+    flags = os.stat(executable_path).st_mode
+    if (not stat.S_ISREG(flags) or flags & (stat.S_ISUID | stat.S_ISGID)
             or not os.access(executable_path, os.X_OK)):
         raise ValueError("Select an executable without special privileges")
-    unit = "rlapp-" + secrets.token_hex(16)
+    unit = ("rldirect-" if direct else "rlapp-") + secrets.token_hex(16)
     child = subprocess.Popen(
         ["/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet", "--expand-environment=no",
-         "--unit=" + unit, "--slice=" + _SLICE, "--", executable_path],
+         "--unit=" + unit, "--slice=" + (_DIRECT_SLICE if direct else _SLICE), "--", executable_path],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
     )
@@ -155,6 +165,10 @@ class AppRoutes:
         self._observation = None
         self._meter_installed = False
         self._report = None
+        self._rules = []
+        self._policy = {}
+        self._tokens = {}
+        self.app_status = []
 
     def _elements(self, ips):
         # Collapse overlaps before sending nft a disjoint interval set.
@@ -167,17 +181,22 @@ class AppRoutes:
         if self._active:
             return
         group = _check_slice(self.uid)
+        direct = _check_slice(self.uid, direct=True)
         level = group.count("/") + 1
         elements = self._elements(exclusions)
         # One atomic transaction. 'create' rejects an existing table.
         _nft(f"""create table {self.table}
 add set {self.table} bypass {{ type ipv4_addr; flags interval; }}
 add element {self.table} bypass {{ {elements} }}
+add chain {self.table} watch_app
 add chain {self.table} select_app {{ type route hook output priority mangle; policy accept; }}
 add rule {self.table} select_app ip daddr @bypass return
 add rule {self.table} select_app fib daddr type != unicast return
+add rule {self.table} select_app meta mark 0 meta skuid {self.uid} oifname "rlwg0" socket cgroupv2 level {level} "{direct}" meta mark set {_DIRECT}
+add rule {self.table} select_app meta mark 0 meta skuid {self.uid} jump watch_app
 add rule {self.table} select_app meta mark 0 meta skuid {self.uid} socket cgroupv2 level {level} "{group}" meta mark set {_MARK}
 add chain {self.table} rewrite_source {{ type nat hook postrouting priority srcnat; policy accept; }}
+add rule {self.table} rewrite_source meta mark {_DIRECT} oifname != "rlwg0" ip saddr {self.address} masquerade
 add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr != {self.address} masquerade
 """)
         self._active = True
@@ -191,17 +210,89 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             _nft(f"flush set {self.table} bypass\nadd element {self.table} bypass {{ {elements} }}\n")
             self._bypass = elements
 
+    def set_rules(self, rules):
+        self._rules = validate_app_rules(rules)
+        return self.refresh()
+
+    def _apply_policy(self, policy):
+        if policy == self._policy:
+            return
+        if not self._alive(policy):
+            raise RuntimeError("Application scope changed before routing")
+        lines = [f"flush chain {self.table} watch_app"]
+        for scope, mode in sorted(policy.items()):
+            level = scope.group.count("/") + 1
+            # Entry is already restricted by UID, direct IP exclusions and
+            # unicast checks. Only override RouteLeap's own site table, leaving
+            # other policy routes alone. A direct exception also vetoes the
+            # blanket tunnel applied to an explicit panel launch.
+            rule = (f'add rule {self.table} watch_app socket cgroupv2 '
+                    f'level {level} "{scope.group}"')
+            if mode == "direct":
+                lines.append(rule + f' oifname "rlwg0" meta mark set {_DIRECT}')
+                if "/routeleap.slice/" in scope.group:
+                    lines.append(rule + " accept")
+            else:
+                lines.append(rule + f" meta mark set {_MARK}")
+        _nft("\n".join(lines) + "\n")
+        self._policy = policy
+        if not self._alive(policy):
+            raise RuntimeError("Application scope changed during routing")
+
+    def refresh(self):
+        if not self._active:
+            raise RuntimeError("App routing is inactive")
+        try:
+            parent = _check_slice(self.uid).rsplit("/", 1)[0]
+            policy, groups, status = discover(self.uid, _CGROUP, parent, self._rules)
+            self._apply_policy(policy)
+        except (OSError, RuntimeError):
+            # Never let a previous positive match stand after discovery failed.
+            self._tokens = {}
+            self.app_status = [dict(state="unavailable", count=0, scope="")
+                               for _ in self._rules]
+            self._apply_policy({})
+            if self._observation and self._observation[0].startswith("matched-"):
+                self.stop_observation()
+            raise RuntimeError("Cannot verify dedicated application scopes") from None
+        old = {members: token for token, members in self._tokens.items()}
+        current = {}
+        for row, group in zip(status, groups):
+            if group:
+                members = tuple(sorted(group))
+                token = old.get(members) or "matched-" + secrets.token_hex(16)
+                old[members] = token
+                current[token] = members
+                row["scope"] = token
+        self._tokens = current
+        self.app_status = status
+        if self._observation is not None:
+            token = self._observation[0]
+            if token.startswith("matched-") and token not in self._tokens:
+                # Do not count newly unrelated processes in a once-valid scope.
+                self.stop_observation()
+        return status
+
+    def _alive(self, members):
+        return all(_scope_identity(_CGROUP / scope.group) == scope.identity for scope in members)
+
     def observe(self, scope):
-        if (not self._active or not isinstance(scope, str)
-                or not re.fullmatch(r"rlapp-[0-9a-f]{32}\.scope", scope)):
+        if not self._active or not isinstance(scope, str):
             raise RuntimeError("Select a running RouteLeap application")
-        group = _check_slice(self.uid) + "/" + scope
-        path = _CGROUP / group
-        identity = _scope_identity(path)
-        if identity is None:
-            raise RuntimeError("The application scope is unavailable")
+        if re.fullmatch(r"matched-[0-9a-f]{32}", scope):
+            self.refresh()
+            members = self._tokens.get(scope)
+            if not members or not self._alive(members):
+                raise RuntimeError("The selected application is no longer isolated")
+        elif re.fullmatch(r"(?:rlapp|rldirect)-[0-9a-f]{32}\.scope", scope):
+            group = _check_slice(self.uid, scope.startswith("rldirect-")) + "/" + scope
+            identity = _scope_identity(_CGROUP / group)
+            if identity is None:
+                raise RuntimeError("The application scope is unavailable")
+            members = (Scope(group, identity),)
+        else:
+            raise RuntimeError("Select a running RouteLeap application")
         self.stop_observation()
-        level = group.count("/") + 1
         table = self.table
         # Expire counting in the kernel even if the UI stops polling.
         lines = [
@@ -218,28 +309,30 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
                 local = "sport" if direction == "tx" else "dport"
                 inner = f"udp {local} != {self.wg_port} " if proto == "udp" else ""
                 lines.append(f"add counter {table} {counter}")
-                lines.append(
-                    f'add rule {table} {chain} meta l4proto {proto} ip protocol @rlobs_live '
-                    f'{inner}socket cgroupv2 level {level} "{group}" counter name {counter}'
-                )
+                for member in members:
+                    level = member.group.count("/") + 1
+                    lines.append(
+                        f'add rule {table} {chain} meta l4proto {proto} ip protocol @rlobs_live '
+                        f'{inner}socket cgroupv2 level {level} "{member.group}" counter name {counter}'
+                    )
         _nft("\n".join(lines) + "\n")
         self._meter_installed = True
-        if _scope_identity(path) != identity:
+        if not self._alive(members):
             self.stop_observation()
             raise RuntimeError("The application scope changed")
-        self._observation = (path, identity, time.monotonic() + 60)
+        self._observation = (scope, members, time.monotonic() + 60)
 
     def read_observation(self):
         if self._observation is None:
             return dict(self._report) if self._report is not None else None
-        path, identity, deadline = self._observation
+        _, members, deadline = self._observation
         try:
             counts = _meter_counts(self.table)
         except RuntimeError:
             self.stop_observation()
             raise
         remaining = max(0, min(60, math.ceil(deadline - time.monotonic())))
-        if _scope_identity(path) != identity:
+        if not self._alive(members):
             remaining = 0
         report = dict(counts, remaining=remaining, finished=remaining == 0)
         if report["finished"]:
@@ -268,3 +361,7 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             self._observation = None
             self._meter_installed = False
             self._report = None
+            self._policy = {}
+            self._tokens = {}
+            self._rules = []
+            self.app_status = []

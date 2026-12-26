@@ -19,6 +19,15 @@ class PanelTest(unittest.TestCase):
         cls.app.setStyle('Fusion')
 
     def setUp(self):
+        from cryptography.fernet import Fernet
+        key = Fernet.generate_key()
+        secrets = patch.object(gui.vault, "_secret", return_value=key)
+        new = patch.object(gui.vault, "create", return_value="e"*32)
+        gui.vault._existing.cache_clear()
+        for fixture in (new, secrets):
+            fixture.start()
+            self.addCleanup(fixture.stop)
+        self.addCleanup(gui.vault._existing.cache_clear)
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)
         self.file = Path(state.name) / 'settings' / 'panel.json'
@@ -85,7 +94,8 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
         blob = self.file.read_text()
         self.assertNotIn('never_copy', blob)
-        self.assertEqual(json.loads(blob)['rules'], [{'target': 'example.org', 'mode': 'direct'}])
+        self.assertNotIn('example.org', blob)
+        self.assertEqual(gui.read_config(self.file)['rules'], [{'target': 'example.org', 'mode': 'direct'}])
         with patch.object(os, 'replace', side_effect=OSError()):
             self.add('demo.org')
         self.assertEqual(self.file.read_text(), blob)
@@ -276,12 +286,70 @@ class PanelTest(unittest.TestCase):
             ask.assert_called_once()
             opened.assert_not_called()
             self.assertTrue(w.check_updates.isEnabled())
-            ask.return_value = W.QMessageBox.Yes
+            ask.return_value = W.QMessageBox.Open
             w.check_updates.click()
             req.call_args.args[1](True, 'linux-v1.2.3')
             opened.assert_called_once()
             self.assertEqual(opened.call_args.args[0].toString(),
                              'https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v1.2.3')
+
+    def test_opt_in_checks_never_open_or_install(self):
+        w = self.window
+        with patch.object(gui.updates, 'start') as req, patch.object(gui.update_ui, 'prompt') as prompt:
+            w.scheduled_release()
+            req.assert_not_called()
+            w.auto_check.click()
+            req.assert_called_once()
+            req.call_args.args[1](True, 'linux-v1.2.3')
+            self.assertIn('linux-v1.2.3', w.history.toPlainText())
+            prompt.assert_not_called()
+            w.scheduled_release()
+            req.assert_called_once()
+            w.save(last_check=w.config['last_check'] - gui.updates.INTERVAL)
+            w.scheduled_release()
+            self.assertEqual(req.call_count, 2)
+            w.auto_check.click()
+            req.return_value.abort.assert_called_once()
+            req.call_args.args[1](False, None)
+            self.assertFalse(w.release_timer.isActive())
+            self.assertFalse(w.config['auto_check'])
+
+    def test_upgrade_requires_disconnection_and_consent(self):
+        w = self.window
+        with patch.object(gui.update_ui, 'install') as install, patch.object(
+                W.QMessageBox, 'question', return_value=W.QMessageBox.Cancel) as ask:
+            w.release_result(True, 'linux-v1.2.3')
+            install.assert_not_called()
+            self.assertEqual(ask.call_args.args[-1], W.QMessageBox.Cancel)
+            ask.return_value = W.QMessageBox.Yes
+            w.release_result(True, 'linux-v1.2.3')
+            install.assert_called_once_with(w, 'linux-v1.2.3')
+            self.connected()
+            w.release_result(True, 'linux-v1.2.3')
+            self.assertFalse(ask.call_args.args[-2] & W.QMessageBox.Yes)
+            install.assert_called_once()
+
+    def test_upgrade_progress_cancel_error_and_result(self):
+        w = self.window
+        with patch.object(gui.C.QProcess, 'start') as start, patch.object(w, 'quit') as quit, patch.object(
+                W.QMessageBox, 'information') as info, patch.object(W.QMessageBox, 'warning') as warn:
+            for code in (gui.update_ui.upgrade.BLOCKED, gui.update_ui.upgrade.RESTORED,
+                         gui.update_ui.upgrade.BROKEN, 0):
+                gui.update_ui.install(w, 'linux-v1.2.3')
+                start.assert_called_with('/usr/bin/pkexec', ['--disable-internal-agent',
+                                         '/usr/lib/routeleap/upgrade', 'linux-v1.2.3'])
+                self.assertTrue(w.upgrading)
+                dialog = w.findChildren(gui.update_ui.Progress)[-1]
+                dialog.reject()
+                w.close()
+                self.assertFalse(w.closed)
+                self.assertTrue(dialog.isVisible())
+                dialog.findChild(gui.C.QProcess).finished.emit(code, gui.C.QProcess.NormalExit)
+                self.assertFalse(w.upgrading)
+                self.assertFalse(dialog.isVisible())
+            self.assertEqual(quit.call_count, 2)
+            info.assert_called_once()
+            warn.assert_called_once()
 
     def test_release_failure_recovers_and_close_aborts(self):
         w = self.window

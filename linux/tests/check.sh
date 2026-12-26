@@ -20,7 +20,7 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
   systemctl --user daemon-reload
   /usr/bin/python3 -IB tests/scope.py
-  systemctl --user stop routeleap.slice
+  systemctl --user stop routeleap.slice routeleapdirect.slice
 fi
 /usr/bin/python3 -IB - <<'PY'
 import sys, tempfile, os
@@ -31,6 +31,8 @@ with tempfile.TemporaryDirectory() as td:
     os.environ['XDG_CONFIG_HOME'] = td
     app = gui.W.QApplication(['routeleap'])
     window = gui.Panel(Session())
+    # This offscreen fixture need not persist UI changes.
+    window.readonly = True
     window.show()
     app.processEvents()
     assert window.isVisible() and window.status['state']=='offline'
@@ -42,7 +44,10 @@ with tempfile.TemporaryDirectory() as td:
     window.quit()
 print("PASS: installed panel and real Session, offline startup")
 PY
+dbus-run-session -- bash tests/keyring.sh
+sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/dns_integration.py
 sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/integration.py --domains --auto --apps --desktop
+sudo bash tests/upgrade_integration.sh dist/*.deb
 sudo apt-get remove -y routeleap
 test ! -e /usr/lib/routeleap
 test ! -e /usr/bin/routeleap

@@ -19,6 +19,9 @@ class TestMeter(unittest.TestCase):
         self.parent = root / apps._cgroup(1000)
         self.parent.mkdir(parents=True)
         (self.parent / "cgroup.procs").touch()
+        direct = self.parent.parent / "routeleapdirect.slice"
+        direct.mkdir()
+        (direct / "cgroup.procs").touch()
         self.scope = self.parent / ("rlapp-" + "ad" * 16 + ".scope")
         self.scope.mkdir()
         (self.scope / "cgroup.procs").touch()

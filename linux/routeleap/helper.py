@@ -8,11 +8,12 @@ import signal
 import sys
 import time
 
+from .features import Features
 from .engine import Decisions, addresses, validate
 from .network import Network, NetworkError
 from .profile import parse_profile
 
-MAX_REQUEST = 196608
+MAX_REQUEST = 10 * 1024 * 1024
 
 
 def send(event, **values):
@@ -29,7 +30,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.environ.clear()
     os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LANG="C.UTF-8", HOME="/root")
-    net = engine = None
+    net = engine = features = None
     stopped = False
     def stop(*args):
         nonlocal stopped
@@ -59,11 +60,11 @@ def main():
                 stop_observation()
                 send("error", message="Cannot read application packet counters.")
         send("status", state="ready", routes=len(net.routes), learned=engine.learned,
-             apps=bool(net.app_started), observation=sample, items=engine.items, **net.counters())
+             apps=bool(net.app_started), observation=sample, items=engine.items, **features.status(), **net.counters())
 
     if polkit:
         send("authorized")
-    pending = b""
+    pending = bytearray()
     start = time.monotonic()
     next_status = 0
     rc = 0
@@ -97,14 +98,37 @@ def main():
                         net = Network(uid, profile, peer[0])
                         net.start(msg["apps"], msg.get("game", False))
                         engine = Decisions(net)
+                        options = msg.get("options", {})
+                        features = Features(engine, options, send)
                         engine.begin(rules)
+                        features.start(options)
                     elif engine is None:
                         raise ValueError("Connect first.")
                     elif op == "update":
-                        engine.begin(msg.get("rules"))
+                        rules = msg.get("rules")
+                        engine.begin(rules)
+                        scopes = msg.get("scopes", [])
+                        features.configure(rules, scopes, msg.get("learning", features.discovery.enabled))
                         send("info", message="Resolving changes. Previous rules remain active until applied.")
                     elif op == "reset":
                         engine.begin(engine.rules, reset=True)
+                        features.configure(engine.rules, list(features.discovery.scopes),
+                                           features.discovery.enabled, reset=True)
+                    elif op == "repair":
+                        features.request(msg.get("host"))
+                    elif op == "check_tunnel":
+                        features.request("www.cloudflare.com", True)
+                    elif op == "apps":
+                        if not net.app_started:
+                            raise ValueError("App routing is off.")
+                        features.app_rules = msg["rules"]
+                        net.apps.set_rules(features.app_rules)
+                        next_status = 0
+                    elif op == "cancel_check":
+                        if features.job:
+                            features.job[2].cancel()
+                            features.job = None
+                        next_status = 0
                     elif op in ("observe", "stop_observation"):
                         stop_observation()
                         if op == "observe":
@@ -132,6 +156,7 @@ def main():
                 continue
             now = time.monotonic()
             changed = engine.finish()
+            changed |= features.tick()
             if changed or (now >= next_status and (not engine.pending or observed)):
                 status()
                 next_status = now + (1 if observed else 3)
@@ -149,6 +174,11 @@ def main():
         except BrokenPipeError:
             pass
     finally:
+        if features:
+            try:
+                features.close()
+            except Exception:
+                rc = 1
         if engine:
             engine.close()
         if net:
