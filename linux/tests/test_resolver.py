@@ -106,3 +106,27 @@ class ResolverTests(unittest.TestCase):
             getent.return_value.stdout = "9.8.7.6 STREAM"
             self.assertEqual(engine.addresses(HOST), ["9.8.7.6"])
         self.assertEqual([call.args[0] for call in self.post.call_args_list], list(resolver.IPS))
+
+
+class HttpTransportTests(unittest.TestCase):
+    def test_verified_literal_only_and_reject_redirect(self):
+        from io import BytesIO
+        from unittest.mock import MagicMock
+        conn = MagicMock()
+        tls = MagicMock()
+        context = MagicMock()
+        context.wrap_socket.return_value.__enter__.return_value = tls
+        with patch.object(resolver.socket, "socket", return_value=conn), patch.object(
+                resolver, "_context", return_value=context):
+            tls.makefile.return_value = BytesIO(b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                b"Content-Type: application/dns-message\r\nAge: 2\r\nContent-Length: 12\r\n\r\n123456789abc")
+            result = resolver._post("1.1.1.1", b"test", resolver._now() + 2)
+            self.assertEqual(result, (b"123456789abc", 2))
+            sock = conn.__enter__.return_value
+            sock.connect.assert_called_once_with(("1.1.1.1", 443))
+            context.wrap_socket.assert_called_once_with(sock, server_hostname="cloudflare-dns.com")
+            self.assertIn(b"POST /dns-query HTTP/1.1", tls.sendall.call_args_list[0].args[0])
+            tls.makefile.return_value = BytesIO(b"HTTP/1.1 301 Moved\r\nLocation: https://else.org/\r\n\r\n")
+            with self.assertRaises(ValueError):
+                resolver._post("1.1.1.1", b"test", resolver._now() + 2)
+            self.assertEqual(sock.connect.call_count, 2)

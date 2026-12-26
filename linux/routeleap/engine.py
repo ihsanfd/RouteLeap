@@ -207,9 +207,11 @@ class Decisions:
         self.next_refresh = time.monotonic() + REFRESH
         # Refresh selected names just before their HTTPS answers expire.
         # Never postpone a direct exception's ordinary refresh.
-        for rule in self.rules:
+        for rule, values in rows:
             expiry = resolver.expires(rule["target"])
             if expiry is not None:
+                if expiry <= lease_time():
+                    values.clear()
                 self.next_refresh = min(self.next_refresh,
                                         time.monotonic() + max(1, expiry - lease_time() - .5))
         self.rows = rows

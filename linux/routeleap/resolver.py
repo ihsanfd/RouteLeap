@@ -138,19 +138,25 @@ def _post(address, wire, deadline):
                 age = int(reply.getheader("Age", "0"))
                 if age < 0:
                     raise ValueError("Invalid DNS age")
-                data = reply.read(65536)
+                data = bytearray()
+                while len(data) < 65536:
+                    _remaining(deadline)
+                    chunk = reply.read1(65536 - len(data))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
                 if not 12 <= len(data) <= 65535:
                     raise ValueError("Invalid DNS body")
-                return data, age
+                return bytes(data), age
 
 
-def _fetch(host, deadline):
+def _fetch(host, deadline, policy):
     # Rebuild from the name alone. No original ID, EDNS client subnet, flags,
     # cookies or other client options are passed to the HTTPS endpoint.
     question = dns.message.make_query(host, dns.rdatatype.A, use_edns=False)
     for i, address in enumerate(IPS):
         now = _now()
-        if now >= deadline:
+        if now >= deadline or policy is not _policy:
             break
         try:
             data, age = _post(address, question.to_wire(), now + (deadline - now) / (len(IPS) - i))
@@ -203,7 +209,7 @@ def lookup(host):
             return (_cached(host) or None) if policy is _policy else None
     result = None
     try:
-        result = _fetch(host, _now() + TIMEOUT)
+        result = _fetch(host, _now() + TIMEOUT, policy)
     finally:
         with _lock:
             if policy is _policy:

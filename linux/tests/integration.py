@@ -809,14 +809,14 @@ def main(domains, auto):
             "AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 2\n"
         )
         paths("initial direct paths")
+        if auto and "--crash" in sys.argv:
+            interrupted_session(profile)
         session(profile, abrupt_eof=False, apps="--apps" in sys.argv, domains=domains, auto=auto)
         session(profile, abrupt_eof=True)
         if auto:
             doctor_check(profile)
             game_check(profile)
             learning_check(profile)
-            if "--crash" in sys.argv:
-                interrupted_session(profile)
         if "--desktop" in sys.argv:
             desktop_check(profile)
         remote.stdin.close()
@@ -831,11 +831,11 @@ def main(domains, auto):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--peer"]:
         peer()
-    elif set(sys.argv[1:]) <= {"--apps", "--domains", "--auto", "--desktop"}:
+    elif set(sys.argv[1:]) <= {"--apps", "--domains", "--auto", "--desktop", "--crash"}:
         guard_empty_netns()
         auto_mode = "--auto" in sys.argv
         domains_mode = "--domains" in sys.argv or auto_mode
         with private_hosts(domains_mode, auto_mode):
             main(domains_mode, auto_mode)
     else:
-        sys.exit("Usage: integration.py [--apps] [--domains] [--auto] [--desktop]")
+        sys.exit("Usage: integration.py [--apps] [--domains] [--auto] [--desktop] [--crash]")

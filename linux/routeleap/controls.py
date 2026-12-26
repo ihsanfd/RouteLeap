@@ -3,7 +3,7 @@
 import html
 import os
 from PyQt5 import QtCore as C, QtWidgets as W
-from . import preferences
+from . import preferences, routes_ui
 from .filters import Filters, protected
 from .discovery import safe_scope
 
@@ -35,14 +35,18 @@ class Controls:
         self.learned_search = W.QLineEdit()
         self.learned_search.textChanged.connect(self.refresh_learned)
         self.showing = []
-        self.learned_view = table(3)
+        self.route_rows = []
+        self.learned_view = table(4)
+        self.route_filter = W.QComboBox()
+        self.route_filter.addItems(['']*4)
+        self.route_filter.currentIndexChanged.connect(self.refresh_learned)
         self.learned_direct = button(lambda: self.retain('direct'))
         self.learned_remove = button(self.forget_learned)
         self.learned_keep = button(lambda: self.retain('tunnel'), 'primary')
         self.learned_view.itemSelectionChanged.connect(self.enable_learned)
         self.dns_state = label()
         self.dns_state.setWordWrap(True)
-        row(saved, (self.learned_search, 1), self.dns_state)
+        row(saved, self.route_filter, (self.learned_search, 1), self.dns_state)
         saved.addWidget(self.learned_view, 1)
         row(saved, self.learned_remove, None, self.learned_direct, self.learned_keep)
         settings = self.page()
@@ -94,7 +98,10 @@ class Controls:
 
     def labels(self):
         t = self.t
-        self.tabs.setTabText(3, t("Learned", "Öğrenilenler"))
+        self.tabs.setTabText(3, t("Routes", "Yollar"))
+        for i, pair in enumerate((("All routes", "Tüm yollar"), ("Active", "Etkin"),
+                                  ("Exclusions", "İstisnalar"), ("Learned", "Öğrenilen"))):
+            self.route_filter.setItemText(i, t(*pair))
         self.tabs.setTabText(4, t("Settings", "Ayarlar"))
         for control, en, tr in (
             (self.manage_profiles, "Profiles · WARP", "Profiller · WARP"),
@@ -131,8 +138,8 @@ class Controls:
         self.scope.setToolTip(t("Select an eligible tunnel domain to include its subdomains.",
                                 "Alt alanları kapsamak için uygun bir tünel alan adı seçin."))
         self.test_host.setPlaceholderText(t("Site to check with HTTPS HEAD", "HTTPS HEAD ile sınanacak site"))
-        self.learned_search.setPlaceholderText(t("Search learned routes", "Öğrenilenlerde ara"))
-        self.learned_view.setHorizontalHeaderLabels([t("Site", "Site"),t("Source","Kaynak"),t("Route","Yol")])
+        self.learned_search.setPlaceholderText(t("Search sites and applications", "Site ve uygulamalarda ara"))
+        self.learned_view.setHorizontalHeaderLabels([t("Destination","Hedef"), t("Source","Kaynak"), t("Rule","Kural"), t("Result","Sonuç")])
         self.notes.setText(t("DNS controls use the local systemd-resolved IPv4 stub. Encrypted DNS can bypass them. Changes to filters apply on the next connection. Examples for .txt files include block ads.example.org, allow safe.example.org, *.ads.example.org and direct game.",
                              "DNS denetimleri yerel systemd-resolved IPv4 çözücüsünü kullanır. Şifreli DNS filtreleri atlayabilir. Filtreleri bağlantıdan önce düzenleyin. .txt dosyası örnekleri arasında block ads.example.org, allow safe.example.org, *.ads.example.org ve direct oyun bulunur."))
 
@@ -386,42 +393,40 @@ class Controls:
         self.log(self.t("Summary copied without destinations or keys.", "Özet adres ve anahtar içermeden kopyalandı."))
 
     def refresh_learned(self):
-        t = self.t
-        selected = self.learned_view.currentRow()
-        previous = self.showing[selected] if 0 <= selected < len(self.showing) else None
-        rows = {i['target']:i for i in self.status.get('items',[]) if i.get('source')}
-        q = self.learned_search.text().strip().lower()
-        hosts = sorted(h for h in set(rows) | set(self.config['cached']) if q in h)
-        self.showing = hosts
-        self.learned_view.setRowCount(len(hosts))
-        self.learned_view.empty.setText(t('Verified automatic routes appear here.', 'Doğrulanan otomatik yollar burada görünür.'))
-        self.learned_view.empty.setVisible(not hosts)
-        for idx,host in enumerate(hosts):
-            record = rows.get(host,{})
-            self.put(self.learned_view,idx,0,host)
-            self.put(self.learned_view,idx,1,t('Subdomain','Alt alan') if record.get('source')=='scope' else t('Smart','Akıllı'))
-            self.put(self.learned_view,idx,2,self.name(record.get('result','pending')))
-        if previous in hosts:
-            self.learned_view.selectRow(hosts.index(previous))
-        else:
-            self.learned_view.clearSelection()
-        dns = self.status.get('dns',{})
-        self.dns_state.setText(t("Blocked","Engellenen") + f"  {dns.get('blocked',0)} / {dns.get('seen',0)}" if dns else
-                               t("DNS observer off","DNS izleme kapalı"))
-        self.enable_learned()
+        routes_ui.refresh(self)
 
     def enable_learned(self):
-        enabled = bool(self.learned_view.selectedItems()) and self.status['state'] in ('offline','ready')
-        for w in (self.learned_keep,self.learned_remove,self.learned_direct):
-            w.setEnabled(enabled)
+        selected = routes_ui.selected(self)
+        enabled = bool(selected and not selected["readonly"]) and self.status['state'] in ('offline','ready')
+        for widget in (self.learned_keep, self.learned_remove, self.learned_direct):
+            widget.setEnabled(enabled)
 
     def retain(self, mode):
-        self.entry.setText(self.showing[self.learned_view.currentRow()])
-        self.mode.setCurrentIndex({'direct':1,'tunnel':0}[mode])
-        self.add_rule()
+        selected = routes_ui.selected(self)
+        if not selected or selected["readonly"]:
+            return
+        kind, name = selected["key"]
+        if kind == "app":
+            self.apps.selectRow(self.config['apps'].index(name))
+            by_name = self.config['app_choices'].get(name, {}).get("match") == "name"
+            self.set_app_choice(int(mode == "direct") + 2 * by_name)
+        else:
+            self.entry.setText(name)
+            self.mode.setCurrentIndex({'direct':1,'tunnel':0}[mode])
+            self.add_rule()
 
     def forget_learned(self):
-        host = self.showing[self.learned_view.currentRow()]
+        selected = routes_ui.selected(self)
+        if not selected or selected["readonly"]:
+            return
+        kind, host = selected["key"]
+        if kind == "app":
+            self.apps.selectRow(self.config["apps"].index(host))
+            self.delete("apps")
+            return
+        if not selected["learned"]:
+            self.apply_rules([r for r in self.config["rules"] if r["target"] != host])
+            return
         if self.save(cached=[h for h in self.config['cached'] if h != host]):
             if self.status['state'] == 'ready':
                 if self.call(self.session.forget, host):
