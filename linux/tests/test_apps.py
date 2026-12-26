@@ -23,7 +23,7 @@ class TestApps(unittest.TestCase):
                      patch.object(apps, "_local_networks", return_value={"8.8.8.0/24"})):
             item.start()
             self.addCleanup(item.stop)
-        self.session = apps.AppRoutes(1000, "1.1.1.1", "10.99.0.1")
+        self.session = apps.AppRoutes(1000, "1.1.1.1", "10.99.0.1", 52123)
 
     def test_scoped_rules_and_cleanup(self):
         self.session.start()
@@ -54,9 +54,9 @@ class TestApps(unittest.TestCase):
     def test_no_untrusted_input_in_nft(self):
         for invalid in (0, True, 2**32, -1, "1; delete table ip other"):
             with self.assertRaises(ValueError):
-                apps.AppRoutes(invalid, "1.1.1.1", "10.0.0.1")
+                apps.AppRoutes(invalid, "1.1.1.1", "10.0.0.1", 52123)
         with self.assertRaises(ValueError):
-            apps.AppRoutes(1000, "1.1.1.1; flush ruleset", "10.0.0.1")
+            apps.AppRoutes(1000, "1.1.1.1; flush ruleset", "10.0.0.1", 52123)
         self.session.start()
         with self.assertRaises(ValueError):
             self.session.exclude({"9.9.9.9; flush ruleset"})

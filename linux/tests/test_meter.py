@@ -29,7 +29,7 @@ class TestMeter(unittest.TestCase):
                      patch.object(apps, "_local_networks", return_value=set())]:
             item.start()
             self.addCleanup(item.stop)
-        self.routes = apps.AppRoutes(1000, "1.1.1.1", "10.5.0.1")
+        self.routes = apps.AppRoutes(1000, "1.1.1.1", "10.5.0.1", 52123)
         self.routes.start()
         apps._nft.reset_mock()
         apps.time.monotonic.return_value = 100
@@ -61,6 +61,8 @@ class TestMeter(unittest.TestCase):
         self.routes.observe(self.scope.name)
         rules = apps._nft.call_args.args[0]
         self.assertIn("timeout 60s", rules)
+        self.assertIn("udp sport != 52123", rules)
+        self.assertIn("udp dport != 52123", rules)
         self.assertIn("hook output", rules)
         self.assertIn("hook input", rules)
         self.assertEqual(rules.count("socket cgroupv2 level 5"), 4)
@@ -85,6 +87,11 @@ class TestMeter(unittest.TestCase):
         apps._run.assert_not_called()
         self.routes.stop_observation()
         self.assertIsNone(self.routes.read_observation())
+
+    def test_require_real_local_wireguard_port(self):
+        for invalid in (0, -1, 65536, True, "1234", None):
+            with self.assertRaises(ValueError):
+                apps.AppRoutes(1000, "1.1.1.1", "10.5.0.1", invalid)
 
     def test_scope_exit_stops_collection(self):
         self.routes.observe(self.scope.name)

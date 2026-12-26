@@ -48,7 +48,8 @@ def probe_apps(*, endpoint, address, direct, destination, port):
     apps = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(apps)
     uid = 65534
-    routes = apps.AppRoutes(uid, endpoint, address)
+    wg_port = int(subprocess.check_output(["wg", "show", "rlwg0", "listen-port"], timeout=5))
+    routes = apps.AppRoutes(uid, endpoint, address, wg_port)
     group = "routeleap-test-" + secrets.token_hex(10) + ".slice"
     parent = Path("/sys/fs/cgroup") / group
     scope = parent / ("rlapp-" + secrets.token_hex(16) + ".scope")
@@ -95,18 +96,6 @@ def probe_apps(*, endpoint, address, direct, destination, port):
         isolated = counters(True)
         print("Individual application packets:", isolated, flush=True)
         if isolated["udp_tx"] != 1 or isolated["udp_rx"] != 1:
-            # Synthetic namespaces only. Classify additional packets by port
-            # and interface, without recording any payload.
-            group_id = group + "/" + scope.name
-            for hook, test in (("tx", "udp dport"), ("rx", "udp sport")):
-                for test_port in (port, 51820):
-                    apps._nft(f'add rule {routes.table} rlobs_{hook} {test} {test_port} '
-                              f'socket cgroupv2 level 2 "{group_id}" counter\n')
-            check("selected control", scope, uid, True)
-            for hook in ("tx","rx"):
-                print(apps._run(["/usr/sbin/nft", "-n", "list", "chain",
-                                 *routes.table.split(), "rlobs_" + hook]), flush=True)
-            print("Control application packets:", counters(True), flush=True)
             raise AssertionError("Unexpected number of packets in the single-app control")
         with ThreadPoolExecutor(max_workers=2) as pool:
             simultaneous = pool.submit(check, "sibling during observation", sibling, uid, True)

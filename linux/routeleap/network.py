@@ -106,7 +106,8 @@ class Network:
         if want_apps:
             if ipaddress.ip_network("0.0.0.0/0") not in self.profile.allowed:
                 raise NetworkError("App routing requires a peer with AllowedIPs 0.0.0.0/0.")
-            self.apps = AppRoutes(self.uid, self.endpoint, self.profile.address)
+            wg_port = int(run(WG, "show", IFACE, "listen-port").strip())
+            self.apps = AppRoutes(self.uid, self.endpoint, self.profile.address, wg_port)
             # Defer activation until the first direct exclusions are known.
 
     def apply(self, wanted, exceptions):

@@ -142,7 +142,10 @@ def _meter_counts(table):
 class AppRoutes:
     """The caller owns the corresponding mark rule and WireGuard routing table."""
 
-    def __init__(self, uid: int, endpoint: str, address: str):
+    def __init__(self, uid: int, endpoint: str, address: str, wg_port: int):
+        if type(wg_port) is not int or not 1 <= wg_port <= 65535:
+            raise ValueError("Invalid WireGuard socket port")
+        self.wg_port = wg_port
         self.uid = _uid(uid)
         self.endpoint = str(ipaddress.IPv4Address(endpoint))
         self.address = str(ipaddress.IPv4Address(address))
@@ -210,10 +213,14 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             lines.append(f"create chain {table} {chain} {{ type filter hook {hook} priority 10; }}")
             for proto in ("tcp", "udp"):
                 counter = f"rlobs_{proto}_{direction}"
+                # Encapsulation can retain the inner socket's cgroup. Exclude
+                # the local WireGuard socket, including after peer roaming.
+                local = "sport" if direction == "tx" else "dport"
+                inner = f"udp {local} != {self.wg_port} " if proto == "udp" else ""
                 lines.append(f"add counter {table} {counter}")
                 lines.append(
                     f'add rule {table} {chain} meta l4proto {proto} ip protocol @rlobs_live '
-                    f'socket cgroupv2 level {level} "{group}" counter name {counter}'
+                    f'{inner}socket cgroupv2 level {level} "{group}" counter name {counter}'
                 )
         _nft("\n".join(lines) + "\n")
         self._meter_installed = True
