@@ -7,8 +7,9 @@ import socket
 import ssl
 import subprocess
 import time
+import threading
 
-from .network import DIRECT_MARK, TUNNEL_MARK
+from .network import DIRECT_MARK, TUNNEL_MARK, NetworkError, IFACE
 
 POLICY = "/usr/lib/routeleap/policy"
 MAX_RULES = 64
@@ -63,6 +64,8 @@ def tls_ok(host, addr, mark, context):
         sock.settimeout(2.0)
         # Failure to select the test path is a local error, not a direct-path failure.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+        if mark == TUNNEL_MARK:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, IFACE.encode() + b"\x00")
         try:
             sock.connect((addr, 443))
             with context.wrap_socket(sock, server_hostname=host) as tls:
@@ -120,25 +123,35 @@ class Decisions:
         self.pending = False
 
     def begin(self, rules, reset=False, refresh=False):
-        import threading
         validate(rules)
         self.abort()
         self.cancel = threading.Event()
         if not refresh:
-            # Drop stale implicit routes immediately. Preserve matching manual
-            # routes while refreshing or resetting only learning.
+            # Keep the old generation in place until a new one has resolved.
+            # A reset only removes automatic routes and preserves explicit rules.
             if reset:
                 self.net.apply(self.net.routes - getattr(self, "auto_only", set()),
                                getattr(self, "exceptions", set()))
-            elif self.items:
-                self.net.apply(set(), getattr(self, "exceptions", set()))
             self.items = [{"target": r["target"], "result": "pending"} for r in rules]
             self.learned = 0
         self.rules = rules
         self.reset = reset
         self.deadline = time.monotonic() + 15
-        self.jobs = [self.pool.submit(observe, r, self.net.profile, self.net.endpoint,
-                                      self.cancel, reset) for r in rules]
+        # Always resolve manual exclusions ahead of any potentially slow TLS job.
+        self.jobs = [None] * len(rules)
+        for i in sorted(range(len(rules)), key=lambda j: ("direct", "tunnel", "auto").index(rules[j]["mode"])):
+            r = rules[i]
+            if re.fullmatch("[0-9.]+", r["target"]):
+                addr = r["target"]
+                ok = addr not in (self.net.endpoint, self.net.profile.address)
+                if r["mode"] != "direct":
+                    ok &= any(ipaddress.IPv4Address(addr) in n for n in self.net.profile.allowed)
+                future = futures.Future()
+                future.set_result({addr: "manual"} if ok else {})
+                self.jobs[i] = future
+            else:
+                self.jobs[i] = self.pool.submit(observe, r, self.net.profile, self.net.endpoint,
+                                                self.cancel, reset)
         self.pending = True
 
     def finish(self):
@@ -152,6 +165,8 @@ class Decisions:
                 observed = job.result() if job.done() else {}
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 observed = {}
+            if rule["mode"] == "direct" and not observed:
+                raise NetworkError("Direct exception unavailable. Session stopped to preserve your exclusions.")
             rows.append((rule, observed))
         self.abort()
         self.next_refresh = time.monotonic() + REFRESH
@@ -186,4 +201,4 @@ class Decisions:
 
     def close(self):
         self.abort()
-        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.pool.shutdown(wait=False, cancel_futures=True)

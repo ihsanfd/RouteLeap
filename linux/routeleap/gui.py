@@ -481,6 +481,9 @@ class Panel(W.QWidget):
                 self.status = {'state': 'connecting'}
                 self.render()
         elif self.call(self.session.disconnect):
+            if self.status['state'] == 'connecting':
+                self.log(self.t('If the system authorization dialog is still open, cancel it too.',
+                                'Sistem yetkilendirme penceresi hâlâ açıksa orada da iptal edin.'))
             self.status = {'state': 'disconnecting'}
             self.render()
 

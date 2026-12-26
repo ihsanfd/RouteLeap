@@ -82,14 +82,18 @@ def main():
                         raise ValueError("Connect first.")
                     elif op == "update":
                         engine.begin(msg.get("rules"))
+                        send("info", message="Resolving changes. Previous rules remain active until applied.")
                     elif op == "reset":
                         engine.begin(engine.rules, reset=True)
                     elif op in ("diagnose", "status"):
-                        if not engine.pending:
+                        if engine.pending:
+                            if op == "diagnose":
+                                send("info", message="Waiting for the latest routing decisions.")
+                        else:
                             status()
-                        if op == "diagnose":
-                            send("info", message="WireGuard handshake and byte counters checked. "
-                                 "An idle peer may need traffic before a handshake.")
+                            if op == "diagnose":
+                                send("info", message="WireGuard handshake and byte counters checked. "
+                                     "An idle peer may need traffic before a handshake.")
                     else:
                         raise ValueError("Unsupported operation.")
                     del msg, raw

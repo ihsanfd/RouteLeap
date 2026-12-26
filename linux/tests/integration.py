@@ -6,7 +6,7 @@ Run on a disposable Linux runner with the package installed:
 Add --apps on a runner with a writable cgroup v2 hierarchy to exercise
 application routing from a transient test cgroup too.
 For domain and address conflicts, also isolate the mount namespace:
-    sudo unshare --net --mount --propagation private /usr/bin/python3 -I tests/integration.py --domains --apps --auto
+    sudo unshare --net --mount --propagation private /usr/bin/python3 -I tests/integration.py --domains --apps --auto --desktop
 
 The client namespace must be empty. Its only path out is a veth terminating in
 the peer namespace. The three test IPv4 addresses belong to the peer's loopback.
@@ -24,7 +24,11 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+
+# Including dynamically imported installed modules and application tests.
+sys.dont_write_bytecode = True
 
 HELPER = "/usr/lib/routeleap/helper"
 CLIENT_IF, SERVER_IF = "rldirect", "rlpeer"
@@ -397,6 +401,109 @@ def session(profile, abrupt_eof, apps=False, domains=False, auto=False):
         worker.stdout.close()
 
 
+def panel_probe(profile, home):
+    """Installed UI and real pkexec session, in this disposable root process only."""
+    os.environ.clear()
+    os.environ.update(
+        PATH="/usr/sbin:/usr/bin:/sbin:/bin", LANG="C.UTF-8",
+        HOME=home, TMPDIR=home, XDG_RUNTIME_DIR=home,
+        XDG_CONFIG_HOME=home + "/config", XDG_CACHE_HOME=home + "/cache",
+        XDG_DATA_HOME=home + "/data", QT_QPA_PLATFORM="offscreen",
+    )
+    sys.path.insert(0, "/usr/lib/routeleap")
+    from routeleap import client, gui
+    for module in (client, gui):
+        require(Path(module.__file__).resolve().parent == Path("/usr/lib/routeleap/routeleap"),
+                "desktop test must use the installed package")
+    conf = Path(home) / "peer.conf"
+    with conf.open("x", encoding="ascii") as stream:
+        stream.write(profile)
+    app = gui.W.QApplication(["routeleap"])
+    app.setStyle("Fusion")
+    session = client.Session()
+    panel = gui.Panel(session, enable_tray=False)
+    process = None
+
+    def wait_for(test, stage, limit=15):
+        end = time.monotonic() + limit
+        while True:
+            app.processEvents()
+            if test():
+                return
+            if process is not None and process.poll() is not None and not session.approved:
+                raise RuntimeError(
+                    f"UNVERIFIED: pkexec unavailable or unauthorized (exit {process.returncode}). "
+                    "No Polkit settings were changed.")
+            if time.monotonic() > end:
+                detail = "authorized" if session.approved else "UNVERIFIED: pkexec authorization"
+                raise RuntimeError(f"Desktop timeout: {stage} ({detail})")
+            time.sleep(0.025)
+
+    try:
+        panel.show()
+        app.processEvents()
+        require(panel.isVisible() and panel.status["state"] == "offline", "panel did not open")
+        require(panel.save(profile=str(conf), language="en"), "test profile selection failed")
+        for rule in rules(FIRST, SECOND):
+            panel.mode.setCurrentIndex(gui.MODES.index(rule["mode"]))
+            panel.entry.setText(rule["target"])
+            panel.add.click()
+        require(panel.config["rules"] == rules(FIRST, SECOND), "panel did not save the rules")
+        require(panel.connect_button.isEnabled(), "Connect control unavailable")
+        panel.connect_button.click()
+        process = session.child
+        require(process is not None and list(process.args) ==
+                ["/usr/bin/pkexec", "--disable-internal-agent", HELPER],
+                "panel did not launch the installed helper via pkexec")
+        wait_for(lambda: panel.status["state"] == "ready", "connect")
+        require(session.approved, "missing authorization event")
+        require(panel.status["routes"] == 1, "panel route count mismatch")
+        require([panel.rules.item(i, 2).text() for i in (0, 1)] ==
+                [panel.name("tunnel"), panel.name("direct")], "panel results mismatch")
+        paths("desktop connect", FIRST)
+        panel.diagnose.click()
+        wait_for(lambda: panel.status.get("handshake") and panel.status.get("tx", 0) > 0
+                 and panel.status.get("rx", 0) > 0, "WireGuard counters")
+        panel.connect_button.click()
+        wait_for(lambda: session.child is None and panel.status["state"] == "offline", "disconnect")
+        require(process.returncode == 0, "pkexec helper did not exit cleanly")
+        require(gui.read_config(gui.config_file())["rules"] == rules(FIRST, SECOND),
+                "desktop preferences changed unexpectedly")
+    finally:
+        panel.quit()
+        app.processEvents()
+        if process is not None:
+            try:
+                process.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                terminate(process)
+    require(panel.closed and not panel.isVisible(), "desktop window did not close")
+    print("PASS: installed offscreen panel, real root pkexec pipe, rules, traffic and disconnect. "
+          "No interactive user authorization tested.", flush=True)
+
+
+def desktop_check(profile):
+    # Keep Qt's process-global environment and caches out of the network harness.
+    before = snapshot()
+    with tempfile.TemporaryDirectory(prefix="routeleap-ui-", dir="/dev/shm") as directory:
+        sys.stdout.flush()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.umask(0o077)
+                panel_probe(profile, directory)
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                sys.stderr.flush()
+                os._exit(1)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        require(os.waitstatus_to_exitcode(status) == 0, "desktop integration incomplete")
+    require(snapshot() == before, "desktop disconnect left network state behind")
+    paths("desktop cleanup")
+
+
 def main(domains, auto):
     require(Path(HELPER).is_file(), "install the .deb first")
     parent_ns = os.stat("/proc/self/ns/net").st_ino
@@ -430,6 +537,8 @@ def main(domains, auto):
         paths("initial direct paths")
         session(profile, abrupt_eof=False, apps="--apps" in sys.argv, domains=domains, auto=auto)
         session(profile, abrupt_eof=True)
+        if "--desktop" in sys.argv:
+            desktop_check(profile)
         remote.stdin.close()
         require(remote.wait(timeout=5) == 0, "peer failed")
         print("PASS: installed helper, real WireGuard, policy changes, reset, disconnect and EOF")
@@ -442,11 +551,11 @@ def main(domains, auto):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--peer"]:
         peer()
-    elif set(sys.argv[1:]) <= {"--apps", "--domains", "--auto"}:
+    elif set(sys.argv[1:]) <= {"--apps", "--domains", "--auto", "--desktop"}:
         guard_empty_netns()
         auto_mode = "--auto" in sys.argv
         domains_mode = "--domains" in sys.argv or auto_mode
         with private_hosts(domains_mode, auto_mode):
             main(domains_mode, auto_mode)
     else:
-        sys.exit("Usage: integration.py [--apps] [--domains] [--auto]")
+        sys.exit("Usage: integration.py [--apps] [--domains] [--auto] [--desktop]")

@@ -67,7 +67,7 @@ def launch(executable_path):
             or not os.access(executable_path, os.X_OK)):
         raise ValueError("Select an executable without special privileges")
     return subprocess.Popen(
-        ["/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet",
+        ["/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet", "--expand-environment=no",
          "--slice=" + _SLICE, "--", executable_path],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
@@ -115,12 +115,12 @@ class AppRoutes:
                     for ip in (self.endpoint, self.address, *ips))
         return ", ".join(map(str, ipaddress.collapse_addresses(nets)))
 
-    def start(self):
+    def start(self, exclusions=()):
         if self._active:
             return
         group = _check_slice(self.uid)
         level = group.count("/") + 1
-        elements = self._elements(set())
+        elements = self._elements(exclusions)
         # One atomic transaction. 'create' rejects an existing table.
         _nft(f"""create table {self.table}
 add set {self.table} bypass {{ type ipv4_addr; flags interval; }}

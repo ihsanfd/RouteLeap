@@ -27,8 +27,8 @@ with tempfile.TemporaryDirectory() as td:
     window.quit()
 print("PASS: installed panel and real Session, offline startup")
 PY
-sudo unshare --net --mount --propagation private /usr/bin/python3 -I tests/integration.py --domains --auto --apps
+sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/integration.py --domains --auto --apps --desktop
 sudo apt-get remove -y routeleap
-test ! -e /usr/lib/routeleap/helper
+test ! -e /usr/lib/routeleap
 test ! -e /usr/bin/routeleap
 (cd dist && sha256sum --check SHA256SUMS && cat SHA256SUMS)

@@ -43,6 +43,7 @@ class Network:
     def __init__(self, uid, profile, endpoint):
         self.uid, self.profile, self.endpoint = uid, profile, endpoint
         self.lock = self.index = self.apps = None
+        self.app_started = False
         self.routes = set()
         self.rules = []
 
@@ -57,12 +58,12 @@ class Network:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise NetworkError("Another RouteLeap session is active.") from None
-        rows = json.loads(ip("-j", "rule", "show"))
+        rows = json.loads(ip("-N", "-j", "rule", "show"))
         tables = {SITES, PROBE}
         if any(str(x.get("table")) in tables or x.get("priority") in range(PRIORITY, PRIORITY + 3)
                or x.get("fwmark") in (hex(TUNNEL_MARK), hex(DIRECT_MARK)) for x in rows):
             raise NetworkError("A routing policy already uses RouteLeap priorities or tables.")
-        if any(str(r.get("table")) in tables for r in json.loads(ip("-j", "route", "show", "table", "all"))):
+        if any(str(r.get("table")) in tables for r in json.loads(ip("-N", "-j", "route", "show", "table", "all"))):
             raise NetworkError("Another application is using a RouteLeap table.")
         addresses = json.loads(ip("-j", "addr", "show"))
         if any(a.get("local") == self.profile.address for i in addresses for a in i.get("addr_info", [])):
@@ -100,13 +101,17 @@ class Network:
             if ipaddress.ip_network("0.0.0.0/0") not in self.profile.allowed:
                 raise NetworkError("App routing requires a peer with AllowedIPs 0.0.0.0/0.")
             self.apps = AppRoutes(self.uid, self.endpoint, self.profile.address)
-            self.apps.start()
+            # Defer activation until the first direct exclusions are known.
 
     def apply(self, wanted, exceptions):
         if not self.index or self.index != self.link_index():
             raise NetworkError("The WireGuard link changed. Session stopped.")
         if self.apps:
-            self.apps.exclude(exceptions)
+            if self.app_started:
+                self.apps.exclude(exceptions)
+            else:
+                self.apps.start(exceptions)
+                self.app_started = True
         for addr in sorted(self.routes - wanted):
             ip("route", "del", "table", SITES, addr + "/32", "dev", IFACE)
             self.routes.remove(addr)
