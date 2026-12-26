@@ -278,6 +278,9 @@ class Panel(Controls, W.QWidget):
             self.config = dict(**preferences.defaults(), _vault=None, profile='', rules=[], apps=[], app_mode=False, game=False,
                                language='tr' if C.QLocale.system().name().startswith('tr') else 'en')
         self.status = {'state': 'offline'}
+        self.cache_timer = C.QTimer(self)
+        self.cache_timer.setSingleShot(True)
+        self.cache_timer.timeout.connect(self.flush_cache)
         self.setObjectName('window')
         self.setWindowIcon(icon())
         self.setWindowTitle('RouteLeap · Linux 0.1.0 Preview 2')
@@ -394,6 +397,7 @@ class Panel(Controls, W.QWidget):
             self.tray.setToolTip('RouteLeap')
             menu = W.QMenu(self)
             self.tray_open = menu.addAction('RouteLeap', self.restore)
+            self.tray_tools(menu)
             self.tray_exit = menu.addAction('Quit', self.quit)
             self.tray.setContextMenu(menu)
             self.tray.activated.connect(self.activate)
@@ -507,18 +511,33 @@ class Panel(Controls, W.QWidget):
             self.log(self.t('Unlock the desktop keyring first.', 'Önce masaüstü anahtarlığının kilidini açın.'), True)
             return False
 
+    def flush_cache(self):
+        self.cache_timer.stop()
+        if not self.readonly:
+            try:
+                write_config(self.path, self.config)
+            except (OSError, ValueError):
+                self.log(self.t("Learned sites are only in memory.", "Öğrenilen siteler yalnızca bellekte."), True)
+
     def save(self, **change):
         new = dict(self.config, **change)
         if not self.readonly:
             try:
                 write_config(self.path, new)
             except vault.Locked:
-                self.log(self.t('Desktop keyring unavailable. Unlock it before saving.',
-                                'Masaüstü anahtarlığına erişilemiyor. Kaydetmeden önce kilidini açın.'), True)
-                return False
+                # Never persist unencrypted settings or silently accept a profile
+                # import when the secret store cannot be reached.
+                if 'slots' in change or self.config.get('_vault') or self.path.exists():
+                    self.log(self.t('Unlock the desktop keyring before saving.',
+                                    'Kaydetmeden önce masaüstü anahtarlığının kilidini açın.'), True)
+                    return False
+                self.readonly = True
+                self.log(self.t('Keyring unavailable. Temporary session only.',
+                                'Anahtarlık açılamadı. Tercihler bu oturumla sınırlı.'), True)
             except (OSError, ValueError):
                 self.log(self.t('Could not save preferences. No changes applied.', 'Tercihler kaydedilemedi. Değişiklik uygulanmadı.'), True)
                 return False
+        self.cache_timer.stop()
         self.config = new
         self.hint()
         self.render()
@@ -752,12 +771,13 @@ class Panel(Controls, W.QWidget):
             f'Clear {value} learned routes? All saved rules and apps will stay.',
             f'Öğrenilen {value} rota temizlensin mi? Kayıtlı kurallar ve uygulamalar korunur.'),
             W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
-        if answer == W.QMessageBox.Yes and self.status['state'] == 'ready':
+        if answer == W.QMessageBox.Yes and self.status['state'] in ('ready','offline'):
             if self.config['cached'] and not self.save(cached=[]):
                 return
-            if self.call(self.session.reset):
+            if self.status['state'] == 'ready' and self.call(self.session.reset):
                 auto = {r['target'] for r in self.config['rules'] if r['mode'] == 'auto'}
-                pending = [item for item in self.status.get('items', []) if item['target'] not in auto]
+                pending = [item for item in self.status.get('items', [])
+                           if item['target'] not in auto and item.get('source') != 'learned']
                 self.status = dict(self.status, learned=0, items=pending)
                 self.render()
 
@@ -786,7 +806,8 @@ class Panel(Controls, W.QWidget):
             widget.setEnabled(editable)
         self.remove.setEnabled(editable and bool(self.rules.selectedItems()))
         self.reset.setEnabled(ready and self.status.get('learned', 0) > 0)
-        self.forget.setEnabled(bool(self.apps.selectedItems()))
+        self.pick_app.setEnabled(editable)
+        self.forget.setEnabled(editable and bool(self.apps.selectedItems()))
         self.launch.setEnabled(bool(self.forget.isEnabled() and ready and self.status.get('apps')
                                     and not self.config['game']))
         self.render_observation()
@@ -856,7 +877,11 @@ class Panel(Controls, W.QWidget):
                             item["target"] not in saved and item["target"] not in explicit):
                         saved.append(item["target"])
                 if saved[-128:] != self.config["cached"]:
-                    self.save(cached=saved[-128:])
+                    self.config["cached"] = saved[-128:]
+                    if not self.readonly and not self.cache_timer.isActive():
+                        self.cache_timer.start(2500)
+                if event['state'] == 'offline' and self.cache_timer.isActive():
+                    self.flush_cache()
                 self.render()
             elif event.get('event') == 'report':
                 self.report(event)
@@ -889,6 +914,8 @@ class Panel(Controls, W.QWidget):
             return
         if not self.closed:
             self.closed = True
+            if self.cache_timer.isActive():
+                self.flush_cache()
             self.release_timer.stop()
             self.timer.stop()
             if self.release_reply is not None:
@@ -899,18 +926,31 @@ class Panel(Controls, W.QWidget):
         event.accept()
 
 
-def main():
+def main(login=False):
     from .client import Session
     W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling, True)
     W.QApplication.setAttribute(C.Qt.AA_UseHighDpiPixmaps, True)
     app = W.QApplication([sys.argv[0]])
     app.setStyle('Fusion')
     app.setApplicationName('RouteLeap')
-    session = Session()
-    window = Panel(session)
-    window.show()
     try:
-        return app.exec_()
+        instance = preferences.PanelInstance()
+        if not instance.claim():
+            return 0
+    except OSError:
+        W.QMessageBox.warning(None, 'RouteLeap', 'Cannot access the private desktop runtime directory.')
+        return 1
+    try:
+        session = Session()
+        window = Panel(session)
+        window.show()
+        instance.bind(window.restore)
+        if login:
+            C.QTimer.singleShot(0, window.connect_at_login)
+        try:
+            return app.exec_()
+        finally:
+            if not window.closed:
+                session.close()
     finally:
-        if not window.closed:
-            session.close()
+        instance.close()

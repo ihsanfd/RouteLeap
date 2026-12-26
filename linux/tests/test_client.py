@@ -151,6 +151,34 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn("observation", read(second))
         self.assertEqual(json.loads(self.child.requests.read(4096))["op"], "stop_observation")
 
+    def test_older_status_cannot_restore_a_forgotten_rule(self):
+        self.authorize()
+        self.session.forget("old.org")
+        def status(revision):
+            return (json.dumps(dict(event="status", state="ready", revision=revision,
+                         apps=True, items=["old.org"] if not revision else [])) + "\n").encode()
+        self.child.replies.write(status(0) + status(1))
+        self.assertEqual([s["items"] for s in self.session.poll()], [[]])
+        self.session.reset()
+        self.child.replies.write(status(1))
+        self.assertEqual(self.session.poll(), [])
+
+    def test_scope_is_matched_by_stable_path_not_mutable_index(self):
+        self.authorize()
+        first, second = "/opt/a/tool", "/opt/b/tool"
+        self.session.watch([dict(path=p, mode="tunnel", match="path") for p in (first,second)])
+        status = dict(event="status", state="ready", revision=1, apps=True, applications=[
+            dict(path=second, mode="tunnel", match="path", scope="matched-b"),
+            dict(path=first, mode="tunnel", match="path", scope="matched-a")])
+        self.child.replies.write((json.dumps(status) + "\n").encode())
+        self.session.poll()
+        self.session.observe(second)
+        self.assertEqual(self.session.observed, ("matched-b", second))
+        self.session.watch([])
+        self.child.replies.write((json.dumps(status) + "\n").encode())
+        self.session.poll()
+        self.assertEqual(self.session.scopes, {})
+
     def test_unexpected_exit_after_authorization(self):
         self.authorize()
         self.child.finish(1)

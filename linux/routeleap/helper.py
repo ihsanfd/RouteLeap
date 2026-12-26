@@ -38,6 +38,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
 
+    revision = 0
     observed = None
 
     def stop_observation():
@@ -59,7 +60,7 @@ def main():
             except (RuntimeError, OSError, ValueError, KeyError):
                 stop_observation()
                 send("error", message="Cannot read application packet counters.")
-        send("status", state="ready", routes=len(net.routes), learned=engine.learned,
+        send("status", state="ready", revision=revision, routes=len(net.routes), learned=engine.learned,
              apps=bool(net.app_started), observation=sample, items=engine.items, **features.status(), **net.counters())
 
     if polkit:
@@ -85,6 +86,8 @@ def main():
                     if not isinstance(msg, dict):
                         raise ValueError("Invalid request.")
                     op = msg.get("op")
+                    if op in ("update", "reset", "forget", "apps", "cancel_check"):
+                        revision += 1
                     if op == "disconnect":
                         stopped = True
                     elif op == "connect" and net is None:
@@ -100,28 +103,27 @@ def main():
                         engine = Decisions(net)
                         options = msg.get("options", {})
                         features = Features(engine, options, send)
-                        engine.begin(rules)
+                        features.begin(rules, options.get("scopes", []))
                         features.start(options)
                     elif engine is None:
                         raise ValueError("Connect first.")
                     elif op == "update":
                         rules = msg.get("rules")
-                        engine.begin(rules)
                         scopes = msg.get("scopes", [])
+                        features.begin(rules, scopes)
                         features.configure(rules, scopes, msg.get("learning", features.discovery.enabled))
                         send("info", message="Resolving changes. Previous rules remain active until applied.")
                     elif op == "reset":
-                        engine.begin(engine.rules, reset=True)
+                        features.begin(engine.rules, list(features.discovery.scopes), reset=True)
                         features.configure(engine.rules, list(features.discovery.scopes),
                                            features.discovery.enabled, reset=True)
                     elif op == "forget":
                         host = msg.get("host")
                         if isinstance(host, str):
-                            features.discovery.records.pop(host, None)
-                            candidate = features.discovery.pending.pop(host, None)
-                            if candidate:
-                                candidate[-1].cancel()
-                            features.discovery.dirty = True
+                            if features.job and features.job[0] == host:
+                                features.cancel_check()
+                            features.discovery.forget(host)
+                            features.discovery.tick()
                             next_status = 0
                     elif op == "repair":
                         features.request(msg.get("host"))
@@ -134,9 +136,8 @@ def main():
                         net.apps.set_rules(features.app_rules)
                         next_status = 0
                     elif op == "cancel_check":
-                        if features.job:
-                            features.job[2].cancel()
-                            features.job = None
+                        features.cancel_check()
+                        features.discovery.tick()
                         next_status = 0
                     elif op in ("observe", "stop_observation"):
                         stop_observation()
@@ -164,8 +165,10 @@ def main():
             if stopped or engine is None:
                 continue
             now = time.monotonic()
-            changed = engine.finish()
-            changed |= features.tick()
+            changed = features.tick()
+            if engine.finish():
+                features.tick()
+                changed = True
             if changed or (now >= next_status and (not engine.pending or observed)):
                 status()
                 next_status = now + (1 if observed else 3)

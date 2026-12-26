@@ -94,7 +94,7 @@ def private_tls(enabled):
         "-out", "/dev/shm/leaf.csr")
     with open("/dev/shm/leaf.ext", "x", encoding="ascii") as stream:
         stream.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-                     f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{DOMAIN},DNS:{HEALTHY},DNS:{UNLISTED}\n")
+                     f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{DOMAIN},DNS:{HEALTHY},DNS:{UNLISTED},DNS:cloudflare-dns.com\n")
     run("openssl", "x509", "-req", "-in", "/dev/shm/leaf.csr", "-days", "1",
         "-CA", ca_cert, "-CAkey", ca_key, "-set_serial", "1",
         "-extfile", "/dev/shm/leaf.ext", "-out", TLS_CERT)
@@ -179,6 +179,32 @@ def tcp_line(connection):
     return buf
 
 
+def encrypted_response(server):
+    # Local endpoint reachable only in this experiment, with its own temporary CA.
+    import dns.message
+    import dns.rrset
+    with server.makefile("rb") as incoming:
+        require(incoming.readline(1024) == b"POST /dns-query HTTP/1.1\r\n", "wrong DoH verb")
+        headers = {}
+        for _ in range(24):
+            line = incoming.readline(1024)
+            if line == b"\r\n":
+                break
+            key, _, val = line.partition(b":")
+            headers[key.lower()] = val.strip()
+        require(headers[b"content-type"] == b"application/dns-message", "wrong DoH encoding")
+        size = int(headers[b"content-length"])
+        require(12 < size < 1024, "unexpected DNS body")
+        query = dns.message.from_wire(incoming.read(size))
+        host = query.question[0].name.to_text(omit_final_dot=True)
+        require(host == DOMAIN, "unexpected resolver question")
+        reply = dns.message.make_response(query)
+        reply.answer.append(dns.rrset.from_text(host + ".", 50, "IN", "A", SECOND))
+        body = reply.to_wire()
+        server.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                       + b"Connection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+
+
 def peer():
     guard_empty_netns()
     send(sys.stdout.buffer, {"pid": os.getpid()})
@@ -209,6 +235,11 @@ def peer():
     if instruction.get("tls"):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(TLS_CERT, TLS_KEY)
+        ip("addr", "add", "1.1.1.1/32", "dev", "lo")
+        encrypted = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        encrypted.bind(("1.1.1.1", 443))
+        encrypted.listen()
+        selector.register(encrypted, selectors.EVENT_READ, "doh")
         for addr in TARGETS:
             udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             udp.bind((addr, 443))
@@ -227,14 +258,16 @@ def peer():
             listener = key.fileobj
             if key.data == "stop":
                 return
-            if key.data == "tls":
+            if key.data in ("tls", "doh"):
                 connection, _ = listener.accept()
                 with connection:
                     connection.settimeout(3)
                     # The client may terminate a probe as soon as TLS is ready.
                     try:
                         with context.wrap_socket(connection, server_side=True) as server:
-                            if server.recv(1024):
+                            if key.data == "doh":
+                                encrypted_response(server)
+                            elif server.recv(1024):
                                 server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
                                                b"Connection: close\r\n\r\nOK")
                     except (OSError, TimeoutError):
@@ -469,6 +502,51 @@ def game_check(profile):
         worker.stdout.close()
 
 
+def interrupted_session(profile):
+    """Use a real systemd slice, temporary DNS stub and WireGuard in the private VM."""
+    user = int(os.environ["SUDO_UID"])
+    require(user > 0, "need a normal user")
+    fixture = runpy.run_path(str(Path(__file__).with_name("dns_integration.py")))
+    before = snapshot()
+    require("table inet keep_this_table" in before["tables"], "unrelated rules missing")
+    with fixture["stubs"]({DOMAIN: FIRST, "doubleclick.net": CONTROL, UNLISTED: CONTROL}):
+        worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  env=dict(os.environ, PKEXEC_UID=str(user)))
+        try:
+            reader = Events(worker.stdout)
+            require(reader.read(time.monotonic() + 10)["event"] == "authorized", "missing handshake")
+            send(worker.stdin, {"op":"connect", "profile":profile, "apps":True,
+                                "rules":rules(DOMAIN, UNLISTED),
+                                "options":{"ads":True, "doh":True}})
+            ready = expect_ready(reader, None, expected={DOMAIN:"tunnel", UNLISTED:"direct"})
+            require(ready["dns"]["active"] and ready["apps"], "missing crash controls")
+            # The private TLS responder returns SECOND. Both hosts and the stub return FIRST.
+            def query(name):
+                return fixture["ask"](name, uid=user)
+            require(query(DOMAIN) == SECOND and query(UNLISTED) == CONTROL, "resolver scope mismatch")
+            require(query("doubleclick.net") == "NXDOMAIN", "filter not active")
+            route = json.loads(ip("-j", "-4", "route", "get", SECOND, "uid", str(user)))[0]
+            require(route["dev"] == WG_IF and ready["routes"] == 1, "DoH address was not routed")
+            print("PASS: isolated DoH TLS, desktop and helper agree on selected site, direct site unchanged", flush=True)
+            tables = snapshot()["tables"]
+            require("table ip rla_" + str(user) in tables and any("rldns_" in t for t in tables),
+                    "crash fixture did not own both nft tables")
+            worker.kill()
+            require(worker.wait(timeout=5) == -9, "unexpected stop")
+            end = time.monotonic() + 15
+            while snapshot() != before and time.monotonic() < end:
+                time.sleep(.15)
+            require(snapshot() == before, "orphaned interface, rule or table")
+            require(query(DOMAIN) == FIRST and query("doubleclick.net") == CONTROL,
+                    "DNS not back on its original path")
+            paths("post-crash cleanup")
+            print("PASS: SIGKILL removed WireGuard, app, DNS and site rules, unrelated table preserved", flush=True)
+        finally:
+            terminate(worker)
+            worker.stdin.close()
+            worker.stdout.close()
+
+
 def learning_check(profile):
     """An ordinary user's real DNS queries feed the installed helper and Rust policy."""
     before = snapshot()
@@ -506,6 +584,15 @@ def learning_check(profile):
             route(SECOND, CLIENT_IF)
             # Root is not part of the selected UID.
             paths("DNS learning scoped to desktop UID")
+            send(worker.stdin, {"op": "update", "rules": [], "learning": False})
+            end = time.monotonic() + 10
+            while True:
+                event = reader.read(end)
+                require(event["event"] != "error", "pause failed")
+                if event["event"] == "status" and event["revision"] == 1 and not event["learning"]:
+                    require(event["learned"] == event["routes"] == 1, "paused learning lost route")
+                    break
+            route(FIRST, WG_IF)
             send(worker.stdin, {"op": "reset"})
             end = time.monotonic() + 15
             while True:
@@ -530,7 +617,7 @@ def learning_check(profile):
             require(worker.wait(timeout=10) == 0, "learning disconnect failed")
             require(snapshot() == before, "observer left network state behind")
             route(SECOND, CLIENT_IF)
-            print("PASS: DNS-driven TLS learning, desktop UID, reset, manual subdomain and cleanup", flush=True)
+            print("PASS: DNS-driven TLS learning, pause, desktop UID, reset, manual subdomain and cleanup", flush=True)
         finally:
             terminate(worker)
             worker.stdin.close()
@@ -728,6 +815,8 @@ def main(domains, auto):
             doctor_check(profile)
             game_check(profile)
             learning_check(profile)
+            if "--crash" in sys.argv:
+                interrupted_session(profile)
         if "--desktop" in sys.argv:
             desktop_check(profile)
         remote.stdin.close()

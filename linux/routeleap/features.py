@@ -5,7 +5,7 @@ import time
 from .appwatch import validate_app_rules
 from .filters import Filters, protected, public_name
 from .discovery import Discovery, valid_scopes
-from . import doctor
+from . import doctor, resolver
 
 
 class Features:
@@ -17,6 +17,9 @@ class Features:
                                options.get("custom", ""))
         self.discovery = Discovery(engine, self.filters)
         self.dns = None
+        self.doh = options.get("doh", False)
+        if type(self.doh) is not bool:
+            raise ValueError("Invalid encrypted DNS setting.")
         self.checks = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.job = None
         self.next_app = 0
@@ -27,40 +30,60 @@ class Features:
         self.verified = None
         self.expires = 0
 
+    def begin(self, rules, scopes, reset=False):
+        # Install resolver policy before launching the first lookup for a new
+        # generation. A direct site exception stays on the local resolver.
+        from .engine import validate
+        validate(rules)
+        valid_scopes(scopes, rules)
+        resolver.configure(self.doh, rules, scopes)
+        self.engine.begin(rules, reset=reset)
+
     def start(self, options):
-        self.configure(self.engine.rules, options.get("scopes", []), options.get("learning", False))
         cached = options.get("cached", [])
         if not isinstance(cached, list) or len(cached) > 128:
             raise ValueError("Invalid saved sites.")
         for host in cached:
             if not public_name(host):
                 raise ValueError("Invalid saved site.")
-            self.discovery.queue(host, (), 60, cached=True)
+        self.discovery.restore(cached)
+        self.configure(self.engine.rules, options.get("scopes", []), options.get("learning", False))
         if self.startup:
             self.request("www.cloudflare.com", True)
 
     def configure(self, rules, scopes, learning, reset=False):
         valid_scopes(scopes, rules)
-        if learning or scopes or self.filters.entries or self.filters.builtins:
+        if (learning or scopes or self.doh or (self.discovery.known and not reset)
+                or self.filters.exact or self.filters.children or self.filters.builtins):
             if self.dns is None:
                 from .dnsproxy import DNSProxy
                 proxy = DNSProxy(self.net.uid)
                 proxy.filters = self.filters
                 proxy.start()
                 self.dns = proxy
+                self.net.guard_dns(proxy.table)
         elif self.dns:
             self.dns.close()
+            self.net.guard_dns(None)
             self.dns = None
         if self.dns:
             self.dns.drain()
-        if self.job:
-            self.job[2].cancel()
-            self.job = None
+        self.cancel_check()
         self.engine.extra = []
         self.discovery.configure(rules, scopes, learning, reset)
         # Already covered manual subdomains survive learning resets.
         self.discovery.last_apply = 0
         self.discovery.tick()
+
+    def cancel_check(self):
+        if self.job:
+            host, kind, task = self.job
+            self.job = None
+            task.cancel()
+            if kind is None:
+                # A positive doctor result may already have started independent
+                # verification. The finished HEAD future cannot cancel that work.
+                self.discovery.forget(host)
 
     def request(self, host, tunnel_only=False):
         if self.job:
@@ -83,7 +106,8 @@ class Features:
         if tunnel_only:
             self.verified = report["tunnel"] == "ok"
             self.expires = time.monotonic() + 180
-        elif report["proof"] and host not in self.discovery.names:
+        elif (report["proof"] and host not in self.discovery.names and
+              not any(i["target"] == host and i["result"] == "tunnel" for i in self.engine.items)):
             # A diagnostic result alone is not a route. Resolve again and repeat
             # verified TLS under the normal shared-IP and exclusion policy.
             self.discovery.records.pop(host, None)
@@ -128,10 +152,14 @@ class Features:
         return dict(dns=self.dns.status() if self.dns else {}, held=self.discovery.held,
                     learning=self.discovery.enabled, checking=bool(self.job),
                     verified=self.verified if time.monotonic() < self.expires else None,
-                    applications=self.net.apps.app_status if self.net.app_started else [])
+                    applications=[dict(row, **rule) for row, rule in
+                                  zip(self.net.apps.app_status, self.app_rules)]
+                    if self.net.app_started else [])
 
     def close(self):
+        resolver.configure(False, [], [])
         self.checks.shutdown(wait=False, cancel_futures=True)
         self.discovery.close()
         if self.dns:
             self.dns.close()
+            self.net.guard_dns(None)

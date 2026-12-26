@@ -31,11 +31,11 @@ Priority: optional
 Maintainer: RouteLeap contributors <ihsanfd@users.noreply.github.com>
 Homepage: https://github.com/ihsanfd/RouteLeap
 Depends: python3 (>= 3.10), python3-pyqt5, python3-cryptography, python3-dnspython, libsecret-tools, wireguard-tools, iproute2, pkexec, nftables, systemd, ca-certificates, libc6 (>= 2.39), libgcc-s1
-Recommends: gnome-keyring | default-dbus-session-bus
+Recommends: gnome-keyring
 Suggests: gh
 Description: Selective WireGuard desktop client for Linux
  Manage IPv4 routes for selected sites and applications.
- Requires a user-supplied WireGuard configuration and a desktop Polkit agent.
+ Supports managed profiles, DNS filters and site checks on a Polkit desktop.
 EOF
 dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0-preview.2_amd64.deb
 (cd dist && sha256sum *.deb > SHA256SUMS)

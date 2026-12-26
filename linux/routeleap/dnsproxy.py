@@ -7,7 +7,6 @@ crash. A short nft element lease expires even if this process is stopped.
 """
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-import ipaddress
 import math
 import os
 from pathlib import Path
@@ -27,8 +26,10 @@ import dns.opcode
 import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
+import dns.rrset
 
-from .filters import Filters, protected, public_name
+from .filters import Filters
+from . import resolver
 
 _STUBS = ("127.0.0.53", "127.0.0.54")
 _LEASE = 9
@@ -98,39 +99,6 @@ def _answer(question, code):
     reply.flags |= dns.flags.RA
     reply.set_rcode(code)
     return reply.to_wire()
-
-
-def _observed(question, reply):
-    """Follow only the queried name's answer chain, never authority/additional glue."""
-    if (reply.rcode() != dns.rcode.NOERROR or reply.flags & dns.flags.TC
-            or question.rdtype != dns.rdatatype.A or question.rdclass != dns.rdataclass.IN):
-        return None
-    name = question.name
-    original = name.to_text(omit_final_dot=True).lower()
-    ttl = 300
-    for _ in range(9):
-        label = name.to_text(omit_final_dot=True).lower()
-        if not public_name(label) or protected(label):
-            return None
-        rrsets = [s for s in reply.answer if s.name == name and s.rdclass == dns.rdataclass.IN
-                  and s.rdtype in (dns.rdatatype.A, dns.rdatatype.CNAME)]
-        if len(rrsets) != 1:
-            return None
-        records = rrsets[0]
-        ttl = min(ttl, records.ttl)
-        if ttl <= 0 or not 1 <= len(records) <= 16:
-            return None
-        if records.rdtype == dns.rdatatype.CNAME:
-            name = records[0].target
-            continue
-        addresses = tuple(record.address for record in records)
-        for address in addresses:
-            ip = ipaddress.IPv4Address(address)
-            if (not ip.is_global or ip.is_multicast or ip.is_reserved
-                    or address.startswith(("192.0.0.", "192.88.99."))):
-                return None
-        return original, addresses, ttl
-    return None
 
 
 def _read(sock, n, deadline):
@@ -222,11 +190,23 @@ class DNSProxy:
         if blocked:
             return _answer(request, dns.rcode.NXDOMAIN)
         try:
-            raw = _upstream(stub, data, tcp)
+            selected = (resolver.lookup(name.lower()) if question.rdclass == dns.rdataclass.IN
+                        and question.rdtype == dns.rdatatype.A else None)
+            if selected:
+                addresses, ttl = selected
+                # A synthesized A RRset is never DNSSEC-authenticated. Keep the
+                # client transaction ID and original question, not upstream glue.
+                answer = dns.message.make_response(request)
+                answer.flags = (answer.flags | dns.flags.RA) & ~dns.flags.AD
+                answer.answer.append(dns.rrset.from_text(question.name, ttl, "IN", "A", *addresses))
+                size = 65535 if tcp else max(512, min(4096, request.payload))
+                raw = answer.to_wire(max_size=size, prefer_truncation=True)
+            else:
+                raw = _upstream(stub, data, tcp)
             reply = dns.message.from_wire(raw)
             if not request.is_response(reply):
                 return _answer(request, dns.rcode.SERVFAIL)
-            observation = _observed(question, reply)
+            observation = resolver.observation(question, reply)
             if observation:
                 host, addresses, ttl = observation
                 with self._lock:

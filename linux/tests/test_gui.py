@@ -260,6 +260,38 @@ class PanelTest(unittest.TestCase):
         w.clear.click()
         self.assertEqual(w.history.toPlainText(), '')
 
+    def test_temporary_without_keyring_and_no_silent_import(self):
+        w = self.window
+        with patch.object(gui.vault, "create", side_effect=gui.vault.Locked):
+            self.assertFalse(w.save(slots=[None]*8))
+            self.assertTrue(w.save(profile="/demo/temporary.conf"))
+        self.assertTrue(w.readonly)
+        self.assertFalse(self.file.exists())
+        self.assertFalse(w.ensure_vault())
+
+    def test_cached_sites_reset_offline_does_not_touch_scopes(self):
+        w = self.window
+        self.add('library.org')
+        w.save(scopes=['library.org'], cached=['learned.org'])
+        with patch.object(W.QMessageBox, 'question', return_value=W.QMessageBox.Yes):
+            w.reset.click()
+        self.session.reset.assert_not_called()
+        config = gui.read_config(self.file)
+        self.assertEqual(config['cached'], [])
+        self.assertEqual(config['scopes'], ['library.org'])
+
+    def test_coalesced_cache_and_doh(self):
+        w = self.window
+        self.assertFalse(w.doh.isChecked())
+        w.doh.click()
+        self.connected(items=[dict(target='learned.org', result='tunnel', source='learned')])
+        self.assertTrue(self.session.options['doh'])
+        self.assertFalse(w.doh.isEnabled())
+        self.assertTrue(w.cache_timer.isActive())
+        self.assertEqual(gui.read_config(self.file)['cached'], [])
+        w.flush_cache()
+        self.assertEqual(gui.read_config(self.file)['cached'], ['learned.org'])
+
     def test_malformed_file_is_preserved(self):
         self.file.parent.mkdir()
         self.file.write_text('{')

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Resolver and path observations, with decisions delegated to the shared Rust policy."""
 import concurrent.futures as futures
+import functools
 import ipaddress
 import re
 import socket
@@ -10,10 +11,22 @@ import time
 import threading
 
 from .network import DIRECT_MARK, TUNNEL_MARK, NetworkError, IFACE
+from . import resolver
 
 POLICY = "/usr/lib/routeleap/policy"
 MAX_RULES = 64
 REFRESH = 60
+
+
+def lease_time():
+    # Include time suspended. A laptop may resume on a different network.
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+@functools.lru_cache(maxsize=1)
+def _tls_context():
+    # The helper lives for one connection. Never mutate this shared context.
+    return ssl.create_default_context()
 
 
 def verdicts(rows):
@@ -47,6 +60,9 @@ def addresses(target):
     # Use the system resolver. A stuck DNS backend cannot block disconnect.
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", target):
         return []
+    selected = resolver.lookup(target)
+    if selected:
+        return list(selected[0])
     try:
         p = subprocess.run(["/usr/bin/getent", "ahostsv4", target],
                            capture_output=True, timeout=3, text=True)
@@ -59,26 +75,40 @@ def addresses(target):
         return []
 
 
-def tls_ok(host, addr, mark, context):
+def tls_ok(host, addr, mark, context, deadline):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(2.0)
+        sock.settimeout(max(.01, min(2.0, deadline - lease_time())))
         # Failure to select the test path is a local error, not a direct-path failure.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
         if mark == TUNNEL_MARK:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, IFACE.encode() + b"\x00")
         try:
             sock.connect((addr, 443))
+            if lease_time() >= deadline:
+                return False
+            sock.settimeout(max(.01, min(2.0, deadline - lease_time())))
             with context.wrap_socket(sock, server_hostname=host) as tls:
                 return bool(tls.version())
         except OSError:
             return False
 
 
-def observe(rule, profile, endpoint, cancelled, skip_auto=False):
+def observe(rule, profile, endpoint, cancelled, skip_auto=False, *, expected=(), deadline=None):
     target, mode = rule["target"], rule["mode"]
-    if cancelled.is_set():
+    if deadline is None:
+        deadline = lease_time() + 15
+
+    def stale():
+        return cancelled.is_set() or lease_time() >= deadline
+
+    if stale():
         return {}
     ips = addresses(target)
+    expiry = resolver.expires(target)
+    if expiry is not None:
+        deadline = min(deadline, expiry)
+    if stale() or (expected and set(ips) != expected):
+        return {}
     if not ips or any(not ipaddress.IPv4Address(a).is_global
                       or ipaddress.IPv4Address(a).is_multicast
                       or a in (profile.address, endpoint) for a in ips):
@@ -95,18 +125,18 @@ def observe(rule, profile, endpoint, cancelled, skip_auto=False):
         return {a: "manual" for a in ips}
     if skip_auto:
         return {a: "failed" for a in ips}
-    ctx = ssl.create_default_context()
+    ctx = _tls_context()
     seen = {}
     for a in ips:
-        if cancelled.is_set():
+        if stale():
             return {}
-        if tls_ok(target, a, DIRECT_MARK, ctx):
+        if tls_ok(target, a, DIRECT_MARK, ctx, deadline):
             seen[a] = "direct"
-        elif not cancelled.is_set() and tls_ok(target, a, TUNNEL_MARK, ctx):
+        elif not stale() and tls_ok(target, a, TUNNEL_MARK, ctx, deadline):
             seen[a] = "verified"
         else:
             seen[a] = "failed"
-    return seen
+    return {} if stale() else seen
 
 
 class Decisions:
@@ -116,6 +146,8 @@ class Decisions:
         self.rules = []
         self.rows = []
         self.extra = []
+        self.dynamic = {}
+        self.base_routes = set()
         self.reset = False
         self.items = []
         self.learned = 0
@@ -173,19 +205,45 @@ class Decisions:
             rows.append((rule, observed))
         self.abort()
         self.next_refresh = time.monotonic() + REFRESH
+        # Refresh selected names just before their HTTPS answers expire.
+        # Never postpone a direct exception's ordinary refresh.
+        for rule in self.rules:
+            expiry = resolver.expires(rule["target"])
+            if expiry is not None:
+                self.next_refresh = min(self.next_refresh,
+                                        time.monotonic() + max(1, expiry - lease_time() - .5))
         self.rows = rows
         self.publish()
         return True
 
+    def withdraw_expired(self):
+        """A slow manual generation must not extend a previous address lease."""
+        if not self.dynamic:
+            return
+        live = {r["target"]: set(values) for r, values in self.extra
+                if r["expires"] > lease_time()}
+        retained = {h: addrs for h, addrs in self.dynamic.items() if live.get(h) == addrs}
+        if retained != self.dynamic:
+            keep = self.base_routes.union(*retained.values())
+            self.net.apply(self.net.routes & keep, self.exceptions)
+            self.dynamic = retained
+
     def publish(self):
+        now = lease_time()
+        self.extra = [(r, ips) for r, ips in self.extra if r["expires"] > now]
         rows = self.rows + self.extra
         results = verdicts(rows)
         manual, auto, exceptions = set(), set(), set()
         learned = 0
         items = []
+        dynamic_routes, base_routes = {}, set()
         for idx, ((rule, observations), result) in enumerate(zip(rows, results)):
             dynamic = idx >= len(self.rows)
             if result == "tunnel":
+                if dynamic:
+                    dynamic_routes[rule["target"]] = set(observations)
+                else:
+                    base_routes.update(observations)
                 if rule["mode"] == "auto":
                     auto.update(observations)
                     learned += 1
@@ -202,6 +260,7 @@ class Decisions:
                 result = "pending"
             items.append({"target": rule["target"], "result": result})
         self.net.apply(manual | auto, exceptions)
+        self.dynamic, self.base_routes = dynamic_routes, base_routes
         self.exceptions, self.auto_only = exceptions, auto - manual
         self.learned, self.items = learned, items
         return True

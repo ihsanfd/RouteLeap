@@ -11,6 +11,7 @@ from routeleap.client import read_profile
 parser = argparse.ArgumentParser(description="RouteLeap Linux desktop")
 parser.add_argument("--version", action="version", version="RouteLeap Linux " + __version__)
 parser.add_argument("--check-profile", metavar="FILE", help="validate a WireGuard profile offline")
+parser.add_argument("--login", action="store_true", help="honor a configured login connection")
 opts = parser.parse_args()
 if opts.check_profile:
     try:
@@ -22,4 +23,4 @@ else:
     if not os.getuid() or not os.geteuid():
         parser.error("Start RouteLeap as your desktop user.")
     from routeleap.gui import main
-    raise SystemExit(main())
+    raise SystemExit(main(login=opts.login))

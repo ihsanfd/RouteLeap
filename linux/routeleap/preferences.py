@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Linux settings and translation to the small privileged control protocol."""
+import fcntl
 import os
+import stat
 from pathlib import Path
 import tempfile
 from .appwatch import validate_app_rules
@@ -8,7 +10,7 @@ from .discovery import valid_scopes
 from .filters import Filters, public_name, protected
 from .profile import parse_profile
 
-FLAGS = ("learning", "ads", "trackers", "check_tunnel", "auto_check", "dark", "preview_updates")
+FLAGS = ("doh", "learning", "ads", "trackers", "check_tunnel", "auto_check", "dark", "preview_updates")
 
 
 def defaults():
@@ -67,7 +69,7 @@ def options(data):
     policy = Filters(data["ads"], data["trackers"], data["custom"])
     if policy.direct_apps and not data["app_mode"] and not data["game"]:
         raise ValueError("Enable app routing for the imported direct rules.")
-    values = {k: data[k] for k in ("ads", "trackers", "custom", "learning", "scopes", "check_tunnel")}
+    values = {k: data[k] for k in ("ads", "trackers", "custom", "learning", "scopes", "check_tunnel", "doh")}
     values["cached"] = data["cached"]
     values["app_rules"] = app_rules(data, policy)
     return values
@@ -89,23 +91,119 @@ X-GNOME-Autostart-enabled=true
 """
 
 
+_CONNECT = _START.replace("Exec=/usr/bin/routeleap\n", "Exec=/usr/bin/routeleap --login\n", 1)
+
+
+def _entry(path):
+    try:
+        info = path.lstat()
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_size < 2048 and not info.st_mode & 0o022):
+            return path.read_bytes()
+    except OSError:
+        pass
+    return None
+
+
 def startup_state():
-    path = desktop_entry()
-    return path.is_file() and not path.is_symlink() and path.stat().st_size < 2048 and path.read_bytes() == _START.encode()
+    return _entry(desktop_entry()) in (_START.encode(), _CONNECT.encode())
 
 
-def startup(active):
+def login_connect():
+    return _entry(desktop_entry()) == _CONNECT.encode()
+
+
+def startup(active, connect=False):
+    """Keep older, open-only entries unchanged until a separate explicit opt-in."""
     path = desktop_entry()
     if path.is_symlink() or (path.exists() and not startup_state()):
         raise ValueError("A different login entry already exists.")
     if not active:
         path.unlink(missing_ok=True)
-    elif not path.exists():
-        path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
-        fd, tmp = tempfile.mkstemp(dir=path.parent)
-        try:
-            with os.fdopen(fd, "w") as out:
-                out.write(_START)
+        return
+    data = (_CONNECT if connect else _START).encode()
+    old = _entry(path)
+    if old == data:
+        return
+    path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        if old is None:
             os.link(tmp, path)
+        elif _entry(path) == old:
+            os.replace(tmp, path)
+        else:
+            raise ValueError("The login entry changed.")
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+class PanelInstance:
+    """Per-user lock. A second launch may only bring the first panel forward."""
+    def __init__(self):
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+        if not runtime.is_absolute():
+            runtime = Path.home() / ".cache"
+        self.runtime = runtime / "routeleap-runtime"
+        self.lock = self.watcher = self.restore = None
+        self.waiting = False
+
+    def claim(self):
+        from PyQt5.QtCore import QFileSystemWatcher
+        if self.lock is not None:
+            return True
+        self.runtime.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent = self.runtime.parent.stat()
+        if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+            raise PermissionError("Unsafe desktop runtime parent")
+        self.runtime.mkdir(mode=0o700, exist_ok=True)
+        info = self.runtime.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise PermissionError("Private desktop runtime directory required")
+        path = self.runtime / "routeleap-panel.lock"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size or info.st_nlink != 1):
+                raise PermissionError("Unsafe desktop lock")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Signal the owner using only metadata. No network listener,
+                # process ID, command payload or user-provided file contents.
+                os.utime(fd)
+                return False
+            watcher = QFileSystemWatcher()
+            if not watcher.addPath(str(path)):
+                raise OSError("Cannot monitor the local desktop lock")
+            watcher.fileChanged.connect(self._raise)
+            self.watcher, self.lock = watcher, fd
+            return True
         finally:
-            os.unlink(tmp)
+            if self.lock is None:
+                os.close(fd)
+
+    def bind(self, restore):
+        self.restore = restore
+        if self.waiting:
+            self.waiting = False
+            restore()
+
+    def _raise(self):
+        if self.restore:
+            self.restore()
+        else:
+            self.waiting = True
+
+    def close(self):
+        if self.watcher is not None:
+            self.watcher.fileChanged.disconnect(self._raise)
+            self.watcher.removePaths(self.watcher.files())
+            self.watcher = None
+        if self.lock is not None:
+            os.close(self.lock)
+            self.lock = None
+        self.restore = None

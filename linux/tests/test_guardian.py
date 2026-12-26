@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""No real routing, privileges, namespaces, or kernel changes."""
+import contextlib
+import io
+import json
+import os
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from routeleap import guardian as g
+
+ALIAS = 'routeleap-' + '4' * 32
+ARM = [23, ALIAS, 1000, True]
+DNS = 'ip rldns_1000_123456abcdef'
+APP = 'ip rla_1000'
+
+
+class GuardianTests(unittest.TestCase):
+    def setUp(self):
+        self.link = dict(ifname='rlwg0', ifalias=ALIAS, ifindex=23, linkinfo=dict(info_kind='wireguard'))
+        self.rows = [dict(priority=int(row[1]), src='all', other=list(row[2:])) for row in g.policy(1000, True)]
+        self.tables = {APP[3:]: 605, DNS[3:]: 309}
+        self.deletes = []
+
+        def ip(*args):
+            if args == ('-j', '-d', 'link', 'show', 'dev', 'rlwg0'):
+                return json.dumps([self.link])
+            if args == ('-N', '-j', 'rule', 'show'):
+                return json.dumps(self.rows)
+            self.deletes.append(args)
+
+        def nft(*args):
+            if args[:6] == (g.NFT, '-j', '-a', 'list', 'table', 'ip'):
+                return json.dumps(dict(nftables=[dict(table=dict(
+                    name=args[6], family='ip', handle=self.tables[args[6]]))]))
+            self.deletes.append(args)
+
+        for name, side in (('_lock', lambda fd: None), ('ip', ip), ('run', nft)):
+            patcher = patch.object(g, name, side_effect=side)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_exact_only_with_dynamic_tables(self):
+        session = g.Session(8, *ARM)
+        session.track('dns', DNS)
+        session.track('apps', APP)
+        self.rows.append(dict(priority=444, src='all', table=12345))
+        session.cleanup()
+        self.assertEqual(self.deletes, [
+            (g.NFT, 'delete', 'table', 'ip', 'handle', '309'),
+            (g.NFT, 'delete', 'table', 'ip', 'handle', '605'),
+            ('rule', 'del', 'priority', '16573', 'uidrange', '1000-1000', 'ipproto', 'tcp',
+             'dport', '443', 'lookup', '48931'),
+            ('rule', 'del', 'priority', '16572', 'fwmark', '0x524c01', 'lookup', '48932'),
+            ('rule', 'del', 'priority', '16571', 'fwmark', '0x524c02', 'lookup', 'main'),
+            ('link', 'del', 'dev', 'rlwg0')])
+
+    def test_changed_link_or_lock_protects_replacements(self):
+        session = g.Session(8, *ARM)
+        session.track('dns', DNS)
+        saved = self.link.copy()
+        for changes in [dict(ifindex=42), dict(ifname='another'), dict(ifalias='not-ours'),
+                        dict(linkinfo=dict(info_kind='dummy'))]:
+            self.link = dict(saved, **changes)
+            with self.assertRaises(g.NetworkError):
+                session.cleanup()
+        self.link = saved
+        with patch.object(g, '_lock', side_effect=g.NetworkError()), self.assertRaises(g.NetworkError):
+            session.cleanup()
+        self.assertFalse(self.deletes)
+
+    def test_changed_and_duplicate_rules_or_handles_preserved(self):
+        session = g.Session(8, *ARM)
+        session.track('apps', APP)
+        self.tables[APP[3:]] = 606
+        self.rows[0]['src'] = '192.0.2.12'
+        self.rows.append(self.rows[1].copy())
+        with self.assertRaises(g.NetworkError):
+            session.cleanup()
+        self.assertEqual(self.deletes, [('rule', 'del', *g.policy(1000, True)[2]),
+                                        ('link', 'del', 'dev', 'rlwg0')])
+
+    def test_no_external_table_targets_or_stale_dns(self):
+        session = g.Session(8, *ARM)
+        session.track('dns', DNS)
+        session.track('dns', None)
+        for kind, name in [('apps', 'ip rla_1001'), ('dns', 'ip rldns_1000_abcdefgh1234'),
+                           ('dns', 'ip rldns_999_123456abcdef'), ('dns', 'ip filter'),
+                           ('apps', APP + ' ; flush ruleset'), ('other', APP)]:
+            with self.assertRaises(ValueError):
+                session.track(kind, name)
+        session.cleanup()
+        self.assertFalse(any(row[0] == g.NFT for row in self.deletes))
+
+    def watch(self, *records):
+        data = b''.join(json.dumps(line).encode() + b'\n' for line in (ARM, *records))
+        stdin = SimpleNamespace(buffer=io.BytesIO(data))
+        with patch.object(g.sys, 'stdin', stdin), patch.object(g.os, 'geteuid', return_value=0), patch.object(
+                g.os, 'set_inheritable'), contextlib.redirect_stdout(io.StringIO()):
+            return g.child(8)
+
+    def test_private_eof_only_triggers_crash_recovery(self):
+        self.assertEqual(self.watch(['apps', APP, 605], ['dns', DNS, 309], 'done'), 0)
+        self.assertFalse(self.deletes)
+        self.assertEqual(self.watch(['apps', APP, 605], ['dns', DNS, 309]), 0)
+        self.assertEqual(len(self.deletes), 6)
+
+    def test_race_before_acknowledgement_rejects_new_owner(self):
+        self.assertEqual(self.watch(['apps', APP, 604]), 1)
+        self.assertEqual(len(self.deletes), 4)
+        self.assertFalse(any(row[0] == g.NFT for row in self.deletes))
+
+    def test_normal_helper_reaps_child_and_explicitly_disarms(self):
+        with patch.object(g.subprocess, 'Popen') as popen, patch.object(g.select, 'select',
+                return_value=([1], [], [])):
+            proc = popen.return_value
+            proc.poll.return_value = None
+            proc.stdin.write.side_effect = len
+            proc.stdout.readline.side_effect = [b'ready\n', b'ok\n']
+            proc.wait.return_value = 0
+            guard = g.Guardian(8, *ARM)
+            guard.track('apps', APP)
+            guard.close()
+            self.assertTrue(popen.call_args.kwargs['close_fds'])
+            self.assertTrue(popen.call_args.kwargs['start_new_session'])
+            self.assertEqual(popen.call_args.kwargs['pass_fds'], (8,))
+            proc.stdin.write.assert_called_with(b'"done"\n')
+            proc.stdin.close.assert_called_once()
+            proc.stdout.close.assert_called_once()
+            proc.wait.assert_called_once()
+
+    def test_real_unprivileged_pipe_reaps_normal_exit(self):
+        if os.geteuid() == 0:
+            self.skipTest('Unprivileged fixture only')
+        script = """import os,sys,json
+assert os.geteuid() != 0
+os.fstat(int(sys.argv[1]))
+assert len(json.loads(input())) == 4
+print('ready', flush=True)
+assert json.loads(input()) == 'done'
+"""
+        with open('/dev/null', 'rb') as fd, patch.object(g, '_CHILD', script):
+            watcher = g.Guardian(fd.fileno(), *ARM)
+            watcher.close()
+            self.assertEqual(watcher.proc.returncode, 0)
+            self.assertTrue(watcher.proc.stdout.closed)
+            self.assertTrue(watcher.proc.stdin.closed)

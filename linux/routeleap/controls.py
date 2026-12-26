@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Desktop-only options. No root processes or network I/O here."""
+import html
 import os
 from PyQt5 import QtCore as C, QtWidgets as W
 from . import preferences
@@ -46,21 +47,28 @@ class Controls:
         row(saved, self.learned_remove, None, self.learned_direct, self.learned_keep)
         settings = self.page()
         self.ads, self.trackers, self.check_tunnel, self.startup, self.night, self.beta = [W.QCheckBox() for _ in range(6)]
-        for checkbox, key in ((self.ads,'ads'), (self.trackers,'trackers'), (self.check_tunnel,'check_tunnel'),
+        self.doh = W.QCheckBox()
+        for checkbox, key in ((self.doh,'doh'), (self.ads,'ads'), (self.trackers,'trackers'), (self.check_tunnel,'check_tunnel'),
                               (self.night,'dark'), (self.beta,'preview_updates')):
             checkbox.setChecked(self.config[key])
             checkbox.clicked.connect(lambda v, w=checkbox, k=key: self.preference(w, k, v))
         self.startup.setChecked(preferences.startup_state())
         self.startup.clicked.connect(self.toggle_startup)
+        self.connect_login = W.QCheckBox()
+        self.connect_login.setChecked(preferences.login_connect())
+        self.connect_login.setEnabled(self.startup.isChecked())
+        self.connect_login.clicked.connect(self.toggle_login_connection)
         self.import_list = button(self.load_filter)
         self.drop_list = button(lambda: self.save(custom=''))
         self.list_label = label()
         self.list_label.setWordWrap(True)
         self.notes = label()
         self.notes.setWordWrap(True)
-        row(settings, self.startup, self.night, self.beta, None)
+        row(settings, self.startup, self.connect_login, None)
+        row(settings, self.night, self.beta, None)
         row(settings, self.check_tunnel, None)
         row(settings, self.ads, self.trackers, None)
+        row(settings, self.doh, None)
         row(settings, self.import_list, self.drop_list, (self.list_label, 1))
         settings.addWidget(self.notes)
         settings.addStretch()
@@ -78,6 +86,7 @@ class Controls:
         QPushButton:hover {background:#2d5346;}
         QPushButton:disabled,QLineEdit:disabled,QComboBox:disabled {background:#1e322c;color:#96aba3;}
         QTableWidget::item {border-color:#3d524b;}
+        QCheckBox::indicator:unchecked {border:1px solid #94b5ac;border-radius:3px;background:#19332c;}
         QLabel#small {color:#c1d9d0;}
         QLabel#tag {color:#95f2d1; background:#184e3b;}
         """
@@ -99,8 +108,11 @@ class Controls:
             (self.learned_direct, "Always direct", "Her zaman doğrudan"),
             (self.learned_remove, "Forget", "Unut"),
             (self.startup, "Open at login", "Oturum açınca başlat"),
+            (self.connect_login, "Connect at login", "Oturum açınca bağlan"),
             (self.night, "Dark theme", "Koyu tema"),
             (self.beta, "Include previews", "Ön sürümleri dahil et"),
+            (self.doh, "Cloudflare HTTPS DNS for selected Smart and Tunnel sites · system DNS fallback",
+             "Akıllı ve Tünel siteleri için Cloudflare HTTPS DNS · hata olursa sistem DNS’i"),
             (self.ads, "Block ad domains", "Reklam alanlarını engelle"),
             (self.trackers, "Block trackers", "İzleyicileri engelle"),
             (self.check_tunnel, "Check www.cloudflare.com through WireGuard on connect",
@@ -111,6 +123,9 @@ class Controls:
         for idx, (en, tr) in enumerate((("Tunnel · path","Tünel · dosya yolu"),("Direct · path","Doğrudan · dosya yolu"),
                                         ("Tunnel · same name","Tünel · aynı ad"),("Direct · same name","Doğrudan · aynı ad"))):
             self.app_choice.setItemText(idx, t(en,tr))
+        self.connect_login.setToolTip(t(
+            "Use the selected profile at login. Desktop authorization may be required.",
+            "Oturum açıldığında seçili profili kullanır. Masaüstü yetkilendirmesi gerekebilir."))
         self.learn.setToolTip(t("Observe your local DNS responses and compare TLS paths in the background. Encrypted DNS can bypass discovery.",
                                 "Yerel DNS yanıtlarını izler ve TLS yollarını arka planda karşılaştırır. Şifreli DNS keşfi atlayabilir."))
         self.scope.setToolTip(t("Select an eligible tunnel domain to include its subdomains.",
@@ -128,12 +143,77 @@ class Controls:
             self.apply_theme()
             self.hint()
 
+    def tray_tools(self, menu):
+        self.tray_toggle = menu.addAction("", self.tray_connection)
+        self.tray_stop = menu.addAction("", self.emergency_stop)
+        self.tray_report = menu.addAction("", self.show_report)
+        self.tray_start = menu.addAction("")
+        self.tray_start.setCheckable(True)
+        self.tray_start.triggered.connect(self.startup.click)
+        menu.addSeparator()
+        self.tray_state()
+
+    def tray_state(self):
+        if not hasattr(self, "tray_toggle"):
+            return
+        t = self.t
+        state = self.status["state"]
+        action = {"connecting": t("Cancel", "İptal"),
+                  "ready": t("Disconnect", "Bağlantıyı kes"),
+                  "disconnecting": t("Disconnecting…", "Bağlantı kesiliyor…")}
+        first = not self.config["profile"] and self.config["active"] < 0
+        fallback = t("Choose profile…", "Profil seç…") if first else t("Connect", "Bağlan")
+        self.tray_toggle.setText(action.get(state, fallback))
+        self.tray_toggle.setEnabled(state != "disconnecting" and not self.upgrading)
+        self.tray_stop.setText(t("Emergency stop", "Acil durdur"))
+        self.tray_stop.setEnabled(state in ("ready", "connecting"))
+        self.tray_report.setText(t("Session report", "Oturum raporu"))
+        self.tray_start.setText(self.startup.text())
+        self.tray_start.setChecked(self.startup.isChecked())
+
+    def tray_connection(self):
+        if self.upgrading or self.status["state"] == "disconnecting":
+            return
+        if self.status["state"] == "offline":
+            self.restore()
+        self.toggle()
+
+    def emergency_stop(self):
+        # Existing disconnect closes the helper's pipe, triggering its own
+        # session-scoped cleanup. Never kill it or flush other network rules.
+        if self.status["state"] in ("ready", "connecting"):
+            self.toggle()
+            self.show_report()
+
+    def show_report(self):
+        self.restore()
+        self.tabs.setCurrentIndex(2)
+
+    def connect_at_login(self):
+        if (preferences.login_connect() and not self.readonly and not self.closed
+                and not self.upgrading and self.status["state"] == "offline"
+                and (self.config["profile"] or self.config["active"] >= 0)):
+            self.toggle()
+
+    def toggle_login_connection(self, value):
+        try:
+            if not self.startup.isChecked():
+                raise ValueError()
+            preferences.startup(True, connect=value)
+        except (OSError, ValueError):
+            self.connect_login.setChecked(not value)
+            self.log(self.t("Could not update login connection.", "Otomatik bağlantı değiştirilemedi."), True)
+
     def toggle_startup(self, value):
         try:
             preferences.startup(value)
+            self.connect_login.setChecked(False)
+            self.connect_login.setEnabled(value)
         except (OSError,ValueError):
             self.startup.setChecked(not value)
             self.log(self.t("Could not update the login entry.", "Başlangıç kaydı değiştirilemedi."), True)
+
+        self.tray_state()
 
     def load_filter(self):
         path, _ = W.QFileDialog.getOpenFileName(self, self.import_list.text(), '', 'Text (*.txt)')
@@ -184,12 +264,33 @@ class Controls:
 
     def set_app_choice(self, index):
         pos = self.apps.currentRow()
-        if pos < 0:
+        if not 0 <= pos < len(self.config["apps"]) or not self.app_choice.isEnabled():
             return
-        path = self.config['apps'][pos]
-        choices = self.config['app_choices'].copy()
-        choices[path] = dict(mode=('direct' if index % 2 else 'tunnel'), match=('name' if index >= 2 else 'path'))
-        self.save_apps(self.config['apps'], choices)
+        path = self.config["apps"][pos]
+        choices = self.config["app_choices"].copy()
+        choice = dict(mode=("direct" if index % 2 else "tunnel"), match=("name" if index >= 2 else "path"))
+        if choices.get(path) == choice:
+            return
+        if choice["match"] == "name":
+            basename = os.path.basename(path)
+            count = sum(os.path.basename(p) == basename for p in self.config["apps"])
+            name = html.escape(basename)
+            text = self.t(
+                f"Apply this route to every application named <b>{name}</b>?<br>"
+                f"This includes {count} saved paths and future installations. Direct rules take priority.",
+                f"<b>{name}</b> adlı tüm uygulamalara bu yol uygulansın mı?<br>"
+                f"Kayıtlı {count} yol ve gelecekteki kurulumlar kapsanır. Doğrudan kurallar önceliklidir.")
+            answer = W.QMessageBox.question(self, self.app_choice.itemText(index), text,
+                                           W.QMessageBox.Yes | W.QMessageBox.Cancel,
+                                           W.QMessageBox.Cancel)
+            if (answer != W.QMessageBox.Yes or not self.app_choice.isEnabled()
+                    or self.apps.currentRow() != pos or pos >= len(self.config["apps"])
+                    or self.config["apps"][pos] != path or self.config["app_choices"] != choices):
+                self.tools_state()
+                return
+        choices[path] = choice
+        if not self.save_apps(self.config["apps"], choices):
+            self.tools_state()
 
     def save_apps(self, apps, choices):
         data = dict(self.config, apps=apps, app_choices=choices)
@@ -209,7 +310,15 @@ class Controls:
         t = self.t
         offline = self.status['state'] == 'offline'
         ready = self.status['state'] == 'ready'
-        for checkbox in (self.ads, self.trackers, self.check_tunnel, self.import_list, self.manage_profiles):
+        self.tray_state()
+        self.pick_app.setEnabled(ready or offline)
+        self.forget.setEnabled((ready or offline) and bool(self.apps.selectedItems()))
+        sample = self.status.get("observation") or {}
+        if not sample or sample.get("finished"):
+            self.observe.setToolTip(t(
+                "Select a matched application or launch one here. Only IPv4 packets are counted.",
+                "Eşleşen bir uygulama seçin veya buradan başlatın. Yalnızca IPv4 paketleri sayılır."))
+        for checkbox in (self.doh, self.ads, self.trackers, self.check_tunnel, self.import_list, self.manage_profiles):
             checkbox.setEnabled(offline)
         self.drop_list.setEnabled(offline and bool(self.config['custom']))
         selected = self.apps.currentRow()
@@ -222,11 +331,15 @@ class Controls:
             choice = self.config['app_choices'].get(path,{})
             direct = choice.get("mode") == "direct"
             self.app_choice.setCurrentIndex(2 * (choice.get('match') == 'name') + int(direct))
-            if direct:
-                self.launch.setText(t('Launch direct','Doğrudan başlat'))
-            rows = self.status.get('applications',[])
-            if selected < len(rows):
-                state = rows[selected]['state']
+            rows = self.status.get("applications", [])
+            own = next((r for r in rows if r.get("path") == path), None)
+            override = next((r for r in rows if r.get("match") == "name" and r.get("mode") == "direct"
+                             and os.path.basename(r.get("path", "")) == os.path.basename(path)), None)
+            if direct or override:
+                self.launch.setText(t("Launch direct", "Doğrudan başlat"))
+            match = own or override
+            if match:
+                state = match["state"]
                 self.app_state.setText({'matched':t('Matched','Eşleşti'), 'shared':t('Shared scope','Paylaşılan grup'),
                                         'conflict':t('Conflict','Çakışma'), 'waiting':t('Waiting','Bekliyor'),
                                         'unavailable':t('Unavailable','Kullanılamıyor')}.get(state, '—'))
@@ -242,7 +355,7 @@ class Controls:
             widget.setEnabled(ready and not busy)
         self.list_label.setText(t("Custom list loaded", "Özel liste yüklendi") if self.config['custom'] else
                                 t("No custom list", "Özel liste yok"))
-        self.reset.setEnabled(ready and bool(self.status.get('learned') or self.config["cached"]))
+        self.reset.setEnabled((ready or offline) and bool(self.status.get("learned") or self.config["cached"]))
 
     def repair_site(self):
         from .gui import target_name
@@ -311,4 +424,7 @@ class Controls:
         host = self.showing[self.learned_view.currentRow()]
         if self.save(cached=[h for h in self.config['cached'] if h != host]):
             if self.status['state'] == 'ready':
-                self.call(self.session.forget, host)
+                if self.call(self.session.forget, host):
+                    self.status = dict(self.status, items=[item for item in self.status.get("items", [])
+                                                           if item.get("target") != host])
+                    self.refresh_learned()

@@ -4,6 +4,7 @@ import fcntl
 import ipaddress
 import json
 import os
+import secrets
 import stat
 import subprocess
 import time
@@ -39,10 +40,19 @@ def ip(*args):
     return run(IP, "-4", *args)
 
 
+def policy(uid, game):
+    ports = ("ipproto", "tcp", "dport", "443") if game else ()
+    specs = (("fwmark", hex(DIRECT_MARK), "lookup", "main"),
+             ("fwmark", hex(TUNNEL_MARK), "lookup", PROBE),
+             ("uidrange", f"{uid}-{uid}", *ports, "lookup", SITES))
+    return [("priority", str(PRIORITY + i), *spec) for i, spec in enumerate(specs)]
+
+
 class Network:
     def __init__(self, uid, profile, endpoint):
         self.uid, self.profile, self.endpoint = uid, profile, endpoint
         self.lock = self.index = self.apps = None
+        self.guard = None
         self.app_started = False
         self.routes = set()
         self.next_check = 0
@@ -70,11 +80,6 @@ class Network:
         if any(a.get("local") == self.profile.address for i in addresses for a in i.get("addr_info", [])):
             raise NetworkError("Profile address is already assigned on this machine.")
 
-    def _rule(self, n, *spec):
-        row = ("priority", str(PRIORITY + n), *spec)
-        ip("rule", "add", *row)
-        self.rules.append(row)
-
     @staticmethod
     def link_index():
         try:
@@ -95,21 +100,24 @@ class Network:
             raise NetworkError("WireGuard link did not appear.")
         run(WG, "setconf", IFACE, "/dev/stdin", data=cfg.encode())
         ip("address", "add", self.profile.address + "/32", "dev", IFACE)
-        ip("link", "set", "dev", IFACE, "mtu", str(self.profile.mtu), "up")
+        alias = "routeleap-" + secrets.token_hex(16)
+        ip("link", "set", "dev", IFACE, "mtu", str(self.profile.mtu), "alias", alias, "up")
         # This default is scoped to a dedicated mark. Never replace the host default.
         ip("route", "add", "table", PROBE, "default", "dev", IFACE, "src", self.profile.address)
-        self._rule(0, "fwmark", hex(DIRECT_MARK), "lookup", "main")
-        self._rule(1, "fwmark", hex(TUNNEL_MARK), "lookup", PROBE)
-        # Restrict the policy itself. Out-of-scope packets follow existing rules,
-        # even when a game and a website share an IPv4 address.
-        ports = ("ipproto", "tcp", "dport", "443") if game else ()
-        self._rule(2, "uidrange", f"{self.uid}-{self.uid}", *ports, "lookup", SITES)
+        for row in policy(self.uid, game):
+            ip("rule", "add", *row)
+            self.rules.append(row)
         if want_apps:
             if ipaddress.ip_network("0.0.0.0/0") not in self.profile.allowed:
                 raise NetworkError("App routing requires a peer with AllowedIPs 0.0.0.0/0.")
             wg_port = int(run(WG, "show", IFACE, "listen-port").strip())
             self.apps = AppRoutes(self.uid, self.endpoint, self.profile.address, wg_port)
             # Defer activation until the first direct exclusions are known.
+        from .guardian import Guardian
+        self.guard = Guardian(self.lock, self.index, alias, self.uid, game)
+
+    def guard_dns(self, table):
+        self.guard.track("dns", table)
 
     def apply(self, wanted, exceptions):
         if not self.index or self.index != self.link_index():
@@ -120,6 +128,7 @@ class Network:
             else:
                 self.apps.start(exceptions)
                 self.app_started = True
+                self.guard.track("apps", self.apps.table)
         additions = wanted - self.routes
         for addr in sorted(self.routes - wanted):
             ip("route", "del", "table", SITES, addr + "/32", "dev", IFACE)
@@ -140,6 +149,7 @@ class Network:
                 raise NetworkError("A higher-priority network policy conflicts with a selected route.")
 
     def counters(self):
+        self.guard.check()
         if self.index != self.link_index() or not self.index:
             raise NetworkError("RouteLeap interface no longer available.")
         handshake = int(run(WG, "show", IFACE, "latest-handshakes").split()[-1])
@@ -153,15 +163,20 @@ class Network:
                 fn(*args)
             except Exception:
                 errors.append("cleanup")
-        if self.apps is not None:
+        if self.apps is not None and not self.app_started:
             remove(self.apps.close)
-            self.apps = None
-        for row in reversed(self.rules):
-            remove(ip, "rule", "del", *row)
+        self.apps = None
+        self.app_started = False
+        if self.guard is not None:
+            remove(self.guard.close)
+            self.guard = None
+        else:
+            # A partial startup failed before the watcher could be armed.
+            if self.index is not None and self.index == self.link_index():
+                for row in reversed(self.rules):
+                    remove(ip, "rule", "del", *row)
+                remove(ip, "link", "del", "dev", IFACE)
         self.rules.clear()
-        if self.index is not None and self.index == self.link_index():
-            # Kernel automatically removes routes bound to this device.
-            remove(ip, "link", "del", "dev", IFACE)
         self.index = None
         if self.lock is not None:
             os.close(self.lock)

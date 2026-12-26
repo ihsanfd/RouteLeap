@@ -38,6 +38,7 @@ class Session:
         self.options = {}
         self.managed = None
         self.reported = False
+        self.revision = 0
 
     def _enqueue(self, obj):
         if not self.child or self.closing:
@@ -46,6 +47,8 @@ class Session:
         if len(message) + len(self.outgoing) > 9 * 1024 * 1024:
             raise ValueError("Session busy. Retry after the pending change.")
         self.outgoing += message
+        if obj["op"] in ("update", "reset", "forget", "apps", "cancel_check"):
+            self.revision += 1
 
     def connect(self, profile_path, rules, apps_enabled, game=False):
         if self.child is not None:
@@ -57,6 +60,7 @@ class Session:
         self.managed = None
         parse_profile(profile)
         self.scopes = {}
+        self.revision = 0
         if apps_enabled:
             apps.prepare_slice()
         self.child = subprocess.Popen(
@@ -83,6 +87,7 @@ class Session:
 
     def watch(self, rules):
         self._enqueue(dict(op="apps", rules=rules))
+        self.scopes = {}
         self.options["app_rules"] = rules
 
     def repair(self, host):
@@ -128,7 +133,7 @@ class Session:
                     self._enqueue(dict(op="observe", scope=process.routeleap_scope))
                     self.observed = (process.routeleap_scope, executable_path)
                     return
-        raise ValueError("Launch this application from RouteLeap first.")
+        raise ValueError("Wait for a dedicated application group or launch this app from RouteLeap.")
 
     def stop_observation(self):
         self._enqueue(dict(op="stop_observation"))
@@ -168,9 +173,13 @@ class Session:
                     self.approved = True
                     continue
                 if event.get("event") == "status":
+                    if event.get("revision", 0) != self.revision:
+                        # A previous snapshot can arrive after Reset, Forget or
+                        # an app edit. It must never repopulate preferences.
+                        continue
                     self.active_apps = event.get("apps", False)
-                    self.scopes = {rule["path"]: row["scope"] for rule, row in zip(
-                        self.options.get("app_rules", []), event.get("applications", [])) if row.get("scope")}
+                    self.scopes = {row["path"]: row["scope"] for row in event.get("applications", [])
+                                   if row.get("scope") and row.get("path")}
                     sample = event.pop("observation", None)
                     if sample and self.observed and sample.pop("scope", None) == self.observed[0]:
                         event["observation"] = dict(sample, executable=self.observed[1])

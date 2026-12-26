@@ -2,10 +2,10 @@
 """Bounded, session-local DNS observations. Never store captured addresses."""
 import concurrent.futures
 import functools
-import ipaddress
+from collections import deque
 from pathlib import Path
 import threading
-import time
+from typing import NamedTuple
 from . import engine
 from .filters import public_name, protected
 
@@ -43,18 +43,69 @@ def valid_scopes(scopes, rules):
     return set(scopes)
 
 
+class Lease(NamedTuple):
+    mode: str
+    values: dict
+    expires: float
+    dns_until: float
+
+
+class Probe(NamedTuple):
+    mode: str
+    expected: frozenset
+    dns_until: float
+    deadline: float
+    cancel: threading.Event
+    task: concurrent.futures.Future
+
+
 class Discovery:
     def __init__(self, decisions, filters):
         self.decisions = decisions
         self.filters = filters
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-        self.cancel = threading.Event()
         self.pending = {}
         self.records = {}
         self.scopes = set()
         self.names = {}
+        self.known = {}
+        self.seeds = []
+        self.seed_until = 0
+        self.starts = deque()
         self.enabled = self.dirty = False
         self.held = 0
+        self.last_apply = 0
+
+    def _eligible(self, host):
+        return (public_name(host) and not protected(host) and host not in self.names
+                and not self.filters.blocked(host))
+
+    def restore(self, cached):
+        if (not isinstance(cached, list) or len(cached) > CAPACITY
+                or any(not public_name(h) for h in cached)):
+            raise ValueError("Invalid saved sites.")
+        self.known = dict.fromkeys(h for h in cached if self._eligible(h))
+        # Like Windows, only warm the most recent 16 names in a short window.
+        # Others wait for a real user lookup and do not consume probe slots.
+        self.seeds = list(self.known)[-16:]
+        self.seed_until = engine.lease_time() + 2
+
+    def _cancel(self, host):
+        job = self.pending.pop(host, None)
+        if job:
+            job.cancel.set()
+            job.task.cancel()
+
+    def _drop(self, host):
+        if self.records.pop(host, None) is not None:
+            self.dirty = True
+            self.last_apply = 0
+
+    def forget(self, host):
+        self._cancel(host)
+        self._drop(host)
+        self.known.pop(host, None)
+        self.dirty = True
         self.last_apply = 0
 
     def configure(self, rules, scopes, enabled, reset=False):
@@ -63,78 +114,132 @@ class Discovery:
             raise ValueError("Invalid learning setting.")
         self.names = {r["target"]: r["mode"] for r in rules}
         self.enabled = enabled
-        self.cancel.set()
-        self.cancel = threading.Event()
-        for *_, future in self.pending.values():
-            future.cancel()
-        self.pending.clear()
-        # Invalidate candidates on policy change. A manual scope is not a learned rule.
-        self.records = {h: r for h, r in self.records.items()
-                        if h not in self.names and r[0] == "tunnel" and self.covered(h)}
+        for host in list(self.pending):
+            self._cancel(host)
+        # Pausing stops discovery of *new* names. Existing decisions still
+        # expire, and must pass shared-IP policy again after every edit.
+        self.known = {h: None for h in self.known if not reset and self._eligible(h)}
+        self.records = {h: r for h, r in self.records.items() if self._eligible(h)
+                        and ((r.mode == "tunnel" and self.covered(h)) or
+                             (r.mode == "auto" and not reset and not self.covered(h)))}
         self.dirty = True
+        self.last_apply = 0
         if reset:
+            self.seeds.clear()
             self.held = 0
 
     def covered(self, host):
         return any(host.endswith("." + parent) for parent in self.scopes)
 
     def queue(self, host, ips, ttl, cached=False):
-        if (not public_name(host) or protected(host) or host in self.names or self.filters.blocked(host)
-                or not 0 < ttl or host in self.pending):
+        if not self._eligible(host):
             return
         covered = self.covered(host)
-        if not (covered or self.enabled or cached):
+        if not (covered or self.enabled or cached or host in self.known):
             return
-        now = time.monotonic()
+        if ttl <= 0 or (not cached and not 1 <= len(ips) <= 16):
+            self._cancel(host)
+            self._drop(host)
+            return
+        now = engine.lease_time()
+        expected = frozenset(ips)
+        until = now + min(ttl, 300)
+        job = self.pending.get(host)
+        if job:
+            if not expected or job.expected == expected:
+                self.pending[host] = job._replace(dns_until=min(job.dns_until, until))
+                return
+            # A late result can never replace a newer DNS answer.
+            self._cancel(host)
         old = self.records.get(host)
-        if old and old[2] > now and (not ips or set(old[1]) == set(ips)):
+        if old and old.expires > now and (not ips or set(old.values) == expected):
+            self.records[host] = old._replace(expires=min(old.expires, until), dns_until=until)
+            if until < old.expires:
+                self.dirty = True
             return
-        if old:
-            self.records.pop(host)
-            self.dirty = True
-        if (len(self.pending) >= 16 or len(self.records) + len(self.pending) >= CAPACITY):
+        self._drop(host)
+        mode = "tunnel" if covered else "auto"
+        self._submit(host, mode, expected, until, now)
+
+    def _submit(self, host, mode, expected, until, now):
+        while self.starts and self.starts[0] <= now - 1:
+            self.starts.popleft()
+        if (len(self.pending) >= 16 or len(self.starts) >= 16 or
+                len(set(self.records) | set(self.pending) | {host}) > CAPACITY):
             self.held += 1
             return
-        if not cached and not 1 <= len(ips) <= 16:
-            return
-        mode = "tunnel" if covered else "auto"
-        rule = dict(target=host, mode=mode)
+        self.starts.append(now)
         net = self.decisions.net
-        task = self.pool.submit(engine.observe, rule, net.profile, net.endpoint, self.cancel)
-        self.pending[host] = mode, set(ips), now + min(ttl, 60), task
+        cancel = threading.Event()
+        deadline = min(until, now + 12)
+        task = self.pool.submit(engine.observe, dict(target=host, mode=mode),
+                                net.profile, net.endpoint, cancel, expected=expected, deadline=deadline)
+        self.pending[host] = Probe(mode, expected, until, deadline, cancel, task)
+
+    def _warm(self, now):
+        if len(self.pending) >= 2:
+            return
+        if now < self.seed_until:
+            while self.seeds:
+                host = self.seeds.pop()
+                if host in self.known and host not in self.pending and host not in self.records:
+                    self.queue(host, (), 60, cached=True)
+                    return
+        # Refresh only verified or explicitly scoped candidates with time
+        # remaining on the original DNS answer. Do not poll healthy sites.
+        for host, row in self.records.items():
+            if (row.expires - now <= 8 and row.dns_until > row.expires
+                    and host not in self.pending and (row.mode == "tunnel" or host in self.known)):
+                self._submit(host, row.mode, frozenset(row.values), row.dns_until, now)
+                # At most one renewal attempt per DNS sample.
+                self.records[host] = row._replace(dns_until=row.expires)
+                return
 
     def tick(self, events=()):
-        now = time.monotonic()
-        for host, (_, _, expiry) in list(self.records.items()):
-            if expiry <= now:
-                del self.records[host]
-                self.dirty = True
+        now = engine.lease_time()
+        for host, row in list(self.records.items()):
+            if row.expires <= now:
+                self._drop(host)
+        for host, job in list(self.pending.items()):
+            if min(job.deadline, job.dns_until) <= now:
+                self._cancel(host)
         for host, ips, ttl in events:
             self.queue(host, ips, ttl)
-        for host, (mode, expected, expiry, task) in list(self.pending.items()):
-            if not task.done():
+        for host, job in list(self.pending.items()):
+            if not job.task.done():
                 continue
             del self.pending[host]
             try:
-                result = task.result()
-            except (OSError, ValueError, TimeoutError):
+                result = job.task.result()
+            except (OSError, ValueError, TimeoutError, concurrent.futures.CancelledError):
                 continue
-            # Require independent current address agreement, including after DNS rotation.
-            if not result or expiry <= now or (expected and set(result) != expected):
+            if (not result or min(job.deadline, job.dns_until) <= engine.lease_time()
+                    or (job.expected and set(result) != job.expected)):
                 continue
-            self.records[host] = mode, result, expiry
+            self.records[host] = Lease(job.mode, result, min(job.dns_until, now + 60), job.dns_until)
             self.dirty = True
-        if not self.dirty or now - self.last_apply < .25:
-            return False
-        self.last_apply = now
-        self.dirty = False
-        self.decisions.extra = [(dict(target=h, mode=mode), values)
-                                for h, (mode, values, _) in self.records.items()]
-        if not self.decisions.pending:
-            self.decisions.publish()
-            return True
-        return False
+        self._warm(now)
+        changed = False
+        if self.dirty and (not self.last_apply or now - self.last_apply >= .25):
+            self.last_apply = now
+            self.dirty = False
+            self.decisions.extra = [(dict(target=h, mode=r.mode, expires=r.expires), r.values)
+                                    for h, r in self.records.items()]
+            if self.decisions.pending:
+                self.decisions.withdraw_expired()
+            else:
+                self.decisions.publish()
+                changed = True
+        for item in self.decisions.items:
+            host = item["target"]
+            if (item.get("source") == "learned" and item["result"] == "tunnel"
+                    and host in self.records and host not in self.known):
+                if len(self.known) >= CAPACITY:
+                    self.known.pop(next(iter(self.known)))
+                self.known[host] = None
+        return changed
 
     def close(self):
-        self.cancel.set()
+        for host in list(self.pending):
+            self._cancel(host)
         self.pool.shutdown(wait=False, cancel_futures=True)
