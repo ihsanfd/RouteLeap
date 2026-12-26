@@ -111,6 +111,17 @@ def relaunch():
 def launcher():
     # No tray owner yet. The actual installed launcher must exit on Alt+F4.
     require(not W.QSystemTrayIcon.isSystemTrayAvailable(), 'Expected an empty desktop')
+    def stop(expected):
+        result = subprocess.run([BIN, '--emergency-stop'], timeout=6, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True)
+        require(result.returncode == expected, 'Unexpected emergency command response')
+        if not expected:
+            require('No active RouteLeap connection' in result.stdout, 'Unexpected connection state')
+
+    action = Path('/usr/share/applications/routeleap.desktop').read_text()
+    require('[Desktop Action EmergencyStop]' in action and 'Exec=' + BIN + ' --emergency-stop' in action,
+            'Desktop emergency action missing')
+    stop(3)
     with process(BIN) as first:
         def visible():
             require(first.poll() is None, 'Packaged launcher exited prematurely')
@@ -121,11 +132,15 @@ def launcher():
         focus(wid)
         x('windowminimize', wid)
         wait(lambda: not visible(), 'window minimization')
+        stop(0)
+        require(not visible(), 'Idle stop command raised a hidden panel')
         relaunch()
         wait(lambda: visible() == [wid], 'single instance restore after a second launch')
         focus(wid)
         key('alt+F4')
         require(first.wait(timeout=6) == 0, 'Window did not quit without a tray')
+    stop(3)
+    print('PASS: packaged emergency action handled a minimized idle panel; no new panel on absent session', flush=True)
     print('PASS: installed /usr/bin/routeleap, X11 minimize, same-window restore and normal close', flush=True)
 
 

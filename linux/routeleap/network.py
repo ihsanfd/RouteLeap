@@ -208,8 +208,13 @@ class Network:
                 fn(*args)
             except Exception:
                 errors.append("cleanup")
-        if self.apps is not None and not self.app_started:
-            remove(self.apps.close)
+        if self.apps is not None:
+            # The guardian owns the nft table, the helper owns the session
+            # socket link. Release it even when closing a fully active table.
+            if self.app_started:
+                remove(self.apps.sockets.close)
+            else:
+                remove(self.apps.close)
         self.apps = None
         self.app_started = False
         if self.guard is not None:

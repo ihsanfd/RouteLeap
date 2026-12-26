@@ -46,6 +46,7 @@ PY
 dbus-run-session -- bash tests/keyring.sh
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   bash tests/desktop_live.sh
+  bash tests/wayland.sh
   # Third-party availability is an observation outside the isolated network.
   /usr/bin/python3 -IB tests/service_smoke.py --public-get || {
     [[ $? == 1 ]] || exit 1

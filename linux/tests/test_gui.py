@@ -53,6 +53,7 @@ class PanelTest(unittest.TestCase):
 
     def test_connect_and_cancel(self):
         w = self.window
+        self.assertIn(gui.__version__.replace('-preview.', ' Preview '), w.windowTitle())
         self.assertTrue(w.connect_button.isEnabled())
         with patch.object(gui.profiles_ui, 'first_connection') as first:
             w.connect_button.click()

@@ -8,3 +8,9 @@ Type=Application
 Terminal=false
 Categories=Network;
 StartupNotify=true
+Actions=EmergencyStop;
+
+[Desktop Action EmergencyStop]
+Name=Emergency stop
+Name[tr]=Acil durdur
+Exec=/usr/bin/routeleap --emergency-stop

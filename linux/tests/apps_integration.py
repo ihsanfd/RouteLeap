@@ -307,6 +307,18 @@ def _test_auto(routes, selected, other, destination, port, direct, address, chec
             expect(routes.refresh(), 1)
             new(address, "rlwgpeer")
             routes.set_rules([])
+            if routes.sockets.fd is not None:
+                raise AssertionError("Empty socket policy retained a link")
             new(direct, "rlpeer")
+            # Simulate an older kernel without changing any host BPF setting.
+            with patch.object(routes.sockets, "start"):
+                expect(routes.set_rules([path]), 1)
+                new(address, "rlwgpeer")
+                with _fixture(second, other, uid, destination, port) as unrelated:
+                    expect(routes.refresh(), 0, "shared")
+                    unrelated(direct, "rlpeer")
+                    new(direct, "rlpeer")
+                routes.set_rules([])
+            print("PASS: unavailable socket hook falls back to verified dedicated scopes", flush=True)
     print("PASS: existing and new app paths, same-name executables, direct over site, "
           "shared-scope isolation, selected counters, unchanged cgroups", flush=True)

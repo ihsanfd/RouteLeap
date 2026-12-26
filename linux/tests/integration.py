@@ -42,6 +42,8 @@ TARGETS = FIRST, SECOND, CONTROL
 DOMAIN = "linux-probe.routeleap.net"
 HEALTHY = "linux-control.routeleap.net"
 UNLISTED = "linux-unlisted.routeleap.net"
+PEER_NAME = "linux-peer.routeleap.net"
+PEER_ADDRESSES = ("93.184.216.37", "93.184.216.38")
 CAFILE = "/etc/ssl/certs/ca-certificates.crt"
 TLS_CERT, TLS_KEY = "/dev/shm/leaf.crt", "/dev/shm/leaf.key"
 UDP_INFO = getattr(socket, "IP_PKTINFO", 8)  # Linux uapi/linux/in.h
@@ -126,7 +128,8 @@ def private_hosts(enabled, auto=False):
         fixture = Path("/dev/shm/routeleap-hosts")
         with fixture.open("x", encoding="ascii") as stream:
             stream.write(f"127.0.0.1 localhost\n{FIRST} {DOMAIN}\n{SECOND} {HEALTHY}\n"
-                         f"{CONTROL} {UNLISTED} routeleap.net\n")
+                         f"{CONTROL} {UNLISTED} routeleap.net\n"
+                         f"{PEER_ADDRESSES[0]} {PEER_NAME}\n{PEER_ADDRESSES[1]} {PEER_NAME}\n")
         run("mount", "-n", "--bind", str(fixture), "/etc/hosts")
         try:
             require(os.path.samefile(fixture, "/etc/hosts"), "failed to isolate /etc/hosts")
@@ -213,7 +216,7 @@ def peer():
     ip("addr", "add", SERVER_ADDR + "/30", "dev", SERVER_IF)
     ip("addr", "add", "192.168.45.2/30", "dev", SERVER_IF)
     ip("link", "set", SERVER_IF, "up")
-    for addr in TARGETS:
+    for addr in TARGETS + PEER_ADDRESSES:
         ip("addr", "add", addr + "/32", "dev", "lo")
     secret, pub = keypair()
     ip("link", "add", WG_PEER, "type", "wireguard")
@@ -755,6 +758,57 @@ def session(profile, abrupt_eof, apps=False, domains=False, auto=False):
         worker.stdout.close()
 
 
+def alternate_peer_check(profile):
+    """Drop replies from just the initial synthetic address, regardless of libc order."""
+    before = snapshot()
+    records = run("getent", "ahostsv4", PEER_NAME).splitlines()
+    choices = list(dict.fromkeys(row.split()[0] for row in records))
+    require(sorted(choices) == sorted(PEER_ADDRESSES), "unexpected peer resolution")
+    first, second = choices
+    for addr in choices:
+        route = json.loads(ip("-j", "-4", "route", "get", addr))[0]
+        require(route["dev"] == CLIENT_IF and route.get("gateway") == SERVER_ADDR,
+                "candidate is outside the isolated veth")
+    profile = profile.replace(f"Endpoint = {SERVER_ADDR}:", f"Endpoint = {PEER_NAME}:")
+    run("nft", "-f", "-", data=(
+        "create table ip peer_loss\n"
+        "add chain ip peer_loss local_in { type filter hook input priority filter; policy accept; }\n"
+        f"add rule ip peer_loss local_in ip saddr {first} udp sport 51820 counter drop\n"))
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        reader = Events(worker.stdout)
+        started = time.monotonic()
+        send(worker.stdin, {"op": "connect", "profile": profile,
+                            "rules": rules(FIRST, SECOND), "apps": False})
+        initial = expect_ready(reader, FIRST)
+        current = run("wg", "show", WG_IF, "endpoints").split()
+        require(not initial["handshake"] and current[-1] == f"{first}:51820",
+                "expected unavailable initial endpoint")
+        end = started + 42
+        while True:
+            event = reader.read(end)
+            require(event["event"] != "error", "peer retry failed")
+            if event["event"] == "status" and event["handshake"]:
+                break
+        require(time.monotonic() - started >= 10, "premature retry")
+        require(run("wg", "show", WG_IF, "endpoints").split() == [current[0], f"{second}:51820"],
+                "peer identity, endpoint or port mismatch")
+        require(json.loads(ip("-j", "link", "show", WG_IF))[0]["mtu"] == 1420, "MTU changed")
+        drops = run("nft", "list", "chain", "ip", "peer_loss", "local_in")
+        require("counter packets" in drops and "counter packets 0 " not in drops,
+                "first endpoint failure was not exercised")
+        paths("same peer after handshake timeout", FIRST)
+        send(worker.stdin, {"op": "disconnect"})
+        require(worker.wait(timeout=10) == 0, "peer fallback disconnect failed")
+    finally:
+        terminate(worker)
+        worker.stdin.close()
+        worker.stdout.close()
+        run("nft", "delete", "table", "ip", "peer_loss")
+    require(snapshot() == before, "peer fallback left network state behind")
+    print("PASS: same-key alternate endpoint, real handshake, MTU, TCP+UDP, cleanup", flush=True)
+
+
 def latency_check(profile):
     """Time only CONTROL, which is absent from both the tunnel and direct lists."""
     before = snapshot()
@@ -953,6 +1007,7 @@ def main(domains, auto):
         session(profile, abrupt_eof=False, apps="--apps" in sys.argv, domains=domains, auto=auto)
         session(profile, abrupt_eof=True)
         if auto:
+            alternate_peer_check(profile)
             doctor_check(profile)
             game_check(profile)
             learning_check(profile)

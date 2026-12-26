@@ -10,9 +10,14 @@ from routeleap.client import read_profile
 
 parser = argparse.ArgumentParser(description="RouteLeap Linux desktop")
 parser.add_argument("--version", action="version", version="RouteLeap Linux " + __version__)
-parser.add_argument("--check-profile", metavar="FILE", help="validate a WireGuard profile offline")
-parser.add_argument("--login", action="store_true", help="honor a configured login connection")
+action = parser.add_mutually_exclusive_group()
+action.add_argument("--check-profile", metavar="FILE", help="validate a WireGuard profile offline")
+action.add_argument("--login", action="store_true", help="honor a configured login connection")
+action.add_argument("--emergency-stop", action="store_true", help="ask your running panel to disconnect")
 opts = parser.parse_args()
+if opts.emergency_stop:
+    from routeleap.emergency import main
+    raise SystemExit(main())
 if opts.check_profile:
     try:
         read_profile(opts.check_profile)

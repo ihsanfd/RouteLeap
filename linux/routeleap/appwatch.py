@@ -111,7 +111,7 @@ def _dedicated(root, group, uid, exe, candidate):
     return Scope(group, identity)
 
 
-def discover(uid, root, user_group, rules, sockets=None):
+def discover(uid, root, user_group, rules, sockets=None, socket_parent=None):
     """Return effective group policies and matching observations in rule order."""
     status = [dict(state="waiting", count=0, scope="") for _ in rules]
     matched = [set() for _ in rules]
@@ -126,6 +126,7 @@ def discover(uid, root, user_group, rules, sockets=None):
             names[os.path.basename(row["path"])] = index
 
     prefix = user_group + "/"
+    tag_prefix = (socket_parent or user_group) + "/"
     own = 0
     for proc in _PROC.iterdir():
         if not proc.name.isdigit():
@@ -150,7 +151,7 @@ def discover(uid, root, user_group, rules, sockets=None):
                 continue
             examined.add((group, exe))
             unit = group.removeprefix(prefix)
-            if (sockets and group.startswith(prefix) and not unit.startswith("routeleapdirect.slice/")
+            if (sockets and group.startswith(tag_prefix) and not unit.startswith("routeleapdirect.slice/")
                     and _member(proc, uid, exe, group)):
                 choices = [i for i in indexes if i in sockets and sockets[i].matches(proc)]
                 path = root / group

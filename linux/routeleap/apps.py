@@ -195,8 +195,8 @@ add chain {self.table} socket_app
 add chain {self.table} select_app {{ type route hook output priority mangle; policy accept; }}
 add rule {self.table} select_app ip daddr @bypass return
 add rule {self.table} select_app fib daddr type != unicast return
-add rule {self.table} select_app meta skuid {self.uid} socket cgroupv2 level {level} "{direct}" oifname "rlwg0" meta mark set {_DIRECT} return
-add rule {self.table} select_app meta skuid {self.uid} socket cgroupv2 level {level} "{direct}" return
+add rule {self.table} select_app meta mark 0 meta skuid {self.uid} socket cgroupv2 level {level} "{direct}" oifname "rlwg0" meta mark set {_DIRECT} return
+add rule {self.table} select_app meta mark 0 meta skuid {self.uid} socket cgroupv2 level {level} "{direct}" return
 add rule {self.table} select_app meta skuid {self.uid} meta mark != 0 jump socket_app
 add rule {self.table} select_app meta mark 0 meta skuid {self.uid} jump watch_app
 add rule {self.table} select_app meta mark 0 meta skuid {self.uid} socket cgroupv2 level {level} "{group}" meta mark set {_MARK}
@@ -215,19 +215,30 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             _nft(f"flush set {self.table} bypass\nadd element {self.table} bypass {{ {elements} }}\n")
             self._bypass = elements
 
+    def _socket_parent(self, parent):
+        # Terminals in login session scopes can be siblings of user@.service.
+        # Never move above the desktop account's own cgroup.
+        own = f"user.slice/user-{self.uid}.slice"
+        return own if parent == f"{own}/user@{self.uid}.service" else parent
+
     def set_rules(self, rules):
         if not self._active:
             raise RuntimeError("App routing is inactive")
         rules = validate_app_rules(rules)
         group = _check_slice(self.uid).rsplit("/", 1)[0]
         had_tags = bool(self.sockets.rules)
-        self.sockets.start(self.uid, _CGROUP / group, rules)
+        self.sockets.start(self.uid, _CGROUP / self._socket_parent(group), rules)
         if self.sockets.rules or had_tags:
             lines = [f"flush chain {self.table} socket_app"]
             for index, item in self.sockets.rules.items():
                 tag = hex(item.mark)
                 select = (f"add rule {self.table} socket_app meta mark {tag} "
                           f"socket mark {tag} ")
+                direct = _check_slice(self.uid, direct=True)
+                level = direct.count("/") + 1
+                launched = select + f'socket cgroupv2 level {level} "{direct}"'
+                lines.append(launched + f' oifname "rlwg0" meta mark set {_DIRECT} return')
+                lines.append(launched + " return")
                 if rules[index]["mode"] == "direct":
                     lines.append(select + f'oifname "rlwg0" meta mark set {_DIRECT}')
                 else:
@@ -270,7 +281,8 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             raise RuntimeError("App routing is inactive")
         try:
             parent = _check_slice(self.uid).rsplit("/", 1)[0]
-            policy, groups, status = discover(self.uid, _CGROUP, parent, self._rules, self.sockets.rules)
+            policy, groups, status = discover(self.uid, _CGROUP, parent, self._rules,
+                                              self.sockets.rules, self._socket_parent(parent))
             self._apply_policy(policy)
         except (OSError, RuntimeError):
             # Never let a previous positive match stand after discovery failed.

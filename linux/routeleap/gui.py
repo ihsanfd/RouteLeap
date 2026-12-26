@@ -11,7 +11,9 @@ from pathlib import Path
 
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
-from . import vault, preferences, profiles_ui
+from . import vault, preferences, profiles_ui, __version__
+
+_VERSION_LABEL = 'Linux ' + __version__.replace('-preview.', ' Preview ')
 from .controls import Controls
 from . import updates, update_ui
 
@@ -283,7 +285,7 @@ class Panel(Controls, W.QWidget):
         self.cache_timer.timeout.connect(self.flush_cache)
         self.setObjectName('window')
         self.setWindowIcon(icon())
-        self.setWindowTitle('RouteLeap · Linux 0.1.0 Preview 2')
+        self.setWindowTitle('RouteLeap · ' + _VERSION_LABEL)
         self.setStyleSheet(CSS)
         self.resize(874, 708)
         layout = W.QVBoxLayout(self)
@@ -302,7 +304,7 @@ class Panel(Controls, W.QWidget):
         if self.auto_check.isChecked():
             self.release_timer.start(10000)
         self.check_updates = button(self.check_release)
-        row(layout, logo, label('title', 'RouteLeap'), label('tag', 'Linux 0.1.0 Preview 2'), None,
+        row(layout, logo, label('title', 'RouteLeap'), label('tag', _VERSION_LABEL), None,
             self.auto_check, self.check_updates, self.lang)
 
         hero = W.QFrame()
@@ -386,7 +388,12 @@ class Panel(Controls, W.QWidget):
         self.clear = button(self.clear_log)
         diagnostics.addWidget(self.history, 1)
         self.diagnose = button(lambda: self.call(self.session.diagnose), 'primary')
-        row(diagnostics, self.clear, None, self.diagnose)
+        self.shortcut_session = None
+        self.shortcut_switch = W.QCheckBox()
+        if os.environ.get('XDG_SESSION_TYPE') != 'wayland':
+            self.shortcut_switch.hide()
+        self.shortcut_switch.clicked.connect(self.toggle_shortcut)
+        row(diagnostics, self.clear, self.shortcut_switch, None, self.diagnose)
         self.message = label()
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
@@ -402,8 +409,6 @@ class Panel(Controls, W.QWidget):
             self.tray.setContextMenu(menu)
             self.tray.activated.connect(self.activate)
             self.tray.show()
-        self.emergency_key = W.QShortcut(G.QKeySequence("Ctrl+Alt+F10"), self)
-        self.emergency_key.activated.connect(self.emergency_stop)
         self.translate()
         self.hint()
         self.timer = C.QTimer(self)
@@ -472,6 +477,10 @@ class Panel(Controls, W.QWidget):
                                    'WireGuard el sıkışması karşı uca ulaşıldığını gösterir. Site, arama veya oyun başarısı ayrıca kontrol edilir. Olaylar panel açıkken bellekte kalır.'))
         self.history.setPlaceholderText(t('Session events will appear here.', 'Oturum olayları burada görünecek.'))
         self.clear.setText(t('Clear events', 'Olayları temizle'))
+        self.shortcut_switch.setText(t('Emergency shortcut for this session', 'Bu oturum için acil durdurma kısayolu'))
+        self.shortcut_switch.setToolTip(t('Choose a shortcut in your desktop portal or bind this command in Settings.',
+                                          'Masaüstü portalından bir kısayol seçin veya bu komutu ayarlardan atayın.')
+                                        + '\nrouteleap --emergency-stop')
         self.diagnose.setText(t('Check connection', 'Bağlantıyı kontrol et'))
         if self.tray:
             self.tray_exit.setText(t('Quit', 'Çıkış'))
@@ -896,6 +905,26 @@ class Panel(Controls, W.QWidget):
                     message = self.t(message, 'Ağ değişti veya sistem uyandı. Yollar yeniden denetleniyor.')
                 self.log(message, event['event'] == 'error')
 
+    def toggle_shortcut(self, enabled):
+        if self.shortcut_session is not None:
+            self.shortcut_session.close()
+            self.shortcut_session = None
+        if not enabled:
+            return
+        try:
+            from .shortcut import Portal
+            self.shortcut_session = Portal(self)
+            self.shortcut_session.start()
+        except (ImportError, OSError, RuntimeError, ValueError):
+            self.shortcut_failed()
+
+    def shortcut_failed(self):
+        self.shortcut_switch.setChecked(False)
+        self.toggle_shortcut(False)
+        self.log(self.t('Shortcut unavailable or cancelled. Bind this command in desktop settings',
+                        'Kısayol kullanılamıyor veya iptal edildi. Masaüstü ayarlarından şu komutu atayın')
+                 + ' · routeleap --emergency-stop', True)
+
     def restore(self):
         self.showNormal()
         self.raise_()
@@ -922,6 +951,7 @@ class Panel(Controls, W.QWidget):
             return
         if not self.closed:
             self.closed = True
+            self.toggle_shortcut(False)
             if self.cache_timer.isActive():
                 self.flush_cache()
             self.release_timer.stop()
@@ -936,6 +966,7 @@ class Panel(Controls, W.QWidget):
 
 def main(login=False):
     from .client import Session
+    from .emergency import Endpoint
     W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling, True)
     W.QApplication.setAttribute(C.Qt.AA_UseHighDpiPixmaps, True)
     app = W.QApplication([sys.argv[0]])
@@ -948,11 +979,17 @@ def main(login=False):
     except OSError:
         W.QMessageBox.warning(None, 'RouteLeap', 'Cannot access the private desktop runtime directory.')
         return 1
+    stop_endpoint = None
     try:
         session = Session()
         window = Panel(session)
         window.show()
         instance.bind(window.restore)
+        try:
+            stop_endpoint = Endpoint(instance.runtime, window)
+        except OSError:
+            window.log(window.t('Desktop emergency command unavailable. Use Disconnect here.',
+                                'Masaüstü acil durdurma komutu kullanılamıyor. Panelden bağlantıyı kesin.'), True)
         if login:
             C.QTimer.singleShot(0, window.connect_at_login)
         try:
@@ -961,4 +998,6 @@ def main(login=False):
             if not window.closed:
                 session.close()
     finally:
+        if stop_endpoint:
+            stop_endpoint.close()
         instance.close()
