@@ -3,7 +3,7 @@
 import html
 import os
 from PyQt5 import QtCore as C, QtWidgets as W
-from . import preferences, routes_ui, erase
+from . import preferences, routes_ui, erase, service_ui
 from .filters import Filters, protected
 from .discovery import safe_scope
 
@@ -31,7 +31,7 @@ class Controls:
         self.cleanup_task = None
         self.cleanup = button(self.recover_session)
         row(diagnostics, (self.test_host, 1), self.repair, self.cancel_check)
-        row(diagnostics, self.prove, self.cleanup, None, self.copy_report)
+        row(diagnostics, self.prove, self.cleanup, service_ui.build(self), None, self.copy_report)
         row(sites, self.learn, self.scope, None)
         saved = self.page()
         self.learned_search = W.QLineEdit()
@@ -54,7 +54,9 @@ class Controls:
         settings = self.page()
         self.ads, self.trackers, self.check_tunnel, self.startup, self.night, self.beta = [W.QCheckBox() for _ in range(6)]
         self.doh = W.QCheckBox()
-        for checkbox, key in ((self.doh,'doh'), (self.ads,'ads'), (self.trackers,'trackers'), (self.check_tunnel,'check_tunnel'),
+        self.recover_dns, self.prefer_ipv4 = W.QCheckBox(), W.QCheckBox()
+        for checkbox, key in ((self.doh,'doh'), (self.recover_dns,'recover'), (self.prefer_ipv4,'prefer_ipv4'),
+                              (self.ads,'ads'), (self.trackers,'trackers'), (self.check_tunnel,'check_tunnel'),
                               (self.night,'dark'), (self.beta,'preview_updates')):
             checkbox.setChecked(self.config[key])
             checkbox.clicked.connect(lambda v, w=checkbox, k=key: self.preference(w, k, v))
@@ -75,6 +77,7 @@ class Controls:
         row(settings, self.check_tunnel, None)
         row(settings, self.ads, self.trackers, None)
         row(settings, self.doh, None)
+        row(settings, self.recover_dns, self.prefer_ipv4, None)
         row(settings, self.import_list, self.drop_list, (self.list_label, 1))
         settings.addWidget(self.notes)
         settings.addStretch()
@@ -102,6 +105,7 @@ class Controls:
     def labels(self):
         t = self.t
         erase.labels(self)
+        service_ui.labels(self)
         self.tabs.setTabText(3, t("Routes", "Yollar"))
         for i, pair in enumerate((("All routes", "Tüm yollar"), ("Active", "Etkin"),
                                   ("Exclusions", "İstisnalar"), ("Learned", "Öğrenilen"))):
@@ -125,6 +129,8 @@ class Controls:
             (self.beta, "Include previews", "Ön sürümleri dahil et"),
             (self.doh, "Cloudflare HTTPS DNS for selected Smart and Tunnel sites · system DNS fallback",
              "Akıllı ve Tünel siteleri için Cloudflare HTTPS DNS · hata olursa sistem DNS’i"),
+            (self.recover_dns, "Retry failed DNS via Cloudflare", "Hatalı DNS yanıtında Cloudflare’ı dene"),
+            (self.prefer_ipv4, "Prefer IPv4 for selected sites", "Seçili sitelerde IPv4’ü tercih et"),
             (self.ads, "Block ad domains", "Reklam alanlarını engelle"),
             (self.trackers, "Block trackers", "İzleyicileri engelle"),
             (self.check_tunnel, "Check www.cloudflare.com through WireGuard on connect",
@@ -140,6 +146,12 @@ class Controls:
             "Oturum açıldığında seçili profili kullanır. Masaüstü yetkilendirmesi gerekebilir."))
         self.learn.setToolTip(t("Observe your local DNS responses and compare TLS paths in the background. Encrypted DNS can bypass discovery.",
                                 "Yerel DNS yanıtlarını izler ve TLS yollarını arka planda karşılaştırır. Şifreli DNS keşfi atlayabilir."))
+        self.recover_dns.setToolTip(t(
+            "Retry missing names and known block pages only for selected or saved sites. Full HTTPS DNS takes priority.",
+            "Yalnızca seçili veya kayıtlı sitelerde bulunamayan adları ve bilinen engel sayfasını yeniden sorgular. HTTPS DNS önceliklidir."))
+        self.prefer_ipv4.setToolTip(t(
+            "After a public IPv4 answer, hide unsigned AAAA answers and optional IPv6 hints. IPv6 stays enabled.",
+            "Genel IPv4 yanıtından sonra imzasız AAAA kayıtlarını ve isteğe bağlı IPv6 ipuçlarını gizler. IPv6 açık kalır."))
         self.scope.setToolTip(t("Select an eligible tunnel domain to include its subdomains.",
                                 "Alt alanları kapsamak için uygun bir tünel alan adı seçin."))
         self.test_host.setPlaceholderText(t("Site to check with HTTPS HEAD", "HTTPS HEAD ile sınanacak site"))
@@ -149,6 +161,16 @@ class Controls:
                              "DNS denetimleri yerel systemd-resolved IPv4 çözücüsünü kullanır. Şifreli DNS filtreleri atlayabilir. Filtreleri bağlantıdan önce düzenleyin. .txt dosyası örnekleri arasında block ads.example.org, allow safe.example.org, *.ads.example.org ve direct oyun bulunur."))
 
     def preference(self, checkbox, key, value):
+        if key == 'recover' and value:
+            choice = W.QMessageBox.question(self, self.recover_dns.text(), self.t(
+                "When local DNS cannot find a selected or saved site or returns a known block page, "
+                "send that exact name to Cloudflare over HTTPS? This can include previously learned sites.",
+                "Yerel DNS seçili veya kayıtlı bir siteyi bulamazsa ya da bilinen bir engel sayfası döndürürse "
+                "o alan adı HTTPS üzerinden Cloudflare’a gönderilsin mi? Önceden öğrenilen siteler de buna dahildir."),
+                W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
+            if choice != W.QMessageBox.Yes:
+                checkbox.setChecked(False)
+                return
         if not self.save(**{key:value}):
             checkbox.setChecked(not value)
         if key == 'dark':
@@ -358,6 +380,7 @@ class Controls:
     def tools_state(self):
         t = self.t
         erase.state(self)
+        service_ui.state(self)
         self.cleanup.setEnabled(self.status["state"] == "offline" and self.cleanup_task is None and not self.upgrading)
         offline = self.status['state'] == 'offline'
         ready = self.status['state'] == 'ready'
@@ -369,7 +392,8 @@ class Controls:
             self.observe.setToolTip(t(
                 "Select a matched application or launch one here. Only IPv4 packets are counted.",
                 "Eşleşen bir uygulama seçin veya buradan başlatın. Yalnızca IPv4 paketleri sayılır."))
-        for checkbox in (self.doh, self.ads, self.trackers, self.check_tunnel, self.import_list, self.manage_profiles):
+        for checkbox in (self.doh, self.recover_dns, self.prefer_ipv4, self.ads, self.trackers,
+                         self.check_tunnel, self.import_list, self.manage_profiles):
             checkbox.setEnabled(offline)
         self.drop_list.setEnabled(offline and bool(self.config['custom']))
         selected = self.apps.currentRow()

@@ -15,6 +15,7 @@ import dns.rrset
 sys.dont_write_bytecode = True
 sys.path.insert(0, "/usr/lib/routeleap")
 from routeleap.dnsproxy import DNSProxy
+from routeleap import resolver
 
 USER = 65534
 STUBS = ("127.0.0.53", "127.0.0.54")
@@ -54,7 +55,11 @@ def stubs(answers=None):
             ip = answers.get(host) if answers is not None else (
                 "93.184.216.34" if address == STUBS[0] else "93.184.216.35")
             reply = dns.message.make_response(query)
-            if ip:
+            if ip == "NXDOMAIN":
+                reply.set_rcode(dns.rcode.NXDOMAIN)
+            elif ip and query.question[0].rdtype == dns.rdatatype.AAAA:
+                reply.answer.append(dns.rrset.from_text(host + ".", 90, "IN", "AAAA", "2606:4700:4700::1111"))
+            elif ip:
                 reply.answer.append(dns.rrset.from_text(host + ".", 90, "IN", "A", ip))
             data = reply.to_wire()
             if stream:
@@ -73,19 +78,19 @@ def stubs(answers=None):
         yield seen
 
 
-def ask(name, address=STUBS[0], tcp=False, uid=USER, port=53):
+def ask(name, address=STUBS[0], tcp=False, uid=USER, port=53, typ="A"):
     code = """
 import sys, dns.query, dns.message, dns.rcode
-name, address, tcp, port = sys.argv[1:]
+name, address, tcp, port, typ = sys.argv[1:]
 fn = dns.query.tcp if tcp == "1" else dns.query.udp
 try:
-    r = fn(dns.message.make_query(name, "A"), address, port=int(port), timeout=1.5)
+    r = fn(dns.message.make_query(name, typ), address, port=int(port), timeout=1.5)
     print(r.answer[0][0].address if r.answer else dns.rcode.to_text(r.rcode()))
 except (dns.exception.Timeout, OSError):
     print("unreachable")
 """
     return subprocess.check_output(
-        [sys.executable, "-IB", "-c", code, name, address, str(int(tcp)), str(port)],
+        [sys.executable, "-IB", "-c", code, name, address, str(int(tcp)), str(port), typ],
         cwd="/", user=uid, group=uid, extra_groups=(), text=True, timeout=5).strip()
 
 
@@ -162,7 +167,21 @@ def main():
             require(ask("hotjar.com", uid=65533, tcp=True, port=p.port) == "unreachable", "TCP high port exposed")
             p.update(False, False, "")
             require(ask("hotjar.com") == "93.184.216.34", "live policy update failed")
+            site, control = "chosen.routeleap.net", "untouched.routeleap.net"
+            resolver.configure(False, [dict(target=site, mode="auto"), dict(target=control, mode="direct")],
+                               [], prefer_ipv4=True)
+            full = "2606:4700:4700::1111"
+            require(ask(site, typ="AAAA") == full, "premature AAAA suppression")
+            require(ask(site) == "93.184.216.34", "A confirmation missing")
+            require(ask(site, tcp=True, typ="AAAA") == "NOERROR", "selected AAAA not NODATA")
+            require(ask(site, uid=65533, typ="AAAA") == full, "unrelated user's AAAA affected")
+            require(ask(control) == "93.184.216.34" and ask(control, typ="AAAA") == full,
+                    "direct AAAA affected")
+            resolver.configure(False, [], [])
+            require(ask(site, typ="AAAA") == full, "AAAA not restored")
+            print("PASS: opt-in AAAA preference after public A evidence, direct and UID exceptions, reset")
         finally:
+            resolver.configure(False, [], [])
             p.close()
         p.close()
         require(ask("doubleclick.net") == "93.184.216.34", "DNS not restored")

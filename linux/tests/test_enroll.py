@@ -28,7 +28,8 @@ def reply(value, status=200):
     conn = Mock()
     response = conn.getresponse.return_value
     response.status = status
-    response.read.return_value = value if isinstance(value, bytes) else json.dumps(value).encode()
+    response.length = 0
+    response.read1.side_effect = [value if isinstance(value, bytes) else json.dumps(value).encode(), b""]
     return conn
 
 
@@ -88,7 +89,7 @@ class TestEnrollment(unittest.TestCase):
                                     model="Linux PC", locale="en_US", fcm_token="",
                                     install_id="", serial_number=""))
         self.assertNotIn(PRIVATE, raw)
-        conn.getresponse.return_value.read.assert_called_once_with(65537)
+        self.assertEqual(conn.getresponse.return_value.read1.call_args_list[0].args, (65537,))
         conn.close.assert_called_once()
         for sensitive in (TOKEN, ID, PUBLIC):
             self.assertNotIn(sensitive, result)
@@ -135,7 +136,7 @@ class TestEnrollment(unittest.TestCase):
             self.reject()
             self.connect.assert_called_once()
             conn.request.assert_called_once()
-            conn.getresponse.return_value.read.assert_not_called()
+            conn.getresponse.return_value.read1.assert_not_called()
             conn.close.assert_called_once()
         failed = reply(config())
         failed.request.side_effect = TimeoutError(TOKEN + PRIVATE)
@@ -179,6 +180,37 @@ class TestEnrollment(unittest.TestCase):
             self.connect.return_value = reply(config(endpoint))
             profile = parse_profile(enroll.register(accepted=True))
             self.assertEqual((profile.endpoint_host, profile.endpoint_port), ("1.1.1.1", port))
+
+    def test_bounded_chunks_errors_and_transport_redaction(self):
+        raw = json.dumps(config()).encode()
+        conn = reply({})
+        self.connect.return_value = conn
+        response = conn.getresponse.return_value
+        response.read1.side_effect = [raw[:8], raw[8:], b""]
+        self.assertEqual(parse_profile(enroll.register(accepted=True)).endpoint_host, HOST)
+        self.assertEqual(response.read1.call_args_list[1].args, (65529,))
+        response.read1.side_effect = [raw, b""]
+        response.length = 1
+        self.reject()
+        for status in (403, 429, 500):
+            self.connect.return_value = reply({"token": TOKEN}, status)
+            with self.assertRaises(enroll.RegistrationError) as err:
+                enroll.register(accepted=True)
+            self.assertEqual((err.exception.kind, err.exception.status), ("http", status))
+            self.assertNotIn(TOKEN, str(err.exception))
+        self.connect.side_effect = OSError(TOKEN)
+        with self.assertRaises(enroll.RegistrationError) as err:
+            enroll.register(accepted=True)
+        self.assertEqual(err.exception.kind, "network")
+        self.assertNotIn(TOKEN, str(err.exception))
+
+    def test_alternate_endpoint_only_from_same_peer(self):
+        for host in (None, "x..cloudflareclient.com:2408", "bad.invalid:51820"):
+            self.connect.return_value = reply(config(dict(host=host, v4="1.1.1.1:51820")))
+            profile = parse_profile(enroll.register(accepted=True))
+            self.assertEqual((profile.endpoint_host, profile.endpoint_port), ("1.1.1.1", 51820))
+        self.connect.return_value = reply(config(dict(host=None, v4="127.0.0.1:2408")))
+        self.reject()
 
     def test_expired_deadline_and_local_failure_prevent_transmission(self):
         with patch.object(enroll.time, "monotonic", side_effect=[0, 16]):

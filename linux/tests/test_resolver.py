@@ -130,3 +130,114 @@ class HttpTransportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolver._post("1.1.1.1", b"test", resolver._now() + 2)
             self.assertEqual(sock.connect.call_count, 2)
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(resolver.configure, False, [], [])
+        self.now = self.enterContext(patch.object(resolver, "_now", return_value=10))
+        self.post = self.enterContext(patch.object(resolver, "_post"))
+        self.post.side_effect = lambda ip, wire, deadline: (reply(wire, "1.2.3.4"), 1)
+        self.proxy = dnsproxy.DNSProxy(1000)
+        self.addCleanup(self.proxy.close)
+
+    def ask(self, host, address=None, signed=False):
+        req = dns.message.make_query(host, "A")
+        upstream = dns.message.make_response(req)
+        if address:
+            upstream.answer.append(dns.rrset.from_text(host + ".", 60, "IN", "A", address))
+        else:
+            upstream.set_rcode(dns.rcode.NXDOMAIN)
+        if signed:
+            upstream.flags |= dns.flags.AD
+        with patch.object(dnsproxy, "_upstream", return_value=upstream.to_wire()):
+            raw = self.proxy._resolve("127.0.0.53", req.to_wire(), False)
+        return dns.message.from_wire(raw)
+
+    def test_no_generic_nxdomain_or_local_disclosure(self):
+        from routeleap.filters import Filters
+        resolver.configure(False, RULES, [])
+        self.assertEqual(self.ask(HOST).rcode(), dns.rcode.NXDOMAIN)
+        filters = Filters(ads=True, custom="blocked.org")
+        names = ["blocked.org", "ads.doubleclick.net", "mail.gov.tr", "a.local", "direct." + HOST]
+        with patch("routeleap.discovery._suffixes", return_value=frozenset()):
+            resolver.configure(False, RULES, [HOST], recover=True, filters=filters, known=names)
+        for name in names + ["not-a-known-site.org", "intranet." + HOST]:
+            self.assertEqual(self.ask(name).rcode(), dns.rcode.NXDOMAIN)
+        for addr in ("127.0.0.1", "0.0.0.0", "10.0.0.1", "1.1.1.1"):
+            self.assertEqual(self.ask(HOST, addr).answer[0][0].address, addr)
+        self.assertEqual(self.ask(HOST, signed=True).rcode(), dns.rcode.NXDOMAIN)
+        self.post.assert_not_called()
+
+    def test_opted_in_failure_only_and_forget(self):
+        resolver.configure(False, RULES, [], recover=True, known=["saved.org"])
+        self.assertIsNone(resolver.lookup("smart.org"))
+        self.post.assert_not_called()
+        for host, bad in ((HOST, None), ("smart.org", resolver.BLOCK_PAGE), ("saved.org", None)):
+            self.assertEqual(self.ask(host, bad).answer[0][0].address, "1.2.3.4")
+            self.assertEqual(resolver.recover_addresses(host, []), ["1.2.3.4"])
+        self.assertEqual(self.post.call_count, 3)
+        resolver.forget("saved.org")
+        self.assertEqual(self.ask("saved.org").rcode(), dns.rcode.NXDOMAIN)
+        self.assertEqual(self.post.call_count, 3)
+        # A restored system answer takes precedence over cached recovery.
+        self.assertEqual(self.ask(HOST, "8.8.8.8").answer[0][0].address, "8.8.8.8")
+
+    def test_outage_keeps_original_and_backoff(self):
+        names = [f"saved{i}.org" for i in range(10)]
+        resolver.configure(False, RULES, [], recover=True, known=names)
+        self.post.side_effect = TimeoutError()
+        for name in names:
+            self.assertEqual(self.ask(name).rcode(), dns.rcode.NXDOMAIN)
+        self.assertEqual(self.post.call_count, 4 * len(resolver.IPS))
+        self.now.return_value += 3
+        self.ask(names[0])
+        self.assertEqual(self.post.call_count, 4 * len(resolver.IPS))
+
+
+class PreferIPv4Tests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(resolver.configure, False, [], [])
+        self.now = self.enterContext(patch.object(resolver, "_now", return_value=10))
+        self.post = self.enterContext(patch.object(resolver, "_post"))
+        self.proxy = dnsproxy.DNSProxy(1000)
+        self.addCleanup(self.proxy.close)
+
+    def ask(self, name, typ, data, secure=False):
+        req = dns.message.make_query(name, typ, want_dnssec=secure)
+        resp = dns.message.make_response(req)
+        resp.answer.append(dns.rrset.from_text(name + ".", 30, "IN", typ, data))
+        with patch.object(dnsproxy, "_upstream", return_value=resp.to_wire()):
+            raw = self.proxy._resolve("127.0.0.53", req.to_wire(), False)
+        final = dns.message.from_wire(raw)
+        self.assertTrue(req.is_response(final))
+        return final
+
+    def test_ipv4_evidence_required_and_expires(self):
+        addr = "2606:4700:4700::1111"
+        resolver.configure(False, RULES, [], prefer_ipv4=True)
+        self.assertTrue(self.ask(HOST, "AAAA", addr).answer)
+        self.ask(HOST, "A", "1.2.3.4")
+        r = self.ask(HOST, "AAAA", addr)
+        self.assertFalse(r.answer)
+        self.assertEqual(r.rcode(), dns.rcode.NOERROR)
+        self.assertTrue(self.ask(HOST, "AAAA", addr, secure=True).answer)
+        self.assertTrue(self.ask(HOST, "AAAA", "fd00::1").answer)
+        for domain in ("direct." + HOST, "unrelated.org", "mail.gov.tr"):
+            self.ask(domain, "A", "1.2.3.4")
+            self.assertTrue(self.ask(domain, "AAAA", addr).answer)
+        self.now.return_value += 30
+        self.assertTrue(self.ask(HOST, "AAAA", addr).answer)
+        self.post.assert_not_called()
+
+    def test_only_optional_same_name_ipv6hint_is_removed(self):
+        resolver.configure(False, RULES, [], prefer_ipv4=True)
+        self.ask(HOST, "A", "1.2.3.4")
+        for typ in ("SVCB", "HTTPS"):
+            hints = "alpn=h2 ipv6hint=2606:4700:4700::1111 ipv4hint=1.2.3.4"
+            now = self.ask(HOST, typ, "1 . " + hints)
+            self.assertEqual(set(now.answer[0][0].params), {1, 4})
+            for prefix in ("1 . mandatory=ipv6hint ", "1 other.org. "):
+                kept = self.ask(HOST, typ, prefix + hints)
+                self.assertIn(6, kept.answer[0][0].params)
+        self.post.assert_not_called()

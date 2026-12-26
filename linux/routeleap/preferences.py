@@ -10,7 +10,8 @@ from .discovery import valid_scopes
 from .filters import Filters, public_name, protected
 from .profile import parse_profile
 
-FLAGS = ("doh", "learning", "ads", "trackers", "check_tunnel", "auto_check", "dark", "preview_updates")
+FLAGS = ("doh", "recover", "prefer_ipv4", "learning", "ads", "trackers", "check_tunnel",
+         "auto_check", "dark", "preview_updates")
 
 
 def defaults():
@@ -69,7 +70,8 @@ def options(data):
     policy = Filters(data["ads"], data["trackers"], data["custom"])
     if policy.direct_apps and not data["app_mode"] and not data["game"]:
         raise ValueError("Enable app routing for the imported direct rules.")
-    values = {k: data[k] for k in ("ads", "trackers", "custom", "learning", "scopes", "check_tunnel", "doh")}
+    values = {k: data[k] for k in ("ads", "trackers", "custom", "learning", "scopes", "check_tunnel",
+                                   "doh", "recover", "prefer_ipv4")}
     values["cached"] = data["cached"]
     values["app_rules"] = app_rules(data, policy)
     return values

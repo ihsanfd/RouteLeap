@@ -3,9 +3,18 @@
 from pathlib import Path
 
 from PyQt5 import QtCore as C, QtWidgets as W
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from . import client, enroll
 from .profile import parse_profile
+
+
+def profile_identity(text):
+    """Use the same client public key as wg pubkey, independent of file formatting."""
+    profile = parse_profile(text)
+    key = X25519PrivateKey.from_private_bytes(profile._private)
+    return key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 
 
 def _button(text, callback, primary=False):
@@ -25,7 +34,7 @@ def _text(text):
 
 
 class Consent(W.QDialog):
-    def __init__(self, parent, t):
+    def __init__(self, parent, t, connect=False):
         super().__init__(parent)
         self.setWindowTitle(t('Register for Cloudflare WARP', 'Cloudflare WARP kaydı'))
         self.resize(480, 280)
@@ -54,7 +63,9 @@ class Consent(W.QDialog):
         buttons = W.QHBoxLayout()
         buttons.addStretch()
         buttons.addWidget(_button(t('Cancel', 'İptal'), self.reject))
-        self.confirm = _button(t('Register device', 'Cihazı kaydet'), self.accept, True)
+        action = (t("Register and connect", "Kaydol ve bağlan") if connect
+                  else t("Register device", "Cihazı kaydet"))
+        self.confirm = _button(action, self.accept, True)
         self.confirm.setEnabled(False)
         self.agree.toggled.connect(self.confirm.setEnabled)
         buttons.addWidget(self.confirm)
@@ -67,25 +78,38 @@ class Consent(W.QDialog):
 
 class Registration(C.QThread):
     profile = None
+    failure = ("profile", None)
+
+    def __init__(self, parent, *, accepted=False):
+        super().__init__(parent)
+        self.accepted = accepted is True
 
     def run(self):
+        accepted, self.accepted = self.accepted, False
+        if not accepted:
+            return
         try:
-            text = enroll.register(accepted=True)
+            text = enroll.register(accepted=accepted)
             parse_profile(text)
             self.profile = text
+        except enroll.RegistrationError as error:
+            self.failure = (error.kind, error.status)
         except Exception:
             # Neither response bodies nor provider errors belong in the UI.
             self.profile = None
 
 
 class Profiles(W.QDialog):
-    def __init__(self, panel):
+    def __init__(self, panel, first=False):
         super().__init__(panel)
         self.panel, self.t = panel, panel.t
+        self.first = self.connect_after = first
         self.worker = self.pending = None
         t = self.t
         self.setWindowTitle(t('WireGuard profiles', 'WireGuard profilleri'))
-        self.resize(520, 490)
+        if first:
+            self.setWindowTitle(t("First connection", "İlk bağlantı"))
+        self.resize(550, 520)
         layout = W.QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -95,7 +119,7 @@ class Profiles(W.QDialog):
             'Bu cihazda sekiz şifreli profil saklayabilirsiniz. İçe aktardığınız yerel kopya seçilir. '
             'Özgün dosyanız değişmez.')))
         self.entries = W.QListWidget()
-        self.entries.setStyleSheet('QListWidget {background:white;border:1px solid #c9dbd6;border-radius:7px;}'
+        self.entries.setStyleSheet('QListWidget {background:white;color:#153d36;border:1px solid #c9dbd6;border-radius:7px;}'
                                    'QListWidget::item {padding:7px;}'
                                    'QListWidget::item:selected {background:#dff4eb;color:#075947;}')
         self.entries.setTextElideMode(C.Qt.ElideMiddle)
@@ -105,10 +129,12 @@ class Profiles(W.QDialog):
         actions = W.QHBoxLayout()
         self.add = _button(t('Import .conf', '.conf içe aktar'), self.import_file)
         self.warp = _button(t('Register for WARP…', 'WARP’a kaydol…'), self.register)
+        self.replace = _button(t("Replace…", "Değiştir…"), lambda: self.import_file(replace=True))
         self.remove = _button(t('Delete copy', 'Kopyayı sil'), self.delete)
         actions.addWidget(self.add)
         actions.addWidget(self.warp)
         actions.addStretch()
+        actions.addWidget(self.replace)
         actions.addWidget(self.remove)
         layout.addLayout(actions)
         self.note = _text('')
@@ -116,6 +142,14 @@ class Profiles(W.QDialog):
         actions = W.QHBoxLayout()
         self.cancel = _button(t('Close', 'Kapat'), self.reject)
         self.use = _button(t('Select profile', 'Profili seç'), self.activate, True)
+        if first:
+            self.add.setText(t("Import and connect", "İçe aktar ve bağlan"))
+            self.warp.setText(t("Set up WARP…", "WARP kur…"))
+            self.use.setText(t("Select and connect", "Seç ve bağlan"))
+            self.replace.hide()
+            self.remove.hide()
+        self.save_only = _button(t("Save without connecting", "Bağlanmadan kaydet"), self.skip_connection)
+        actions.addWidget(self.save_only)
         actions.addStretch()
         actions.addWidget(self.cancel)
         actions.addWidget(self.use)
@@ -128,8 +162,22 @@ class Profiles(W.QDialog):
             self.notice(t('Disconnect before managing profiles.', 'Profil yönetimi için bağlantıyı kesin.'), True)
 
     def available(self):
-        return (self.worker is None and not self.panel.readonly and
-                self.panel.status['state'] == 'offline')
+        return (self.worker is None and not self.panel.readonly
+                and self.panel.status["state"] == "offline"
+                and not getattr(self.panel, "closed", False)
+                and not getattr(self.panel, "upgrading", False))
+
+    def snapshot(self):
+        cfg = self.panel.config
+        return cfg["active"], cfg["profile"], tuple((s["name"], s["text"]) if s else None
+                                                    for s in cfg["slots"])
+
+    def skip_connection(self):
+        if self.worker is not None:
+            self.connect_after = False
+            self.buttons()
+            self.notice(self.t("Registration will finish without connecting.",
+                               "Kayıt bağlantı kurulmadan tamamlanacak."))
 
     def refresh(self, index):
         self.entries.clear()
@@ -148,7 +196,13 @@ class Profiles(W.QDialog):
         self.entries.setEnabled(self.worker is None)
         self.cancel.setEnabled(self.worker is None)
         self.add.setEnabled(can_edit and None in slots)
-        self.warp.setEnabled(can_edit and None in slots)
+        empty = not any(slots)
+        self.warp.setEnabled(can_edit and empty)
+        self.warp.setToolTip("" if empty else self.t(
+            "WARP registration is for first setup. Use an existing profile.",
+            "WARP kaydı ilk kurulum içindir. Mevcut bir profil seçin."))
+        self.save_only.setVisible(self.worker is not None and self.connect_after)
+        self.replace.setEnabled(can_edit and filled)
         self.remove.setEnabled(can_edit and filled)
         self.use.setEnabled(can_edit and filled and index != self.panel.config['active'])
 
@@ -182,66 +236,118 @@ class Profiles(W.QDialog):
         slots = self.panel.config['slots'].copy()
         if not self.available() or index < 0 or slots[index] is None:
             return
+        before = self.snapshot()
         answer = W.QMessageBox.question(
             self, self.remove.text(),
             self.t('Delete local copy %d? Provider registrations and original files will remain.',
                    '%d numaralı yerel kopya silinsin mi? Sağlayıcı kayıtları ve özgün dosyalar korunur.') % (index + 1),
             W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
-        if answer == W.QMessageBox.Yes:
+        if (answer == W.QMessageBox.Yes and self.snapshot() == before
+                and self.entries.currentRow() == index and self.available()):
             slots[index] = None
             change = dict(active=-1, profile='') if self.panel.config['active'] == index else {}
             if self.save(index, slots=slots, **change):
                 self.notice(self.t('Local copy deleted.', 'Yerel kopya silindi.'))
 
-    def store(self, index, name, text):
-        slots = self.panel.config['slots'].copy()
-        if slots[index] is not None:
+    def store(self, index, name, text, *, replace=False):
+        slots = self.panel.config["slots"].copy()
+        if not self.available() or (slots[index] is not None) != replace:
+            return False
+        try:
+            identity = profile_identity(text)
+            if any(row and other != index and profile_identity(row["text"]) == identity
+                   for other, row in enumerate(slots)):
+                self.notice(self.t("This device key is already stored. Select or replace that profile.",
+                                   "Bu cihaz anahtarı kayıtlı. Mevcut profili seçin veya değiştirin."), True)
+                return False
+        except ValueError:
+            self.notice(self.t("Could not verify the profile.", "Profil doğrulanamadı."), True)
             return False
         slots[index] = dict(name=name, text=text)
-        if self.save(index, slots=slots, active=index, profile=''):
-            self.notice(self.t('Profile saved and selected.', 'Profil kaydedildi ve seçildi.'))
+        if self.save(index, slots=slots, active=index, profile=""):
+            self.notice(self.t("Profile saved and selected. Connectivity still needs verification.",
+                               "Profil kaydedildi ve seçildi. Bağlantı henüz doğrulanmadı."))
+            if self.connect_after:
+                self.accept()
             return True
         return False
 
-    def import_file(self):
-        index = self.free_slot()
-        if index is None:
+    def import_file(self, replace=False):
+        if not self.available():
             return
-        path, _ = W.QFileDialog.getOpenFileName(self, self.add.text(), '', 'WireGuard (*.conf)')
-        if not path or not self.available():
+        index = self.entries.currentRow() if replace else self.free_slot()
+        if index is None or index < 0 or (replace and (self.first or not self.panel.config["slots"][index])):
+            return
+        before = self.snapshot()
+        path, _ = W.QFileDialog.getOpenFileName(self, self.add.text(), "", "WireGuard (*.conf *.CONF)")
+        if not path or not self.available() or before != self.snapshot():
             return
         try:
+            if not Path(path).is_absolute() or Path(path).suffix.lower() != ".conf":
+                raise ValueError()
             text = client.read_profile(path)
         except (OSError, ValueError):
-            self.notice(self.t('Could not read a supported WireGuard profile.',
-                               'Desteklenen bir WireGuard profili okunamadı.'), True)
+            self.notice(self.t("Could not read a supported WireGuard profile.",
+                               "Desteklenen bir WireGuard profili okunamadı."), True)
             return
+        if replace:
+            answer = W.QMessageBox.question(self, self.replace.text(),
+                self.t("Replace local copy %d and select the imported profile?",
+                       "%d numaralı yerel kopya değiştirilsin ve yeni profil seçilsin mi?") % (index + 1),
+                W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
+            if (answer != W.QMessageBox.Yes or index != self.entries.currentRow()
+                    or not self.available() or self.snapshot() != before):
+                return
         name = Path(path).name.strip()[:128]
-        self.store(index, name if name and name.isprintable() else 'WireGuard', text)
+        self.store(index, name if name and name.isprintable() else "WireGuard", text, replace=replace)
 
     def register(self):
         index = self.free_slot()
-        if index is None or Consent(self, self.t).exec_() != W.QDialog.Accepted or not self.available():
+        if index is None or any(self.panel.config["slots"]):
+            return
+        before = self.snapshot()
+        accepted = Consent(self, self.t, self.connect_after).exec_() == W.QDialog.Accepted
+        if not accepted or not self.available() or before != self.snapshot():
             return
         if not self.panel.ensure_vault():
-            self.notice(self.t('Unlock your desktop keyring first.', 'Önce masaüstü anahtar kasasını açın.'), True)
+            self.notice(self.t("Unlock your desktop keyring first.", "Önce masaüstü anahtar kasasını açın."), True)
             return
-        self.pending = index
-        self.worker = Registration(self)
+        if not self.available() or before != self.snapshot():
+            return
+        self.pending = index, before
+        self.worker = Registration(self, accepted=accepted)
         self.worker.finished.connect(self.registered)
         self.buttons()
-        self.notice(self.t('Registering with Cloudflare…', 'Cloudflare kaydı yapılıyor…'))
+        self.notice(self.t("Registering with Cloudflare…", "Cloudflare kaydı yapılıyor…"))
         self.worker.start()
 
     def registered(self):
         worker, self.worker = self.worker, None
         text, worker.profile = worker.profile, None
+        kind, code = worker.failure
+        index, before = self.pending
+        self.pending = None
         worker.deleteLater()
         self.buttons()
-        if not text or not self.store(self.pending, 'Cloudflare WARP', text):
-            self.notice(self.t('No local WARP profile saved. Cloudflare may have received the registration.',
-                               'Yerel WARP profili kaydedilmedi. Kayıt isteği Cloudflare’a ulaşmış olabilir.'), True)
-        self.pending = None
+        if text and self.snapshot() == before and self.store(index, "Cloudflare WARP", text):
+            if self.first and not self.connect_after:
+                self.reject()
+            return
+        t = self.t
+        if text:
+            failure = t("Local profile not saved. A provider registration may exist.",
+                        "Yerel profil kaydedilmedi. Sağlayıcıda cihaz kaydı oluşmuş olabilir.")
+        elif kind == "http" and type(code) is int and 100 <= code <= 599:
+            failure = t("Cloudflare declined the request", "Cloudflare isteği reddetti") + f" (HTTP {code})."
+        elif kind == "local":
+            failure = t("Check the local WireGuard tools.", "Yerel WireGuard araçlarını denetleyin.")
+        elif kind == "network":
+            failure = t("Registration could not be confirmed. Check your connection.",
+                        "Kayıt doğrulanamadı. Bağlantınızı kontrol edin.")
+        else:
+            failure = t("No compatible WireGuard profile received.", "Uyumlu WireGuard profili alınamadı.")
+        self.notice(failure + t(" You can import your own .conf file.",
+                                " Kendi .conf dosyanızı içe aktarabilirsiniz."), True)
 
     def reject(self):
         if self.worker is None:
@@ -254,11 +360,24 @@ class Profiles(W.QDialog):
             super().closeEvent(event)
 
 
-def manage(panel):
-    dialog = Profiles(panel)
+def manage(panel, first=False):
+    dialog = Profiles(panel, first=first)
     try:
         return dialog.exec_()
     finally:
         if dialog.worker is not None:
             dialog.worker.wait()
         dialog.deleteLater()
+
+
+def first_connection(panel):
+    """Run only from a deliberate first Connect action. Never accept terms implicitly."""
+    if panel.status["state"] != "offline" or panel.config["active"] >= 0 or panel.config["profile"]:
+        return
+    if panel.readonly:
+        panel.select_profile()
+        selected = bool(panel.config["profile"])
+    else:
+        selected = manage(panel, first=True) == W.QDialog.Accepted and panel.config["active"] >= 0
+    if selected and panel.status["state"] == "offline" and not panel.closed and not panel.upgrading:
+        panel.toggle()

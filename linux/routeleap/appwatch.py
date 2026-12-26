@@ -26,6 +26,12 @@ class Scope(NamedTuple):
     identity: tuple[int, int]
 
 
+class Tagged(NamedTuple):
+    group: str
+    identity: tuple[int, int]
+    mark: int
+
+
 def validate_app_rules(rows):
     """Validate literal values only. Never follow an IPC-supplied path as root."""
     if type(rows) is not list or len(rows) > 32:
@@ -105,7 +111,7 @@ def _dedicated(root, group, uid, exe, candidate):
     return Scope(group, identity)
 
 
-def discover(uid, root, user_group, rules):
+def discover(uid, root, user_group, rules, sockets=None):
     """Return effective group policies and matching observations in rule order."""
     status = [dict(state="waiting", count=0, scope="") for _ in rules]
     matched = [set() for _ in rules]
@@ -144,6 +150,22 @@ def discover(uid, root, user_group, rules):
                 continue
             examined.add((group, exe))
             unit = group.removeprefix(prefix)
+            if (sockets and group.startswith(prefix) and not unit.startswith("routeleapdirect.slice/")
+                    and _member(proc, uid, exe, group)):
+                choices = [i for i in indexes if i in sockets and sockets[i].matches(proc)]
+                path = root / group
+                if choices and path.resolve() == path and (path / "cgroup.procs").is_file():
+                    # Exact then basename, matching the socket policy priority.
+                    winner = choices[0]
+                    mode = rules[winner]["mode"]
+                    if mode == "direct" or not any(rules[i]["mode"] == "direct" for i in indexes):
+                        tag = Tagged(group, _identity(path), sockets[winner].mark)
+                        for i in indexes:
+                            if rules[i]["mode"] == mode:
+                                matched[i].add(tag)
+                            else:
+                                status[i]["state"] = "conflict"
+                        continue
             if group.startswith(prefix) and (_APP.fullmatch(unit) or _PANEL.fullmatch(unit)):
                 scope = _dedicated(root, group, uid, exe, proc.name)
             failure = "shared"

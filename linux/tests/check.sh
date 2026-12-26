@@ -44,6 +44,9 @@ with tempfile.TemporaryDirectory() as td:
 print("PASS: installed panel and real Session, offline startup")
 PY
 dbus-run-session -- bash tests/keyring.sh
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  bash tests/desktop_live.sh
+fi
 sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/dns_integration.py
 crash=()
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then

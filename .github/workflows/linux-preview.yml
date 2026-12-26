@@ -1,0 +1,44 @@
+name: RouteLeap Linux preview
+on:
+  push:
+    branches: [linux/preview-0.1.0]
+    paths: ['linux/**', '.github/workflows/linux-preview.yml']
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+jobs:
+  verify:
+    if: github.repository == 'ihsanfd/RouteLeap'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Get the exact public source revision
+        run: |
+          set -eu
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Ubuntu desktop and network prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pyqt5 desktop-file-utils wireguard-tools nftables pkexec python3-cryptography python3-dnspython libsecret-tools dbus-x11 gnome-keyring xvfb xauth xdotool openbox fonts-dejavu-core clang-18 libbpf-dev linux-libc-dev
+          if apt-cache show trayer >/dev/null 2>&1; then sudo apt-get install -y --no-install-recommends trayer; fi
+          rustc --version
+      - name: Test source and installed Debian package
+        run: bash linux/tests/check.sh
+      - name: Issue build provenance for the tested Debian package
+        id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: linux/dist/routeleap_0.1.0-preview.3_amd64.deb
+          create-storage-record: false
+      - name: Verify Linux provenance without local GitHub credentials
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cd linux
+          cp "$BUNDLE" dist/routeleap.deb.sigstore.json
+          bash tests/upgrade_integration.sh --verify dist/*.deb dist/routeleap.deb.sigstore.json

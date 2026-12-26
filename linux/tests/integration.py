@@ -755,6 +755,55 @@ def session(profile, abrupt_eof, apps=False, domains=False, auto=False):
         worker.stdout.close()
 
 
+def latency_check(profile):
+    """Time only CONTROL, which is absent from both the tunnel and direct lists."""
+    before = snapshot()
+    require(WG_IF not in before["links"] and CLIENT_IF in before["links"],
+            "expected a disconnected latency baseline")
+
+    def verify(connected):
+        # Check both destinations around every block. A nominally connected
+        # session running entirely on the ordinary path would be misleading.
+        for addr, device in ((CONTROL, CLIENT_IF), (FIRST, WG_IF if connected else CLIENT_IF)):
+            route = json.loads(ip("-j", "-4", "route", "get", addr))[0]
+            require(route["dev"] == device, f"unexpected latency path for {addr}")
+        udp_echo(FIRST, PORT, WG_CLIENT if connected else CLIENT_ADDR,
+                 WG_PEER if connected else SERVER_IF)
+
+    @contextmanager
+    def phase(connected):
+        require(snapshot() == before, "latency block started with stale network state")
+        if not connected:
+            verify(False)
+            yield
+            verify(False)
+            require(snapshot() == before, "disconnected latency baseline changed")
+            return
+        worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            reader = Events(worker.stdout)
+            send(worker.stdin, {"op": "connect", "profile": profile,
+                                "rules": rules(FIRST, SECOND), "apps": False})
+            expect_ready(reader, FIRST)
+            verify(True)
+            send(worker.stdin, {"op": "status"})
+            ready = expect_ready(reader, FIRST, check_handshake=True)
+            require(ready["routes"] == 1 and ready["rx"] > 0 and ready["tx"] > 0,
+                    "latency tunnel positive control failed")
+            yield
+            verify(True)
+            send(worker.stdin, {"op": "disconnect"})
+            require(worker.wait(timeout=10) == 0, "latency helper disconnect failed")
+        finally:
+            terminate(worker)
+            worker.stdin.close()
+            worker.stdout.close()
+        require(snapshot() == before, "latency helper left network state behind")
+
+    paired = runpy.run_path(str(Path(__file__).with_name("latency.py")))["paired"]
+    paired(phase, (CONTROL, PORT), CLIENT_ADDR, SERVER_IF)
+
+
 def panel_probe(profile, home):
     """Installed UI and real pkexec session, in this disposable root process only."""
     os.environ.clear()
@@ -898,6 +947,7 @@ def main(domains, auto):
             "AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 2\n"
         )
         paths("initial direct paths")
+        latency_check(profile)
         if auto and "--crash" in sys.argv:
             interrupted_session(profile)
         session(profile, abrupt_eof=False, apps="--apps" in sys.argv, domains=domains, auto=auto)

@@ -59,6 +59,11 @@ class ProfilesTest(unittest.TestCase):
                 self.assertNotIn(td, str(p.config))
                 self.assertNotIn(PRIVATE, d.entries.item(4).text())
                 d.add.click()
+                self.assertEqual(p.config["active"], 4)
+                self.assertIn("already stored", d.note.text())
+                second = SAMPLE.replace(PRIVATE, base64.b64encode(b"8" * 32).decode())
+                with patch.object(ui.client, "read_profile", return_value=second):
+                    d.add.click()
             self.assertEqual(p.config['active'], 0)
             d.entries.setCurrentRow(4)
             with patch.object(W.QMessageBox, 'question', return_value=W.QMessageBox.Cancel) as ask:
@@ -166,3 +171,123 @@ class ProfilesTest(unittest.TestCase):
         self.assertTrue(d.warp.isEnabled())
         self.assertNotIn(PRIVATE, str(p.log.call_args_list))
         self.assertNotIn(PRIVATE, d.note.text())
+
+    def test_duplicate_identity_even_after_endpoint_change(self):
+        d, p = self.dialog, self.panel
+        self.assertTrue(d.store(1, "source", SAMPLE))
+        same = SAMPLE.replace("198.51.100.1", "198.51.100.2")
+        self.assertFalse(d.store(2, "other", same))
+        self.assertEqual(p.config["active"], 1)
+        self.assertIsNone(p.config["slots"][2])
+        self.assertEqual(ui.profile_identity(SAMPLE), ui.profile_identity(same))
+        self.assertFalse(d.warp.isEnabled())
+        d.register()
+        self.register.assert_not_called()
+
+    def test_replace_requires_confirmation_and_same_target(self):
+        d, p = self.dialog, self.panel
+        self.assertTrue(d.store(2, "original", SAMPLE))
+        replacement = SAMPLE.replace("198.51.100.1", "198.51.100.4")
+        with patch.object(W.QFileDialog, "getOpenFileName", return_value=("/tmp/renamed.CONF", "")), \
+                patch.object(ui.client, "read_profile", return_value=replacement), \
+                patch.object(W.QMessageBox, "question", return_value=W.QMessageBox.Cancel) as ask:
+            d.replace.click()
+            self.assertEqual(p.config["slots"][2]["text"], SAMPLE)
+            self.assertEqual(ask.call_args.args[-1], W.QMessageBox.Cancel)
+            def change(*_):
+                d.entries.setCurrentRow(0)
+                return W.QMessageBox.Yes
+            ask.side_effect = change
+            d.replace.click()
+            self.assertEqual(p.config["slots"][2]["text"], SAMPLE)
+            d.entries.setCurrentRow(2)
+            ask.side_effect = None
+            ask.return_value = W.QMessageBox.Yes
+            d.replace.click()
+            self.assertEqual(p.config["slots"][2]["text"], replacement)
+            self.assertEqual(p.config["active"], 2)
+            self.assertIsNone(p.config["slots"][0])
+
+    def test_first_connection_always_requires_action(self):
+        p = self.panel
+        p.config["profile"] = ""
+        p.closed = p.upgrading = False
+        p.toggle = Mock()
+        with patch.object(ui, "manage", return_value=W.QDialog.Rejected) as manage:
+            ui.first_connection(p)
+            p.toggle.assert_not_called()
+            manage.assert_called_once_with(p, first=True)
+            def select(*args, **kwargs):
+                p.config.update(active=0, slots=[dict(text=SAMPLE, name="Local")] + [None] * 7)
+                return W.QDialog.Accepted
+            manage.side_effect = select
+            ui.first_connection(p)
+            p.toggle.assert_called_once()
+            ui.first_connection(p)
+            p.toggle.assert_called_once()
+        self.register.assert_not_called()
+
+    def test_first_import_and_save_without_connecting(self):
+        p = self.panel
+        p.config["profile"] = ""
+        first = ui.Profiles(p, first=True)
+        self.addCleanup(first.close)
+        first.show()
+        with patch.object(ui.Consent, "exec_", return_value=W.QDialog.Accepted):
+            first.warp.click()
+            self.assertFalse(first.save_only.isHidden())
+            first.save_only.click()
+            self.assertTrue(first.worker.wait(3000))
+            self.app.processEvents()
+        self.assertEqual(first.result(), W.QDialog.Rejected)
+        self.assertEqual(p.config["active"], 0)
+        self.register.assert_called_once_with(accepted=True)
+
+    def test_file_picker_and_registration_recheck_current_state(self):
+        d, p = self.dialog, self.panel
+        def change(*args):
+            p.config["profile"] = "/different.conf"
+            return "/private/home.conf", ""
+        with patch.object(W.QFileDialog, "getOpenFileName", side_effect=change), \
+                patch.object(ui.client, "read_profile") as read:
+            d.add.click()
+            read.assert_not_called()
+        with patch.object(ui.Consent, "exec_", return_value=W.QDialog.Accepted):
+            d.register()
+            p.config["slots"][0] = {"text": SAMPLE, "name": "Another"}
+            self.assertTrue(d.worker.wait(3000))
+            self.app.processEvents()
+        p.save.assert_not_called()
+        self.assertEqual(p.config["slots"][0]["name"], "Another")
+
+    def test_first_manual_import_is_offline_and_accepted(self):
+        p = self.panel
+        p.config["profile"] = ""
+        d = ui.Profiles(p, first=True)
+        self.addCleanup(d.close)
+        with patch.object(W.QFileDialog, "getOpenFileName", return_value=("/demo/home.conf", "")), \
+                patch.object(ui.client, "read_profile", return_value=SAMPLE):
+            d.add.click()
+        self.assertEqual(d.result(), W.QDialog.Accepted)
+        self.assertEqual(p.config["active"], 0)
+        self.register.assert_not_called()
+
+    def test_provider_code_visible_without_provider_body(self):
+        self.register.side_effect = ui.enroll.RegistrationError("http", 403)
+        d = self.dialog
+        with patch.object(ui.Consent, "exec_", return_value=W.QDialog.Accepted):
+            d.warp.click()
+            self.assertTrue(d.worker.wait(3000))
+            self.app.processEvents()
+        self.assertIn("HTTP 403", d.note.text())
+        self.assertIn(".conf", d.note.text())
+        self.panel.save.assert_not_called()
+
+    def test_worker_never_infers_or_reuses_consent(self):
+        worker = ui.Registration(self.dialog)
+        worker.run()
+        self.register.assert_not_called()
+        worker = ui.Registration(self.dialog, accepted=True)
+        worker.run()
+        worker.run()
+        self.register.assert_called_once_with(accepted=True)

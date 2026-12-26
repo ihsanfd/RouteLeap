@@ -16,6 +16,13 @@ HOST = "api.cloudflareclient.com"
 API = "/v0a5641/reg"
 
 
+class RegistrationError(ValueError):
+    """Public-safe failure classification. Never forward the provider's body."""
+    def __init__(self, kind, status=None):
+        super().__init__("WARP registration unavailable or response incompatible.")
+        self.kind, self.status = kind, status
+
+
 def _unique(entries):
     data = dict(entries)
     if len(data) != len(entries):
@@ -35,9 +42,22 @@ def _request(path, deadline, payload=None, token=None):
         conn.request("POST" if payload else "GET", path, json.dumps(payload) if payload else None, headers)
         response = conn.getresponse()
         if response.status not in (200, 201):
+            if type(response.status) is int and 100 <= response.status <= 599:
+                raise RegistrationError("http", response.status) from None
             raise ValueError()
-        data = response.read(65537)
-        if len(data) > 65536 or time.monotonic() > deadline:
+        data = bytearray()
+        # Avoid HTTPResponse.read(n) waiting for the entire body while a
+        # slow peer resets the socket timeout. Check every received chunk.
+        while len(data) <= 65536:
+            if time.monotonic() >= deadline:
+                raise TimeoutError()
+            chunk = response.read1(65537 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if time.monotonic() >= deadline:
+            raise TimeoutError()
+        if len(data) > 65536 or (response.length is not None and response.length != 0):
             raise ValueError()
         return json.loads(data, object_pairs_hook=_unique)
     finally:
@@ -53,9 +73,14 @@ def _pair():
 
 
 def _endpoint(endpoint):
-    host, _, port = endpoint.get("host", "").rpartition(":")
-    if host.endswith(".cloudflareclient.com") and port in ("2408", "51820"):
-        return _hostname(host) + ":" + port
+    raw = endpoint.get("host")
+    if isinstance(raw, str):
+        host, _, port = raw.rpartition(":")
+        if host.endswith(".cloudflareclient.com") and port in ("2408", "51820"):
+            try:
+                return _hostname(host) + ":" + port
+            except ValueError:
+                pass  # Try only the same peer's separately validated IPv4 value.
     address, sep, port = endpoint["v4"].partition(":")
     ip = ipaddress.IPv4Address(address)
     if not ip.is_global or ip.is_multicast or ip.is_reserved:
@@ -80,6 +105,9 @@ def register(*, accepted=False):
         private, public = _pair()
         if _key(private) == _key(public):
             raise ValueError()
+    except Exception:
+        raise RegistrationError("local") from None
+    try:
         stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         deadline = time.monotonic() + 15
         device = _request(API, deadline, {"key": public, "key_type": "curve25519",
@@ -109,5 +137,9 @@ def register(*, accepted=False):
                 f"Endpoint={_endpoint(peer['endpoint'])}\nPersistentKeepalive=25\n")
         parse_profile(text)
         return text
+    except RegistrationError:
+        raise
+    except (OSError, http.client.HTTPException):
+        raise RegistrationError("network") from None
     except Exception:
-        raise ValueError("WARP registration unavailable or response incompatible.") from None
+        raise RegistrationError("profile") from None

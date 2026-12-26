@@ -11,6 +11,9 @@ dest="$tmp/pkg"
 app="$dest/usr/lib/routeleap"
 mkdir -p "$app/routeleap" "$dest/DEBIAN" dist
 rustc --edition=2021 -C opt-level=2 -C strip=symbols engine/policy.rs -o "$app/policy"
+/usr/bin/clang-18 -target bpf -D__TARGET_ARCH_x86 -O2 -g -Wall -Werror \
+    -fdebug-prefix-map="$PWD"=/usr/src/routeleap/linux -I/usr/include/x86_64-linux-gnu \
+    -c engine/identity.bpf.c -o "$app/identity.bpf.o"
 install -m644 routeleap/*.py "$app/routeleap/"
 install -m644 ../src/public-suffixes.txt "$app/routeleap/"
 install -Dm755 packaging/recover "$app/recover"
@@ -26,18 +29,18 @@ install -Dm644 README.md "$dest/usr/share/doc/routeleap/README.md"
 install -Dm644 docs/parity.md "$dest/usr/share/doc/routeleap/docs/parity.md"
 cat >"$dest/DEBIAN/control" <<'EOF'
 Package: routeleap
-Version: 0.1.0~preview.2
+Version: 0.1.0~preview.3
 Architecture: amd64
 Section: net
 Priority: optional
 Maintainer: RouteLeap contributors <ihsanfd@users.noreply.github.com>
 Homepage: https://github.com/ihsanfd/RouteLeap
 Depends: python3 (>= 3.10), python3-pyqt5, python3-cryptography, python3-dnspython, libsecret-tools, wireguard-tools, iproute2, pkexec, nftables, systemd, ca-certificates, libc6 (>= 2.39), libgcc-s1
-Recommends: gnome-keyring
+Recommends: gnome-keyring, libbpf1
 Suggests: gh
 Description: Selective WireGuard desktop client for Linux
  Manage IPv4 routes for selected sites and applications.
  Supports managed profiles, DNS filters and site checks on a Polkit desktop.
 EOF
-dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0-preview.2_amd64.deb
+dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0-preview.3_amd64.deb
 (cd dist && sha256sum *.deb > SHA256SUMS)

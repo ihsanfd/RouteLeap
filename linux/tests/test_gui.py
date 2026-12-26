@@ -53,7 +53,11 @@ class PanelTest(unittest.TestCase):
 
     def test_connect_and_cancel(self):
         w = self.window
-        self.assertFalse(w.connect_button.isEnabled())
+        self.assertTrue(w.connect_button.isEnabled())
+        with patch.object(gui.profiles_ui, 'first_connection') as first:
+            w.connect_button.click()
+            first.assert_called_once_with(w)
+            self.session.connect.assert_not_called()
         with patch.object(W.QFileDialog, 'getOpenFileName', return_value=('/demo/test.conf', '')):
             w.choose.click()
         w.connect_button.click()

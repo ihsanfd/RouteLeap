@@ -9,7 +9,7 @@ import sys
 import time
 
 from .features import Features
-from .engine import Decisions, addresses, validate
+from .engine import Decisions, peer_candidates, validate
 from .network import Network, NetworkError
 from .profile import parse_profile
 
@@ -60,8 +60,12 @@ def main():
             except (RuntimeError, OSError, ValueError, KeyError):
                 stop_observation()
                 send("error", message="Cannot read application packet counters.")
+        previous = net.endpoint
+        counters = net.counters()
+        if net.endpoint != previous:
+            send("info", message="Trying another IPv4 address for the same WireGuard peer.")
         send("status", state="ready", revision=revision, routes=len(net.routes), learned=engine.learned,
-             apps=bool(net.app_started), observation=sample, items=engine.items, **features.status(), **net.counters())
+             apps=bool(net.app_started), observation=sample, items=engine.items, **features.status(), **counters)
 
     if polkit:
         send("authorized")
@@ -95,12 +99,12 @@ def main():
                         if type(msg.get("apps")) is not bool:
                             raise ValueError("Invalid app setting.")
                         profile = parse_profile(msg.get("profile"))
-                        peer = addresses(profile.endpoint_host)
+                        peer = peer_candidates(profile)
                         if not peer:
-                            raise ValueError("No IPv4 address for the WireGuard endpoint.")
-                        net = Network(uid, profile, peer[0])
+                            raise ValueError("No usable public IPv4 address for the WireGuard hostname.")
+                        net = Network(uid, profile, peer[0], alternatives=peer[1:])
                         net.start(msg["apps"], msg.get("game", False))
-                        engine = Decisions(net)
+                        engine = Decisions(net, net.endpoints)
                         options = msg.get("options", {})
                         features = Features(engine, options, send)
                         features.begin(rules, options.get("scopes", []))
@@ -122,7 +126,7 @@ def main():
                         if isinstance(host, str):
                             if features.job and features.job[0] == host:
                                 features.cancel_check()
-                            features.discovery.forget(host)
+                            features.forget(host)
                             features.discovery.tick()
                             next_status = 0
                     elif op == "repair":

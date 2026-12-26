@@ -614,7 +614,7 @@ class Panel(Controls, W.QWidget):
     def toggle(self):
         if self.status['state'] == 'offline':
             if not self.config['profile'] and self.config['active'] == -1:
-                self.select_profile()
+                profiles_ui.first_connection(self)
                 return
             try:
                 self.session.options = preferences.options(self.config)
@@ -831,11 +831,13 @@ class Panel(Controls, W.QWidget):
         t, s = self.t, self.status
         state = s['state']
         self.state.setText(t('Tunnel verified', 'Tünel doğrulandı') if s.get('verified') is True else self.name(state))
-        self.connect_button.setEnabled(bool(self.config['profile'] or self.config['active'] >= 0) and state != 'disconnecting')
+        self.connect_button.setEnabled(state != 'disconnecting')
+        start = (t('Connect', 'Bağlan') if self.config['profile'] or self.config['active'] >= 0
+                 else t('First connection…', 'İlk bağlantı…'))
         self.connect_button.setText({'ready': t('Disconnect', 'Bağlantıyı kes'),
                                      'connecting': t('Cancel', 'İptal'),
                                      'disconnecting': self.name('disconnecting')}.get(
-                                      state, t('Connect', 'Bağlan')))
+                                      state, start))
         path = self.config['profile']
         if self.config['active'] >= 0:
             path = self.config['slots'][self.config['active']]['name']

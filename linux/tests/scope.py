@@ -53,11 +53,12 @@ def offline_enrollment(peer_key):
             patch.object(enroll.http.client, "HTTPSConnection") as https:
         response = https.return_value.getresponse.return_value
         response.status = 201
-        response.read.return_value = json.dumps({
+        response.length = 0
+        response.read1.side_effect = [json.dumps({
             "config": {"interface": {"addresses": {"v4": "172.16.0.2/32"}},
                        "peers": [{"public_key": peer_key,
                                   "endpoint": {"host": "fixture.cloudflareclient.com:2408"}}]}
-        }).encode()
+        }).encode(), b""]
         profile_text = enroll.register(accepted=True)
         parsed = parse_profile(profile_text)
         request = https.return_value.request
@@ -71,6 +72,9 @@ def offline_enrollment(peer_key):
                       if line.startswith("PrivateKey = "))
         derived = subprocess.run(["/usr/bin/wg", "pubkey"], input=secret + "\n",
                                  text=True, capture_output=True, check=True, timeout=5).stdout.strip()
+        from routeleap.profiles_ui import profile_identity
+        if base64.b64encode(profile_identity(profile_text)).decode() != derived:
+            raise RuntimeError("Managed profile identity differs from wg pubkey")
         if (method != "POST" or path != "/v0a5641/reg" or not derived
                 or json.loads(body).get("key") != derived
                 or secret in body or secret in str(headers)):

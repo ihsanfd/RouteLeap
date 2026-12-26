@@ -16,9 +16,12 @@ class Features:
         self.filters = Filters(options.get("ads", False), options.get("trackers", False),
                                options.get("custom", ""))
         self.discovery = Discovery(engine, self.filters)
+        self.discovery.restore(options.get("cached", []))
         self.dns = None
         self.doh = options.get("doh", False)
-        if type(self.doh) is not bool:
+        self.recover = options.get("recover", False)
+        self.prefer_ipv4 = options.get("prefer_ipv4", False)
+        if any(type(flag) is not bool for flag in (self.doh, self.recover, self.prefer_ipv4)):
             raise ValueError("Invalid encrypted DNS setting.")
         self.checks = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.job = None
@@ -56,24 +59,20 @@ class Features:
         from .engine import validate
         validate(rules)
         valid_scopes(scopes, rules)
-        resolver.configure(self.doh, rules, scopes)
+        resolver.configure(self.doh, rules, scopes, recover=self.recover,
+                           prefer_ipv4=self.prefer_ipv4, filters=self.filters,
+                           known=() if reset else self.discovery.known)
         self.engine.begin(rules, reset=reset)
 
     def start(self, options):
-        cached = options.get("cached", [])
-        if not isinstance(cached, list) or len(cached) > 128:
-            raise ValueError("Invalid saved sites.")
-        for host in cached:
-            if not public_name(host):
-                raise ValueError("Invalid saved site.")
-        self.discovery.restore(cached)
         self.configure(self.engine.rules, options.get("scopes", []), options.get("learning", False))
         if self.startup:
             self.request("www.cloudflare.com", True)
 
     def configure(self, rules, scopes, learning, reset=False):
         valid_scopes(scopes, rules)
-        if (learning or scopes or self.doh or (self.discovery.known and not reset)
+        if (learning or scopes or self.doh or self.recover or self.prefer_ipv4
+                or (self.discovery.known and not reset)
                 or self.filters.exact or self.filters.children or self.filters.builtins):
             if self.dns is None:
                 from .dnsproxy import DNSProxy
@@ -95,6 +94,10 @@ class Features:
         self.discovery.last_apply = 0
         self.discovery.tick()
 
+    def forget(self, host):
+        resolver.forget(host)
+        self.discovery.forget(host)
+
     def cancel_check(self):
         if self.job:
             host, kind, task = self.job
@@ -103,7 +106,7 @@ class Features:
             if kind is None:
                 # A positive doctor result may already have started independent
                 # verification. The finished HEAD future cannot cancel that work.
-                self.discovery.forget(host)
+                self.forget(host)
 
     def request(self, host, tunnel_only=False):
         if self.job:

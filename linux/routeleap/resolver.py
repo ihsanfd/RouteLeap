@@ -4,7 +4,7 @@
 One process per session. The proxy and the policy worker share the same validated
 answer for its short lifetime. All errors fall back to the existing resolver.
 """
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import functools
 import http.client
 import ipaddress
@@ -12,6 +12,7 @@ import socket
 import ssl
 import threading
 import time
+from typing import NamedTuple
 
 import dns.exception
 import dns.flags
@@ -31,19 +32,36 @@ _MIME = "application/dns-message"
 _lock = threading.Lock()
 _cache = OrderedDict()
 _pending = {}
-_policy = (frozenset(), frozenset(), frozenset())
+_evidence = OrderedDict()
+_retries = deque()
+# src/automatic.rs::known_block_page. Never reinterpret private DNS or ad sinkholes.
+BLOCK_PAGE = "195.175.254.2"
+
+
+class _Policy(NamedTuple):
+    exact: frozenset = frozenset()
+    direct: frozenset = frozenset()
+    children: frozenset = frozenset()
+    known: frozenset = frozenset()
+    doh: bool = False
+    recover: bool = False
+    prefer_ipv4: bool = False
+    filters: object = None
+
+
+_policy = _Policy()
 
 
 def _now():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
-def configure(enabled, rules, scopes):
+def configure(enabled, rules, scopes, *, recover=False, prefer_ipv4=False, filters=None, known=()):
     global _policy
-    if type(enabled) is not bool:
+    if any(type(value) is not bool for value in (enabled, recover, prefer_ipv4)):
         raise ValueError("Invalid encrypted DNS option.")
     exact, direct, children = set(), set(), set()
-    if enabled:
+    if enabled or recover or prefer_ipv4:
         for rule in rules:
             name = rule["target"]
             if public_name(name) and not protected(name):
@@ -55,20 +73,62 @@ def configure(enabled, rules, scopes):
             from .discovery import valid_scopes
             children = valid_scopes(scopes, rules) & exact
     with _lock:
-        _policy = frozenset(exact), frozenset(direct), frozenset(children)
+        _policy = _Policy(frozenset(exact), frozenset(direct), frozenset(children),
+                          frozenset(known), enabled, recover, prefer_ipv4, filters)
         _cache.clear()
+        _evidence.clear()
+        _retries.clear()
         for wait in _pending.values():
             wait.set()
         _pending.clear()
 
 
+def forget(host):
+    global _policy
+    with _lock:
+        _cache.pop(host, None)
+        _evidence.pop(host, None)
+        if host in _policy.known:
+            _policy = _policy._replace(known=_policy.known - {host})
+            for wait in _pending.values():
+                wait.set()
+            _pending.clear()
+
+
 def _selected(host, policy):
-    exact, direct, children = policy
-    if not exact or not public_name(host) or protected(host):
+    if not public_name(host) or protected(host):
         return False
-    if host in direct or any(host.endswith("." + parent) for parent in direct):
+    if policy.filters and policy.filters.blocked(host):
         return False
-    return host in exact or any(host.endswith("." + parent) for parent in children)
+    if host in policy.direct or any(host.endswith("." + parent) for parent in policy.direct):
+        return False
+    return host in policy.exact or any(host.endswith("." + parent) for parent in policy.children)
+
+
+def note_ipv4(host, ttl):
+    """Only observed public A answers justify hiding a dual-stack alternative."""
+    policy = _policy
+    if not policy.prefer_ipv4 or not _selected(host, policy):
+        return
+    with _lock:
+        if policy is _policy:
+            if ttl <= 0:
+                _evidence.pop(host, None)
+            else:
+                _evidence[host] = _now() + min(60, ttl)
+                _evidence.move_to_end(host)
+                if len(_evidence) > 256:
+                    _evidence.popitem(last=False)
+
+
+def prefers_ipv4(host):
+    policy = _policy
+    if not policy.prefer_ipv4 or not _selected(host, policy):
+        return False
+    with _lock:
+        addresses, until = _cache.get(host, (None, 0))
+        return policy is _policy and bool(_evidence.get(host, 0) > _now() or
+                                          (addresses and until > _now()))
 
 
 def observation(question, reply):
@@ -97,7 +157,7 @@ def observation(question, reply):
         addresses = tuple(record.address for record in records)
         for address in addresses:
             ip = ipaddress.IPv4Address(address)
-            if (not ip.is_global or ip.is_multicast or ip.is_reserved
+            if (address == BLOCK_PAGE or not ip.is_global or ip.is_multicast or ip.is_reserved
                     or address.startswith(("192.0.0.", "192.88.99."))):
                 return None
         return original, addresses, ttl
@@ -190,8 +250,33 @@ def expires(host):
 def lookup(host):
     """Return (public IPv4 tuple, seconds remaining) or None for local resolution."""
     policy = _policy
-    if not _selected(host, policy):
+    if not policy.doh or not _selected(host, policy):
         return None
+    return _resolve(host, policy)
+
+
+def recovery(host, addresses):
+    """Only selected exact names or previously verified hints may leave the stub.
+
+    A scope is not blanket permission to disclose nonexistent subdomains. Never
+    substitute for a local/private address, a mixed response or an ad sinkhole.
+    """
+    policy = _policy
+    if not policy.recover or (addresses and set(addresses) != {BLOCK_PAGE}):
+        return None
+    if host not in policy.exact and host not in policy.known:
+        return None
+    if not _selected(host, policy._replace(exact=policy.exact | policy.known)):
+        return None
+    return _resolve(host, policy, retry=True)
+
+
+def recover_addresses(host, addresses):
+    result = recovery(host, addresses)
+    return list(result[0]) if result else addresses
+
+
+def _resolve(host, policy, retry=False):
     with _lock:
         if policy is not _policy:
             return None
@@ -202,6 +287,13 @@ def lookup(host):
         if wait is None:
             if len(_pending) >= 8:
                 return None
+            if retry:
+                now = _now()
+                while _retries and _retries[0] <= now - 1:
+                    _retries.popleft()
+                if len(_retries) >= 4 or len(_pending) >= 2:
+                    return None
+                _retries.append(now)
             _pending[host] = ready = threading.Event()
     if wait is not None:
         wait.wait(TIMEOUT)
@@ -215,7 +307,7 @@ def lookup(host):
             if policy is _policy:
                 # A short failure interval prevents retries per packet and keeps
                 # the policy worker on the same fallback as the application.
-                addresses, ttl = result or (None, 3)
+                addresses, ttl = result or (None, 15 if retry else 3)
                 _cache[host] = addresses, _now() + ttl
                 if len(_cache) > 256:
                     _cache.popitem(last=False)

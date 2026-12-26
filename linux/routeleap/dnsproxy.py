@@ -7,6 +7,7 @@ crash. A short nft element lease expires even if this process is stopped.
 """
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+import ipaddress
 import math
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import time
 import dns.exception
 import dns.flags
 import dns.message
+import dns.name
 import dns.opcode
 import dns.rcode
 import dns.rdataclass
@@ -99,6 +101,54 @@ def _answer(question, code):
     reply.flags |= dns.flags.RA
     reply.set_rcode(code)
     return reply.to_wire()
+
+
+def _wire(request, reply, tcp):
+    size = 65535 if tcp else max(512, min(4096, request.payload))
+    return reply.to_wire(max_size=size, prefer_truncation=True)
+
+
+def _local_answer(request, reply, raw, tcp):
+    """Handle only simple unsigned answers. Preserve signed and aliased data."""
+    q = request.question[0]
+    if (q.rdclass != dns.rdataclass.IN or reply.flags & (dns.flags.AD | dns.flags.TC)
+            or request.ednsflags & dns.flags.DO or request.flags & dns.flags.CD
+            or len(reply.answer) > 1 or any(s.rdtype == dns.rdatatype.RRSIG
+                                            for s in reply.authority + reply.additional)):
+        return raw, None
+    host = q.name.to_text(omit_final_dot=True).lower()
+    if reply.rcode() == dns.rcode.NXDOMAIN and not reply.answer and q.rdtype == dns.rdatatype.A:
+        return raw, resolver.recovery(host, [])
+    if reply.rcode() != dns.rcode.NOERROR or not reply.answer:
+        return raw, None
+    records = reply.answer[0]
+    if records.name != q.name or records.rdtype != q.rdtype or records.rdclass != q.rdclass:
+        return raw, None
+    if q.rdtype == dns.rdatatype.A:
+        if len(records) == 1 and records[0].address == resolver.BLOCK_PAGE:
+            return raw, resolver.recovery(host, [resolver.BLOCK_PAGE])
+        return raw, None
+    if not resolver.prefers_ipv4(host):
+        return raw, None
+    if q.rdtype == dns.rdatatype.AAAA:
+        # NODATA rather than NXDOMAIN: IPv4 questions remain valid.
+        if all(ip.is_global and not ip.is_multicast for ip in
+               (ipaddress.IPv6Address(row.address) for row in records)):
+            return _answer(request, dns.rcode.NOERROR), None
+    if q.rdtype in (dns.rdatatype.HTTPS, dns.rdatatype.SVCB):
+        # Modify only the optional ipv6hint on the same service. Mandatory
+        # hints, alias targets, ECH, ALPN, IPv4 hints and ports are preserved.
+        changed = []
+        for row in records:
+            if (6 in row.params and row.priority and row.target in (dns.name.root, q.name)
+                    and not (0 in row.params and 6 in row.params[0].keys)):
+                changed.append((row, row.replace(params={k: v for k, v in row.params.items() if k != 6})))
+        if changed:
+            for old, new in changed:
+                records.remove(old)
+                records.add(new)
+            return _wire(request, reply, tcp), None
+    return raw, None
 
 
 def _read(sock, n, deadline):
@@ -190,8 +240,14 @@ class DNSProxy:
         if blocked:
             return _answer(request, dns.rcode.NXDOMAIN)
         try:
-            selected = (resolver.lookup(name.lower()) if question.rdclass == dns.rdataclass.IN
-                        and question.rdtype == dns.rdatatype.A else None)
+            is_a = question.rdclass == dns.rdataclass.IN and question.rdtype == dns.rdatatype.A
+            selected = resolver.lookup(name.lower()) if is_a else None
+            if not selected:
+                raw = _upstream(stub, data, tcp)
+                reply = dns.message.from_wire(raw)
+                if not request.is_response(reply):
+                    return _answer(request, dns.rcode.SERVFAIL)
+                raw, selected = _local_answer(request, reply, raw, tcp)
             if selected:
                 addresses, ttl = selected
                 # A synthesized A RRset is never DNSSEC-authenticated. Keep the
@@ -199,14 +255,11 @@ class DNSProxy:
                 answer = dns.message.make_response(request)
                 answer.flags = (answer.flags | dns.flags.RA) & ~dns.flags.AD
                 answer.answer.append(dns.rrset.from_text(question.name, ttl, "IN", "A", *addresses))
-                size = 65535 if tcp else max(512, min(4096, request.payload))
-                raw = answer.to_wire(max_size=size, prefer_truncation=True)
-            else:
-                raw = _upstream(stub, data, tcp)
-            reply = dns.message.from_wire(raw)
-            if not request.is_response(reply):
-                return _answer(request, dns.rcode.SERVFAIL)
+                raw = _wire(request, answer, tcp)
+                reply = dns.message.from_wire(raw)
             observation = resolver.observation(question, reply)
+            if is_a:
+                resolver.note_ipv4(name.lower(), observation[2] if observation else 0)
             if observation:
                 host, addresses, ttl = observation
                 with self._lock:

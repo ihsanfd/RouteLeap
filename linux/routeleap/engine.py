@@ -52,7 +52,7 @@ def validate(rules):
     return rules
 
 
-def addresses(target):
+def addresses(target, *, system_only=False):
     try:
         return [str(ipaddress.IPv4Address(target))]
     except ValueError:
@@ -60,19 +60,43 @@ def addresses(target):
     # Use the system resolver. A stuck DNS backend cannot block disconnect.
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", target):
         return []
-    selected = resolver.lookup(target)
+    selected = None if system_only else resolver.lookup(target)
     if selected:
         return list(selected[0])
     try:
         p = subprocess.run(["/usr/bin/getent", "ahostsv4", target],
                            capture_output=True, timeout=3, text=True)
         if p.returncode:
-            return []
+            return resolver.recover_addresses(target, []) if not system_only and p.returncode == 2 else []
         results = list(dict.fromkeys(str(ipaddress.IPv4Address(line.split()[0]))
                                      for line in p.stdout.splitlines() if line.strip()))
-        return results if len(results) <= 16 else []
+        if system_only:
+            return results
+        return resolver.recover_addresses(target, results) if 1 <= len(results) <= 16 else []
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return []
+
+
+def peer_candidates(profile):
+    """Keep a literal fixed. Hostnames may supply at most four public peers."""
+    host = profile.endpoint_host
+    try:
+        literal = str(ipaddress.IPv4Address(host))
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return (literal,) if literal != profile.address else ()
+    result = []
+    for address in addresses(host, system_only=True):
+        ip = ipaddress.IPv4Address(address)
+        if (not ip.is_global or ip.is_multicast or ip.is_reserved
+                or address.startswith(("192.0.0.", "192.88.99."))
+                or address in (profile.address, resolver.BLOCK_PAGE) or address in result):
+            continue
+        result.append(address)
+        if len(result) == 4:
+            break
+    return tuple(result)
 
 
 def tls_ok(host, addr, mark, context, deadline):
@@ -109,9 +133,10 @@ def observe(rule, profile, endpoint, cancelled, skip_auto=False, *, expected=(),
         deadline = min(deadline, expiry)
     if stale() or (expected and set(ips) != expected):
         return {}
+    endpoints = endpoint if isinstance(endpoint, frozenset) else frozenset((endpoint,))
     if not ips or any(not ipaddress.IPv4Address(a).is_global
                       or ipaddress.IPv4Address(a).is_multicast
-                      or a in (profile.address, endpoint) for a in ips):
+                      or a in endpoints or a in (profile.address, resolver.BLOCK_PAGE) for a in ips):
         return {}
     # Recheck before making connections. Ignore any non-public or ambiguous answer.
     try:
@@ -141,8 +166,9 @@ def observe(rule, profile, endpoint, cancelled, skip_auto=False, *, expected=(),
 
 class Decisions:
     """Resolve a generation off the control thread, publish its decisions together."""
-    def __init__(self, net):
+    def __init__(self, net, endpoints=()):
         self.net = net
+        self.endpoints = frozenset(endpoints) | {net.endpoint}
         self.rules = []
         self.rows = []
         self.extra = []
@@ -178,14 +204,14 @@ class Decisions:
             r = rules[i]
             if re.fullmatch("[0-9.]+", r["target"]):
                 addr = r["target"]
-                ok = addr not in (self.net.endpoint, self.net.profile.address)
+                ok = addr not in self.endpoints and addr != self.net.profile.address
                 if r["mode"] != "direct":
                     ok &= any(ipaddress.IPv4Address(addr) in n for n in self.net.profile.allowed)
                 future = futures.Future()
                 future.set_result({addr: "manual"} if ok else {})
                 self.jobs[i] = future
             else:
-                self.jobs[i] = self.pool.submit(observe, r, self.net.profile, self.net.endpoint,
+                self.jobs[i] = self.pool.submit(observe, r, self.net.profile, self.endpoints,
                                                 self.cancel, reset)
         self.pending = True
 

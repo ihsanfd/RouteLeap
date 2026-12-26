@@ -11,7 +11,8 @@ import stat
 import subprocess
 import time
 
-from .appwatch import Scope, discover, validate_app_rules
+from .appwatch import Scope, Tagged, discover, validate_app_rules
+from .identity import SocketIdentity
 
 _SLICE = "routeleap.slice"
 _DIRECT_SLICE = "routeleapdirect.slice"
@@ -165,6 +166,7 @@ class AppRoutes:
         self._observation = None
         self._meter_installed = False
         self._report = None
+        self.sockets = SocketIdentity()
         self._rules = []
         self._policy = {}
         self._tokens = {}
@@ -189,10 +191,13 @@ class AppRoutes:
 add set {self.table} bypass {{ type ipv4_addr; flags interval; }}
 add element {self.table} bypass {{ {elements} }}
 add chain {self.table} watch_app
+add chain {self.table} socket_app
 add chain {self.table} select_app {{ type route hook output priority mangle; policy accept; }}
 add rule {self.table} select_app ip daddr @bypass return
 add rule {self.table} select_app fib daddr type != unicast return
-add rule {self.table} select_app meta mark 0 meta skuid {self.uid} oifname "rlwg0" socket cgroupv2 level {level} "{direct}" meta mark set {_DIRECT}
+add rule {self.table} select_app meta skuid {self.uid} socket cgroupv2 level {level} "{direct}" oifname "rlwg0" meta mark set {_DIRECT} return
+add rule {self.table} select_app meta skuid {self.uid} socket cgroupv2 level {level} "{direct}" return
+add rule {self.table} select_app meta skuid {self.uid} meta mark != 0 jump socket_app
 add rule {self.table} select_app meta mark 0 meta skuid {self.uid} jump watch_app
 add rule {self.table} select_app meta mark 0 meta skuid {self.uid} socket cgroupv2 level {level} "{group}" meta mark set {_MARK}
 add chain {self.table} rewrite_source {{ type nat hook postrouting priority srcnat; policy accept; }}
@@ -211,7 +216,28 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             self._bypass = elements
 
     def set_rules(self, rules):
-        self._rules = validate_app_rules(rules)
+        if not self._active:
+            raise RuntimeError("App routing is inactive")
+        rules = validate_app_rules(rules)
+        group = _check_slice(self.uid).rsplit("/", 1)[0]
+        had_tags = bool(self.sockets.rules)
+        self.sockets.start(self.uid, _CGROUP / group, rules)
+        if self.sockets.rules or had_tags:
+            lines = [f"flush chain {self.table} socket_app"]
+            for index, item in self.sockets.rules.items():
+                tag = hex(item.mark)
+                select = (f"add rule {self.table} socket_app meta mark {tag} "
+                          f"socket mark {tag} ")
+                if rules[index]["mode"] == "direct":
+                    lines.append(select + f'oifname "rlwg0" meta mark set {_DIRECT}')
+                else:
+                    lines.append(select + f"meta mark set {_MARK}")
+            try:
+                _nft("\n".join(lines) + "\n")
+            except RuntimeError:
+                self.sockets.close()
+                raise
+        self._rules = rules
         return self.refresh()
 
     def _apply_policy(self, policy):
@@ -244,7 +270,7 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             raise RuntimeError("App routing is inactive")
         try:
             parent = _check_slice(self.uid).rsplit("/", 1)[0]
-            policy, groups, status = discover(self.uid, _CGROUP, parent, self._rules)
+            policy, groups, status = discover(self.uid, _CGROUP, parent, self._rules, self.sockets.rules)
             self._apply_policy(policy)
         except (OSError, RuntimeError):
             # Never let a previous positive match stand after discovery failed.
@@ -309,7 +335,16 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
                 local = "sport" if direction == "tx" else "dport"
                 inner = f"udp {local} != {self.wg_port} " if proto == "udp" else ""
                 lines.append(f"add counter {table} {counter}")
-                for member in members:
+                for member in set(members):
+                    if isinstance(member, Tagged):
+                        if any(isinstance(x, Tagged) and x.mark == member.mark and x < member
+                               for x in members):
+                            continue
+                        lines.append(
+                            f'add rule {table} {chain} meta l4proto {proto} ip protocol @rlobs_live '
+                            f'{inner}socket mark {hex(member.mark)} counter name {counter}'
+                        )
+                        continue
                     level = member.group.count("/") + 1
                     lines.append(
                         f'add rule {table} {chain} meta l4proto {proto} ip protocol @rlobs_live '
@@ -354,6 +389,7 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             self._meter_installed = False
 
     def close(self):
+        self.sockets.close()
         if self._active:
             _nft(f"delete table {self.table}\n")
             self._active = False

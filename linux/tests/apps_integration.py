@@ -146,13 +146,13 @@ def probe_apps(*, endpoint, address, direct, destination, port):
         with patch.object(apps, "_cgroup", return_value=group + "/routeleap.slice"):
             try:
                 routes.start()
-                observe()
                 check("wrong uid", scope, uid - 1, False)
                 routes.exclude({destination})
                 check("exclusion", scope, uid, False)
                 routes.exclude(set())
                 check("restored", scope, uid, True)
                 _test_auto(routes, selected, other, destination, port, direct, address, check, direct_child)
+                observe()
                 routes.observe(scope.name)  # Closing while observing must clean up too.
             finally:
                 routes.close()
@@ -281,16 +281,32 @@ def _test_auto(routes, selected, other, destination, port, direct, address, chec
                 finally:
                     policy("del")
             expect(routes.set_rules([path]), 1)
-            with _fixture(second, selected, uid, destination, port):
-                expect(routes.refresh(), 0, "shared")
+            if not routes.sockets.rules:
+                raise AssertionError("Socket identity not attached on the reference kernel")
+            with _fixture(second, selected, uid, destination, port) as unrelated:
+                token = expect(routes.refresh(), 1)
+                routes.observe(token)
+                one(address, "rlwgpeer")
+                unrelated(direct, "rlpeer")
+                if routes.read_observation()["udp_tx"] != 1:
+                    raise AssertionError("Shared group contained unrelated packets")
+                routes.stop_observation()
+                routes.set_rules([by_name, bypass])
                 one(direct, "rlpeer")
+                unrelated(address, "rlwgpeer")
+                routes.exclude({destination})
+                unrelated(direct, "rlpeer")
+                routes.exclude(set())
+                routes.set_rules([path])
+                print("PASS: socket identity, shared group, counters, exception and bypass", flush=True)
             expect(routes.refresh(), 1)
             one(address, "rlwgpeer")
         expect(routes.refresh(), 0, "waiting")
         with _fixture(first, other, uid, destination, port) as new:
+            new(address, "rlwgpeer")  # First connection, before any process poll.
             expect(routes.refresh(), 1)
             new(address, "rlwgpeer")
             routes.set_rules([])
             new(direct, "rlpeer")
     print("PASS: existing and new app paths, same-name executables, direct over site, "
-          "shared-scope refusal, selected counters, unchanged cgroups", flush=True)
+          "shared-scope isolation, selected counters, unchanged cgroups", flush=True)
