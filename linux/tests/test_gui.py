@@ -167,6 +167,75 @@ class PanelTest(unittest.TestCase):
         w.forget.click()
         self.assertEqual(w.config['apps'], [])
 
+    def test_observe_selection_never_launches_or_guesses(self):
+        w = self.window
+        w.save(apps=['/bin/a', '/bin/b'])
+        w.apps.selectRow(1)
+        self.assertFalse(w.observe.isEnabled())
+        w.app_mode.click()
+        self.connected(apps=False)
+        self.assertFalse(w.observe.isEnabled())
+        self.session.poll.return_value = [dict(event='status', state='ready', apps=True)]
+        w.poll()
+        self.session.observe.side_effect = ValueError('Launch here first')
+        w.observe.click()
+        self.session.observe.assert_called_once_with('/bin/b')
+        self.session.launch.assert_not_called()
+        self.assertTrue(w.app_counts.isHidden())
+        self.assertIn('Launch here first', w.message.text())
+
+    def test_observation_tcp_udp_attribution_stop_and_disconnect(self):
+        w = self.window
+        w.tabs.setCurrentIndex(1)
+        w.save(apps=['/bin/game', '/bin/other'])
+        w.apps.selectRow(0)
+        w.app_mode.click()
+        self.connected(apps=True)
+        w.launch.click()
+        w.observe.click()
+        self.session.launch.assert_called_once_with('/bin/game')
+        self.session.observe.assert_called_once_with('/bin/game')
+        data = dict(executable='/bin/game', tcp_tx=41, tcp_rx=37, udp_tx=9, udp_rx=0,
+                    remaining=42, finished=False)
+        self.session.poll.return_value = [dict(event='status', state='ready', apps=True,
+                                               observation=data)]
+        w.poll()
+        w.apps.selectRow(1)
+        for _ in range(2):
+            w.lang.click()
+            content = w.app_counts.text()
+            self.assertTrue(w.app_counts.isVisible())
+            for value in ('/bin/game', 'IPv4', 'TCP  TX 41  RX 37', 'UDP  TX 9  RX 0',
+                          w.t('42 s left', '42 sn kaldı')):
+                self.assertIn(value, content)
+            self.assertNotIn('/bin/other', content)
+        self.assertNotIn('/bin/game', w.history.toPlainText())
+        w.apps.clearSelection()
+        w.observe.click()
+        self.session.stop_observation.assert_called_once()
+        self.session.observe.assert_called_once()
+        self.session.poll.return_value = [dict(event='status', state='offline', apps=True,
+                                               observation=data)]
+        w.poll()
+        self.assertEqual(w.app_counts.text(), '')
+        self.assertEqual(w.app_counts.toolTip(), '')
+        self.assertFalse(w.observe.isEnabled())
+
+    def test_finished_observation_allows_new_sample_without_stopping(self):
+        w = self.window
+        w.save(apps=['/bin/app'])
+        w.apps.selectRow(0)
+        w.app_mode.click()
+        self.connected(apps=True, observation=dict(executable='/bin/app', remaining=0,
+                       finished=True, tcp_tx=0, tcp_rx=0, udp_tx=0, udp_rx=0))
+        self.assertIn(w.t('Finished', 'Tamamlandı'), w.app_counts.text())
+        w.observe.click()
+        self.session.observe.assert_called_once_with('/bin/app')
+        self.session.stop_observation.assert_not_called()
+        w.connect_button.click()
+        self.assertFalse(w.app_counts.isVisible())
+        self.assertEqual(w.app_counts.text(), '')
+
     def test_errors_are_plain_and_redacted(self):
         w = self.window
         self.session.poll.return_value = [

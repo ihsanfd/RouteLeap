@@ -33,6 +33,7 @@ class Session:
         self.outgoing = self.incoming = b""
         self.approved = self.closing = False
         self.launched = []
+        self.observed = None
         self.reported = False
 
     def _enqueue(self, obj):
@@ -75,7 +76,23 @@ class Session:
     def launch(self, executable_path):
         if not self.active_apps or self.closing:
             raise ValueError("Enable app routing and reconnect first.")
-        self.launched.append(apps.launch(executable_path))
+        process = apps.launch(executable_path)
+        process.routeleap_path = executable_path
+        self.launched.append(process)
+
+    def observe(self, executable_path):
+        if self.active_apps and not self.closing:
+            for process in reversed(self.launched):
+                if process.routeleap_path == executable_path and process.poll() is None:
+                    # Only the launch identifier crosses the privilege boundary.
+                    self._enqueue(dict(op="observe", scope=process.routeleap_scope))
+                    self.observed = (process.routeleap_scope, executable_path)
+                    return
+        raise ValueError("Launch this application from RouteLeap first.")
+
+    def stop_observation(self):
+        self._enqueue(dict(op="stop_observation"))
+        self.observed = None
 
     def disconnect(self):
         self.closing = True
@@ -112,6 +129,9 @@ class Session:
                     continue
                 if event.get("event") == "status":
                     self.active_apps = event.get("apps", False)
+                    sample = event.pop("observation", None)
+                    if sample and self.observed and sample.pop("scope", None) == self.observed[0]:
+                        event["observation"] = dict(sample, executable=self.observed[1])
                 if event.get("event") == "error":
                     self.reported = True
                 events.append(event)
@@ -124,6 +144,7 @@ class Session:
             self.child = None
             self.outgoing = self.incoming = b""
             self.active_apps = False
+            self.observed = None
             events.append(dict(event="status", state="offline"))
         elif self.outgoing and self.approved:
             try:

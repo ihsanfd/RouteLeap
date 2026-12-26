@@ -37,9 +37,29 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
 
+    observed = None
+
+    def stop_observation():
+        nonlocal observed
+        observed = None
+        if net.apps and net.app_started:
+            try:
+                net.apps.stop_observation()
+            except (RuntimeError, OSError, ValueError):
+                send("error", message="Could not remove the observation counters. Disconnect to clean up.")
+
     def status():
+        sample = None
+        if observed and net.apps:
+            try:
+                current = net.apps.read_observation()
+                if current:
+                    sample = dict(current, scope=observed)
+            except (RuntimeError, OSError, ValueError, KeyError):
+                stop_observation()
+                send("error", message="Cannot read application packet counters.")
         send("status", state="ready", routes=len(net.routes), learned=engine.learned,
-             apps=bool(net.apps), items=engine.items, **net.counters())
+             apps=bool(net.app_started), observation=sample, items=engine.items, **net.counters())
 
     if polkit:
         send("authorized")
@@ -85,6 +105,17 @@ def main():
                         send("info", message="Resolving changes. Previous rules remain active until applied.")
                     elif op == "reset":
                         engine.begin(engine.rules, reset=True)
+                    elif op in ("observe", "stop_observation"):
+                        stop_observation()
+                        if op == "observe":
+                            try:
+                                if not net.app_started or not isinstance(msg.get("scope"), str):
+                                    raise ValueError("Not available")
+                                net.apps.observe(msg["scope"])
+                                observed = msg["scope"]
+                            except (RuntimeError, OSError, ValueError):
+                                send("error", message="Cannot observe this app. Check that it is running in RouteLeap.")
+                        next_status = 0
                     elif op in ("diagnose", "status"):
                         if engine.pending:
                             if op == "diagnose":
@@ -101,9 +132,9 @@ def main():
                 continue
             now = time.monotonic()
             changed = engine.finish()
-            if not engine.pending and (changed or now >= next_status):
+            if changed or (now >= next_status and (not engine.pending or observed)):
                 status()
-                next_status = now + 3
+                next_status = now + (1 if observed else 3)
             if not engine.pending and now >= engine.next_refresh:
                 engine.begin(engine.rules, refresh=True)
     except BrokenPipeError:

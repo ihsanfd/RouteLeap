@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from routeleap import client
 
@@ -123,6 +123,33 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.session.poll(), [
             dict(event="error", message="Policy conflict"),
             dict(event="status", state="offline")])
+
+    def test_observe_only_a_running_launch_and_ignore_replaced_samples(self):
+        self.authorize()
+        self.session.active_apps = True
+        path = "/home/example/a/game"
+        other = "/home/example/b/game"
+        with self.assertRaises(ValueError):
+            self.session.observe(path)
+        first, second = ("rlapp-" + c * 32 + ".scope" for c in "ab")
+        with patch.object(client.apps, "launch", side_effect=[
+                Mock(routeleap_scope=s, **{"poll.return_value": None}) for s in (first, second)]):
+            self.session.launch(path)
+            self.session.launch(other)
+        self.session.observe(other)
+        self.session.poll()
+        record = json.loads(self.child.requests.read(4096))
+        self.assertEqual(record, {"op": "observe", "scope": second})
+        def read(scope):
+            event = dict(event="status", apps=True, state="ready",
+                         observation=dict(scope=scope, udp_rx=20, remaining=44))
+            self.child.replies.write((json.dumps(event) + "\n").encode())
+            return self.session.poll()[0]
+        self.assertNotIn("observation", read(first))
+        self.assertEqual(read(second)["observation"], dict(executable=other, udp_rx=20, remaining=44))
+        self.session.stop_observation()
+        self.assertNotIn("observation", read(second))
+        self.assertEqual(json.loads(self.child.requests.read(4096))["op"], "stop_observation")
 
     def test_unexpected_exit_after_authorization(self):
         self.authorize()

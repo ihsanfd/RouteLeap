@@ -346,10 +346,15 @@ class Panel(W.QWidget):
         apps.addWidget(self.app_info)
         self.apps = table(1)
         apps.addWidget(self.apps, 1)
+        self.app_counts = label('small')
+        self.app_counts.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+        self.app_counts.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        apps.addWidget(self.app_counts)
         self.launch = button(self.launch_app, 'primary')
+        self.observe = button(self.observe_app)
         self.forget = button(lambda: self.delete('apps'))
         self.apps.itemSelectionChanged.connect(self.enable_actions)
-        row(apps, self.forget, None, self.launch)
+        row(apps, self.forget, None, self.observe, self.launch)
 
         self.observation = label()
         self.observation.setWordWrap(True)
@@ -598,6 +603,57 @@ class Panel(W.QWidget):
         if self.launch.isEnabled() and 0 <= current < len(self.config['apps']):
             self.call(self.session.launch, self.config['apps'][current])
 
+    def observed(self):
+        if self.status['state'] == 'ready' and self.status.get('apps') and not self.config['game']:
+            return self.status.get('observation') or {}
+        return {}
+
+    def observe_app(self):
+        data = self.observed()
+        if data and not data.get('finished'):
+            self.call(self.session.stop_observation)
+            return
+        current = self.apps.currentRow()
+        if self.launch.isEnabled() and 0 <= current < len(self.config['apps']):
+            if self.call(self.session.observe, self.config['apps'][current]):
+                self.hint()
+
+    def render_observation(self):
+        t = self.t
+        data = self.observed()
+        running = bool(data and not data.get('finished'))
+        self.observe.setEnabled(running or self.launch.isEnabled())
+        self.observe.setText(t('Stop observation', 'Gözlemi durdur') if running
+                             else t('Observe for 60 s', '60 sn gözlemle'))
+        self.observe.setToolTip(t('Stop counting packets. The application will stay open.',
+                                  'Paket sayımını durdurur. Uygulama açık kalır.') if running else
+                               t('Select an app already launched here. This only counts IPv4 packets.',
+                                 'Buradan başlattığınız bir uygulamayı seçin. Yalnızca IPv4 paketleri sayılır.'))
+        self.app_counts.setVisible(bool(data))
+        if not data:
+            self.app_counts.clear()
+            self.app_counts.setToolTip('')
+            return
+
+        def count(key):
+            value = data.get(key)
+            return str(value) if type(value) is int and value >= 0 else '—'
+
+        elapsed = t('Finished', 'Tamamlandı') if not running else (
+            count('remaining') + t(' s left', ' sn kaldı'))
+        path = str(data.get('executable') or '—')
+        path = ''.join(c for c in path if c.isprintable())
+        name = self.app_counts.fontMetrics().elidedText(path, C.Qt.ElideMiddle,
+                                                       max(170, self.width() - 380))
+        summary = t('IPv4 packets', 'IPv4 paketleri') + '  ·  ' + elapsed + '  ·  ' + name
+        totals = '     '.join(
+            proto.upper() + '  TX ' + count(proto + '_tx') + '  RX ' + count(proto + '_rx')
+            for proto in ('tcp', 'udp'))
+        self.app_counts.setText(summary + '\n' + totals)
+        self.app_counts.setToolTip(path.replace('&', '&amp;').replace('<', '&lt;') + '\n' +
+                                  t('TX sent, RX received. Counts do not confirm voice or game quality.',
+                                    'TX gönderilen, RX alınan. Paket sayısı görüşme veya oyun kalitesini doğrulamaz.'))
+
     def delete(self, key):
         table_view = self.apps if key == 'apps' else self.rules
         index = table_view.currentRow()
@@ -651,7 +707,9 @@ class Panel(W.QWidget):
         self.remove.setEnabled(editable and bool(self.rules.selectedItems()))
         self.reset.setEnabled(ready and self.status.get('learned', 0) > 0)
         self.forget.setEnabled(bool(self.apps.selectedItems()))
-        self.launch.setEnabled(bool(self.forget.isEnabled() and ready and self.status.get('apps')))
+        self.launch.setEnabled(bool(self.forget.isEnabled() and ready and self.status.get('apps')
+                                    and not self.config['game']))
+        self.render_observation()
         self.diagnose.setEnabled(ready)
 
     @staticmethod

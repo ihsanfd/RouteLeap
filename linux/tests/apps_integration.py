@@ -7,6 +7,8 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -49,12 +51,13 @@ def probe_apps(*, endpoint, address, direct, destination, port):
     routes = apps.AppRoutes(uid, endpoint, address)
     group = "routeleap-test-" + secrets.token_hex(10) + ".slice"
     parent = Path("/sys/fs/cgroup") / group
-    scope = parent / "probe.scope"
+    scope = parent / ("rlapp-" + secrets.token_hex(16) + ".scope")
+    sibling = parent / ("rlapp-" + secrets.token_hex(16) + ".scope")
 
-    def check(label, inside, user, via):
+    def check(label, where, user, via):
         token = secrets.token_hex(12)
         data = subprocess.check_output(
-            [sys.executable, "-I", "-c", _CHILD, str(scope) if inside else "",
+            [sys.executable, "-I", "-c", _CHILD, str(where) if where else "",
              str(user), destination, str(port), token],
             timeout=11, cwd="/", text=True,
         )
@@ -63,25 +66,77 @@ def probe_apps(*, endpoint, address, direct, destination, port):
         if json.loads(data) != [[ip, message], [ip, interface, message]]:
             raise AssertionError(f"Wrong application path: {label}")
 
+    def objects():
+        # Stateless output ignores normal packet counter increments but includes
+        # the actual tables, chains, rules, named counters and other objects.
+        return subprocess.check_output(
+            ["/usr/sbin/nft", "-s", "-n", "list", "ruleset"], timeout=5)
+
+    def counters(active):
+        status = routes.read_observation()
+        if (not status or status["finished"] is not False
+                or not 0 < status["remaining"] <= 60):
+            raise AssertionError("Expected an active 60-second observation")
+        for field in ("tcp_tx", "tcp_rx", "udp_tx", "udp_rx"):
+            count = status[field]
+            if type(count) is not int or count < 0 or (count > 0) != active:
+                raise AssertionError(f"Unexpected {field} for observed app: {count}")
+        return status
+
+    def observe():
+        initial = objects()
+        routes.observe(scope.name)
+        counters(False)
+        check("outside", None, uid, False)
+        check("sibling in routed slice", sibling, uid, True)
+        counters(False)
+        check("selected", scope, uid, True)
+        measured = counters(True)
+        # Advance only the observation module clock. All nft rules, cgroups,
+        # app sockets, packet counters and peer replies remain genuine.
+        future = time.monotonic() + 61
+        with patch.object(apps, "time", SimpleNamespace(monotonic=lambda: future)):
+            expired = routes.read_observation()
+        if not expired or expired["finished"] is not True or expired["remaining"] != 0:
+            raise AssertionError("Observation did not expire")
+        for field in ("tcp_tx", "tcp_rx", "udp_tx", "udp_rx"):
+            if expired[field] < measured[field]:
+                raise AssertionError("Observation lost live packet counts")
+        if objects() != initial:
+            raise AssertionError("Expired observation left nft objects behind")
+        check("routing after expiry", scope, uid, True)
+        if routes.read_observation() != expired:
+            raise AssertionError("Expired counters changed")
+        routes.observe(sibling.name)
+        counters(False)
+        routes.stop_observation()
+        if routes.read_observation() is not None or objects() != initial:
+            raise AssertionError("Cancellation did not clean up the observation")
+        print("PASS: real TCP/UDP TX and RX, outside and sibling isolation, "
+              "simulated 60s expiry and cancellation", flush=True)
+
+    baseline = objects()
     parent.mkdir()
     try:
         scope.mkdir()
-        try:
-            with patch.object(apps, "_cgroup", return_value=group):
-                try:
-                    routes.start()
-                    check("selected", True, uid, True)
-                    check("outside", False, uid, False)
-                    check("wrong uid", True, uid - 1, False)
-                    routes.exclude({destination})
-                    check("exclusion", True, uid, False)
-                    routes.exclude(set())
-                    check("restored", True, uid, True)
-                finally:
-                    routes.close()
-                check("cleaned", True, uid, False)
-        finally:
-            scope.rmdir()
+        sibling.mkdir()
+        with patch.object(apps, "_cgroup", return_value=group):
+            try:
+                routes.start()
+                observe()
+                check("wrong uid", scope, uid - 1, False)
+                routes.exclude({destination})
+                check("exclusion", scope, uid, False)
+                routes.exclude(set())
+                check("restored", scope, uid, True)
+                routes.observe(scope.name)  # Closing while observing must clean up too.
+            finally:
+                routes.close()
+            check("cleaned", scope, uid, False)
+            if objects() != baseline:
+                raise AssertionError("App cleanup changed the original nft ruleset")
     finally:
-        parent.rmdir()
+        for directory in (sibling, scope, parent):
+            if directory.exists():
+                directory.rmdir()
     print("PASS: TCP/UDP app cgroup, UID, exclusions, restore and cleanup", flush=True)

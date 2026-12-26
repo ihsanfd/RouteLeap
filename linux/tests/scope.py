@@ -33,6 +33,6 @@ with tempfile.TemporaryDirectory() as td:
     if child.wait(timeout=12):
         raise RuntimeError("The systemd user launcher failed")
     uid, cgroup = (root / "result").read_text().splitlines()
-    if int(uid) != os.getuid() or not cgroup.startswith("0::/" + apps._cgroup(os.getuid()) + "/"):
+    if int(uid) != os.getuid() or cgroup != "0::/" + apps._cgroup(os.getuid()) + "/" + child.routeleap_scope:
         raise RuntimeError("Unexpected UID or app scope")
 print("PASS: non-root profile validation and systemd user launcher with real cgroup membership")
