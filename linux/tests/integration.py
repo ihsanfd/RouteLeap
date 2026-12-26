@@ -1,0 +1,452 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Exercise the installed RouteLeap helper using two real, isolated Linux stacks.
+
+Run on a disposable Linux runner with the package installed:
+    sudo unshare --net /usr/bin/python3 -I tests/integration.py
+Add --apps on a runner with a writable cgroup v2 hierarchy to exercise
+application routing from a transient test cgroup too.
+For domain and address conflicts, also isolate the mount namespace:
+    sudo unshare --net --mount --propagation private /usr/bin/python3 -I tests/integration.py --domains --apps --auto
+
+The client namespace must be empty. Its only path out is a veth terminating in
+the peer namespace. The three test IPv4 addresses belong to the peer's loopback.
+Neither namespace has an interface connected to the host or to the internet.
+"""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import selectors
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import time
+
+HELPER = "/usr/lib/routeleap/helper"
+CLIENT_IF, SERVER_IF = "rldirect", "rlpeer"
+CLIENT_ADDR, SERVER_ADDR = "192.168.44.1", "192.168.44.2"
+WG_CLIENT, WG_SERVER = "10.77.0.1", "10.77.0.2"
+WG_IF, WG_PEER = "rlwg0", "rlwgpeer"
+# Public-looking values exercise the ordinary client policy. These exact /32s
+# are created in the peer before any route is configured on the client.
+FIRST, SECOND, CONTROL = "93.184.216.34", "93.184.216.35", "93.184.216.36"
+TARGETS = FIRST, SECOND, CONTROL
+DOMAIN = "linux-probe.routeleap.net"
+HEALTHY = "linux-control.routeleap.net"
+CAFILE = "/etc/ssl/certs/ca-certificates.crt"
+TLS_CERT, TLS_KEY = "/dev/shm/leaf.crt", "/dev/shm/leaf.key"
+UDP_INFO = getattr(socket, "IP_PKTINFO", 8)  # Linux uapi/linux/in.h
+PORT = 13007
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def run(*args, data=None):
+    return subprocess.run(
+        args, check=True, input=data, stdout=subprocess.PIPE, text=True, timeout=8
+    ).stdout.strip()
+
+
+def ip(*args):
+    return run("ip", *args)
+
+
+def guard_empty_netns():
+    require(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root in a fresh netns")
+    require(not os.path.samefile("/proc/1/ns/net", "/proc/self/ns/net"), "refusing PID 1's netns")
+    devices = json.loads(ip("-j", "link", "show"))
+    require([d["ifname"] for d in devices] == ["lo"], "expected only loopback")
+    for family in ("-4", "-6"):
+        require(not ip(family, "route", "show", "default"), "unexpected default route")
+
+
+@contextmanager
+def private_tls(enabled):
+    if not enabled:
+        yield
+        return
+    require(run("findmnt", "-n", "-o", "PROPAGATION", "-T", CAFILE) == "private",
+            "CA file must be inside the private mount namespace")
+    os.environ.pop("SSL_CERT_FILE", None)
+    os.environ.pop("SSL_CERT_DIR", None)
+    verify_file = ssl.get_default_verify_paths().cafile
+    require(verify_file and os.path.samefile(verify_file, CAFILE), "unsupported system trust path")
+    # Only the private tmpfs created by private_hosts() receives files.
+    ca_cert = "/dev/shm/test-ca.crt"
+    ca_key = "/dev/shm/test-ca.key"
+    params = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+    run("openssl", "req", "-x509", "-days", "1", *params, "-subj", "/CN=RL Test CA",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
+        "-keyout", ca_key, "-out", ca_cert)
+    run("openssl", "req", "-new", *params, "-subj", "/CN=" + DOMAIN, "-keyout", TLS_KEY,
+        "-out", "/dev/shm/leaf.csr")
+    with open("/dev/shm/leaf.ext", "x", encoding="ascii") as stream:
+        stream.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                     f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{DOMAIN},DNS:{HEALTHY}\n")
+    run("openssl", "x509", "-req", "-in", "/dev/shm/leaf.csr", "-days", "1",
+        "-CA", ca_cert, "-CAkey", ca_key, "-set_serial", "1",
+        "-extfile", "/dev/shm/leaf.ext", "-out", TLS_CERT)
+    os.unlink(ca_key)
+    run("mount", "-n", "--bind", ca_cert, CAFILE)
+    try:
+        require(os.path.samefile(verify_file, ca_cert), "test CA isolation failed")
+        yield
+    finally:
+        run("umount", "-n", CAFILE)
+
+
+@contextmanager
+def private_hosts(enabled, auto=False):
+    if not enabled:
+        yield
+        return
+    require(not os.path.samefile("/proc/1/ns/mnt", "/proc/self/ns/mnt"),
+            "--domains requires a private mount namespace")
+    for path in ("/dev/shm", "/etc/hosts"):
+        require(run("findmnt", "-n", "-o", "PROPAGATION", "-T", path) == "private",
+                f"refusing nonprivate mount {path}")
+        require(not Path(path).is_symlink(), f"unexpected symlink at {path}")
+    # No write to any existing host file, even when setup fails. Mount over
+    # shared memory first, then create a new file inside this private tmpfs.
+    run("mount", "-n", "-t", "tmpfs", "-o", "size=1M,nodev,nosuid,noexec,mode=0700",
+        "tmpfs", "/dev/shm")
+    try:
+        fixture = Path("/dev/shm/routeleap-hosts")
+        with fixture.open("x", encoding="ascii") as stream:
+            stream.write(f"127.0.0.1 localhost\n{FIRST} {DOMAIN}\n{SECOND} {HEALTHY}\n")
+        run("mount", "-n", "--bind", str(fixture), "/etc/hosts")
+        try:
+            require(os.path.samefile(fixture, "/etc/hosts"), "failed to isolate /etc/hosts")
+            require(socket.gethostbyname(DOMAIN) == FIRST, "test name did not resolve locally")
+            with private_tls(auto):
+                yield
+        finally:
+            run("umount", "-n", "/etc/hosts")
+    finally:
+        run("umount", "-n", "/dev/shm")
+
+
+def send(pipe, obj):
+    pipe.write(json.dumps(obj, separators=(",", ":")).encode() + b"\n")
+    pipe.flush()
+
+
+class Events:
+    """Read timed records without losing lines to text buffering."""
+
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.buffer = b""
+
+    def read(self, deadline):
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.pipe, selectors.EVENT_READ)
+            while b"\n" not in self.buffer:
+                left = deadline - time.monotonic()
+                require(left > 0 and selector.select(left), "event timeout")
+                chunk = os.read(self.pipe.fileno(), 65536)
+                require(chunk, "unexpected subprocess EOF")
+                self.buffer += chunk
+                require(len(self.buffer) <= 262144, "oversized event")
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        return json.loads(line)
+
+
+def keypair():
+    secret = run("wg", "genkey")
+    return secret, run("wg", "pubkey", data=secret + "\n")
+
+
+def tcp_line(connection):
+    buf = b""
+    while not buf.endswith(b"\n"):
+        data = connection.recv(1024)
+        require(data and len(buf) + len(data) <= 1024, "invalid TCP echo record")
+        buf += data
+    return buf
+
+
+def peer():
+    guard_empty_netns()
+    send(sys.stdout.buffer, {"pid": os.getpid()})
+    instruction = json.loads(sys.stdin.buffer.readline())
+    ip("link", "set", "lo", "up")
+    ip("addr", "add", SERVER_ADDR + "/30", "dev", SERVER_IF)
+    ip("link", "set", SERVER_IF, "up")
+    for addr in TARGETS:
+        ip("addr", "add", addr + "/32", "dev", "lo")
+    secret, pub = keypair()
+    ip("link", "add", WG_PEER, "type", "wireguard")
+    run("wg", "set", WG_PEER, "listen-port", "51820", "private-key", "/dev/stdin",
+        "peer", instruction["public"], "allowed-ips", WG_CLIENT + "/32",
+        data=secret + "\n")
+    ip("addr", "add", WG_SERVER + "/30", "dev", WG_PEER)
+    ip("link", "set", WG_PEER, "up")
+    selector = selectors.DefaultSelector()
+    selector.register(sys.stdin.buffer, selectors.EVENT_READ, "stop")
+    for addr in TARGETS:
+        for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+            listener = socket.socket(socket.AF_INET, kind)
+            listener.bind((addr, PORT))
+            if kind == socket.SOCK_DGRAM:
+                listener.setsockopt(socket.IPPROTO_IP, UDP_INFO, 1)
+            else:
+                listener.listen()
+            selector.register(listener, selectors.EVENT_READ, kind)
+    if instruction.get("tls"):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(TLS_CERT, TLS_KEY)
+        for addr in (FIRST, SECOND):
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if addr == FIRST:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                                    WG_PEER.encode() + bytes(1))
+            listener.bind((addr, 443))
+            listener.listen()
+            selector.register(listener, selectors.EVENT_READ, "tls")
+    send(sys.stdout.buffer, {"public": pub})
+    while True:
+        for key, _ in selector.select():
+            listener = key.fileobj
+            if key.data == "stop":
+                return
+            if key.data == "tls":
+                connection, _ = listener.accept()
+                with connection:
+                    connection.settimeout(3)
+                    # The client may terminate a probe as soon as TLS is ready.
+                    try:
+                        with context.wrap_socket(connection, server_side=True) as server:
+                            if server.recv(1024):
+                                server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                                               b"Connection: close\r\n\r\nOK")
+                    except (OSError, TimeoutError):
+                        pass
+                continue
+            if key.data == socket.SOCK_DGRAM:
+                data, control, _, source = listener.recvmsg(1024, socket.CMSG_SPACE(12))
+                index = next(struct.unpack_from("=I", c)[0] for level, opt, c in control
+                             if level == socket.IPPROTO_IP and opt == UDP_INFO)
+                observed = [source[0], socket.if_indextoname(index), data.decode()]
+                listener.sendto(json.dumps(observed).encode(), source)
+            else:
+                connection, source = listener.accept()
+                with connection:
+                    connection.settimeout(4)
+                    observed = [source[0], tcp_line(connection).decode()]
+                    connection.sendall(json.dumps(observed).encode() + b"\n")
+
+
+def paths(label, tunnel=None):
+    for addr in TARGETS:
+        source = WG_CLIENT if addr == tunnel else CLIENT_ADDR
+        ingress = WG_PEER if addr == tunnel else SERVER_IF
+        expected = WG_IF if addr == tunnel else CLIENT_IF
+        route = json.loads(ip("-j", "-4", "route", "get", addr))[0]
+        require(route["dev"] == expected, f"{label} {addr} unexpected route via {route['dev']}")
+        packet = secrets.token_hex(12) + "\n"
+        with socket.create_connection((addr, PORT), timeout=5) as stream:
+            stream.sendall(packet.encode())
+            require(json.loads(tcp_line(stream)) == [source, packet], f"{label} {addr} TCP path")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(5)
+            udp.connect((addr, PORT))
+            udp.send(packet.encode())
+            observed = json.loads(udp.recv(1024))
+            require(observed == [source, ingress, packet], f"{label} {addr} UDP path")
+    print(f"{label}: 3 TCP + 3 UDP replies, peer sources and UDP ingress verified, "
+          f"tunnel={tunnel or 'none'}", flush=True)
+
+
+def snapshot():
+    return {
+        "links": sorted(d["ifname"] for d in json.loads(ip("-j", "link", "show"))),
+        "routes": sorted(ip("-4", "route", "show", "table", "all").splitlines()),
+        "rules": ip("-4", "rule", "show"),
+        "tables": sorted(run("nft", "list", "tables").splitlines()),
+        "wireguard": run("wg", "show", "interfaces"),
+    }
+
+
+def expect_ready(reader, target, check_handshake=False, expected=None):
+    end = time.monotonic() + 20
+    if expected is None:
+        other = SECOND if target == FIRST else FIRST
+        expected = {target: "tunnel", other: "direct"}
+    items, handshake = {}, False
+    while True:
+        try:
+            event = reader.read(end)
+        except AssertionError as exc:
+            raise AssertionError(
+                f"{exc}. Expected {expected}, got {items}, handshake={handshake}"
+            ) from None
+        require(event["event"] != "error", "helper error: " + event.get("message", "")[:150])
+        if event["event"] != "status" or event["state"] != "ready":
+            continue
+        items = {x["target"]: x["result"] for x in event["items"]}
+        handshake = bool(event.get("handshake"))
+        if expected.items() <= items.items():
+            if not check_handshake or handshake:
+                return event
+
+
+def rules(tunnel, direct):
+    return [{"target": tunnel, "mode": "tunnel"}, {"target": direct, "mode": "direct"}]
+
+
+def terminate(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def domain_checks(worker, reader):
+    send(worker.stdin, {"op": "update", "rules": rules(DOMAIN, SECOND)})
+    expect_ready(reader, None, expected={DOMAIN: "tunnel", SECOND: "direct"})
+    paths("domain route", FIRST)
+    send(worker.stdin, {"op": "update", "rules": rules(DOMAIN, FIRST)})
+    expect_ready(reader, None, expected={DOMAIN: "conflict", FIRST: "direct"})
+    paths("explicit address exclusion beats domain rule")
+
+
+def verify_tls(addr, domain, source):
+    context = ssl.create_default_context()
+    with socket.create_connection((addr, 443), timeout=4) as sock:
+        require(sock.getsockname()[0] == source, "TLS probe used unexpected source")
+        with context.wrap_socket(sock, server_hostname=domain) as tls:
+            tls.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            response = tls.makefile("rb").readline(128)
+            require(response == b"HTTP/1.1 200 OK\r\n", "TLS endpoint readback failed")
+
+
+def automatic_checks(worker, reader):
+    # Prove the control's certificate and the direct-path failure independently
+    # before allowing the client to learn the route.
+    verify_tls(SECOND, HEALTHY, CLIENT_ADDR)
+    try:
+        with socket.create_connection((FIRST, 443), timeout=3):
+            raise AssertionError("tunnel-only TLS endpoint accepted a direct connection")
+    except ConnectionRefusedError:
+        pass
+    send(worker.stdin, {"op": "update", "rules": [
+        {"target": DOMAIN, "mode": "auto"}, {"target": HEALTHY, "mode": "auto"}
+    ]})
+    learned = expect_ready(reader, None, expected={DOMAIN: "tunnel", HEALTHY: "direct"})
+    require(learned["learned"] == 1 and learned["routes"] == 1, "unexpected learning state")
+    paths("TLS learning with direct control", FIRST)
+    verify_tls(FIRST, DOMAIN, WG_CLIENT)
+    verify_tls(SECOND, HEALTHY, CLIENT_ADDR)
+    send(worker.stdin, {"op": "reset"})
+    cleared = expect_ready(reader, None, expected={DOMAIN: "pending", HEALTHY: "pending"})
+    require(cleared["learned"] == 0 and cleared["routes"] == 0, "reset retained learned route")
+    paths("learned route cleared")
+
+
+def session(profile, abrupt_eof, apps=False, domains=False, auto=False):
+    before = snapshot()
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        reader = Events(worker.stdout)
+        send(worker.stdin, {"op": "connect", "profile": profile,
+                            "rules": rules(FIRST, SECOND), "apps": False})
+        expect_ready(reader, FIRST)
+        paths("reconnect" if abrupt_eof else "connect", FIRST)
+        send(worker.stdin, {"op": "status"})
+        expect_ready(reader, FIRST, check_handshake=True)
+        if not abrupt_eof:
+            if apps:
+                path = Path(__file__).resolve().with_name("apps_integration.py")
+                probe_apps = runpy.run_path(str(path))["probe_apps"]
+                probe_apps(endpoint=SERVER_ADDR, address=WG_CLIENT, direct=CLIENT_ADDR,
+                           destination=CONTROL, port=PORT)
+                paths("application cleanup", FIRST)
+            send(worker.stdin, {"op": "update", "rules": rules(SECOND, FIRST)})
+            expect_ready(reader, SECOND)
+            paths("swap tunnel and exclusion", SECOND)
+            send(worker.stdin, {"op": "reset"})
+            expect_ready(reader, SECOND)
+            paths("reset keeps manual rules", SECOND)
+            if domains:
+                domain_checks(worker, reader)
+            if auto:
+                automatic_checks(worker, reader)
+            send(worker.stdin, {"op": "disconnect"})
+            require(worker.wait(timeout=10) == 0, "disconnect failed")
+        else:
+            worker.stdin.close()
+            require(worker.wait(timeout=10) == 0, "EOF cleanup failed")
+        after = snapshot()
+        changed = [k for k in before if after[k] != before[k]]
+        require(not changed, f"cleanup changed {changed}")
+        paths("EOF cleanup" if abrupt_eof else "disconnect cleanup")
+    finally:
+        terminate(worker)
+        worker.stdin.close()
+        worker.stdout.close()
+
+
+def main(domains, auto):
+    require(Path(HELPER).is_file(), "install the .deb first")
+    parent_ns = os.stat("/proc/self/ns/net").st_ino
+    remote = subprocess.Popen(
+        ["unshare", "--net", sys.executable, "-I", str(Path(__file__).resolve()), "--peer"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+    try:
+        reader = Events(remote.stdout)
+        pid = reader.read(time.monotonic() + 10)["pid"]
+        require(pid == remote.pid, "unexpected peer process")
+        peer_ns = os.stat(f"/proc/{pid}/ns/net").st_ino
+        require(peer_ns != parent_ns, "peer shares client network")
+        ip("link", "set", "lo", "up")
+        ip("link", "add", CLIENT_IF, "type", "veth", "peer", "name", SERVER_IF)
+        ip("link", "set", SERVER_IF, "netns", str(pid))
+        client_secret, pub = keypair()
+        send(remote.stdin, {"public": pub, "tls": auto})
+        peer_public = reader.read(time.monotonic() + 15)["public"]
+        ip("addr", "add", CLIENT_ADDR + "/30", "dev", CLIENT_IF)
+        ip("link", "set", CLIENT_IF, "up")
+        ip("route", "add", "default", "via", SERVER_ADDR, "dev", CLIENT_IF)
+        run("nft", "add", "table", "inet", "keep_this_table")
+        profile = (
+            "[Interface]\n"
+            f"PrivateKey = {client_secret}\nAddress = {WG_CLIENT}/32\nMTU = 1420\n"
+            "[Peer]\n"
+            f"PublicKey = {peer_public}\nEndpoint = {SERVER_ADDR}:51820\n"
+            "AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 2\n"
+        )
+        paths("initial direct paths")
+        session(profile, abrupt_eof=False, apps="--apps" in sys.argv, domains=domains, auto=auto)
+        session(profile, abrupt_eof=True)
+        remote.stdin.close()
+        require(remote.wait(timeout=5) == 0, "peer failed")
+        print("PASS: installed helper, real WireGuard, policy changes, reset, disconnect and EOF")
+    finally:
+        terminate(remote)
+        remote.stdin.close()
+        remote.stdout.close()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--peer"]:
+        peer()
+    elif set(sys.argv[1:]) <= {"--apps", "--domains", "--auto"}:
+        guard_empty_netns()
+        auto_mode = "--auto" in sys.argv
+        domains_mode = "--domains" in sys.argv or auto_mode
+        with private_hosts(domains_mode, auto_mode):
+            main(domains_mode, auto_mode)
+    else:
+        sys.exit("Usage: integration.py [--apps] [--domains] [--auto]")

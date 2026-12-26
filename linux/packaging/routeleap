@@ -1,0 +1,25 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: AGPL-3.0-only
+import argparse
+import os
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/routeleap")
+from routeleap import __version__
+from routeleap.client import read_profile
+
+parser = argparse.ArgumentParser(description="RouteLeap Linux desktop")
+parser.add_argument("--version", action="version", version="RouteLeap Linux " + __version__)
+parser.add_argument("--check-profile", metavar="FILE", help="validate a WireGuard profile offline")
+opts = parser.parse_args()
+if opts.check_profile:
+    try:
+        read_profile(opts.check_profile)
+    except (OSError, ValueError) as err:
+        parser.error(str(err) if isinstance(err, ValueError) else "Cannot open profile.")
+    print("Single-peer IPv4 configuration parsed. No connection was attempted.")
+else:
+    if not os.getuid() or not os.geteuid():
+        parser.error("Start RouteLeap as your desktop user.")
+    from routeleap.gui import main
+    raise SystemExit(main())

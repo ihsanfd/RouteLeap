@@ -1,21 +1,27 @@
-name: Linux preview network check
+name: RouteLeap Linux preview
 on:
   push:
     branches: [linux/preview-0.1.0]
-    paths: [.github/workflows/linux-preview.yml]
+    paths: ['linux/**', '.github/workflows/linux-preview.yml']
 permissions:
   contents: read
 jobs:
   verify:
     if: github.repository == 'ihsanfd/RouteLeap'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
-      - name: Check the disposable runner
+      - name: Get the exact public source revision
         run: |
           set -eu
-          uname -sr
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Ubuntu desktop and network prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pyqt5 desktop-file-utils wireguard-tools nftables pkexec
           rustc --version
-          command -v ip
-          sudo unshare --net sh -ec 'ip link add rlcheck type wireguard; ip link show rlcheck; ip link delete rlcheck'
-          echo "WireGuard interface creation passed"
+      - name: Test source and installed Debian package
+        run: bash linux/tests/check.sh

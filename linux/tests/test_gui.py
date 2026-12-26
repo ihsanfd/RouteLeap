@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Native widgets with a simulated Session. No tunnel or host preferences."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from PyQt5 import QtWidgets as W
+from routeleap import gui
+
+
+class PanelTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = W.QApplication.instance() or W.QApplication([])
+        cls.app.setStyle('Fusion')
+
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.file = Path(state.name) / 'settings' / 'panel.json'
+        self.session = Mock()
+        self.session.poll.return_value = []
+        self.window = gui.Panel(self.session, self.file, enable_tray=False)
+        self.window.timer.stop()
+        self.window.show()
+        self.app.processEvents()
+        self.addCleanup(self.window.close)
+
+    def connected(self, **kwargs):
+        self.window.save(profile='/demo/office.conf')
+        self.window.connect_button.click()
+        status = dict(event='status', state='ready', handshake=False, learned=0, apps=False)
+        self.session.poll.return_value = [dict(status, **kwargs)]
+        self.window.poll()
+
+    def add(self, target, mode='tunnel'):
+        self.window.entry.setText(target)
+        self.window.mode.setCurrentIndex(gui.MODES.index(mode))
+        self.window.add.click()
+
+    def test_connect_and_cancel(self):
+        w = self.window
+        self.assertFalse(w.connect_button.isEnabled())
+        with patch.object(W.QFileDialog, 'getOpenFileName', return_value=('/demo/test.conf', '')):
+            w.choose.click()
+        w.connect_button.click()
+        self.session.connect.assert_called_once_with('/demo/test.conf', [], False)
+        self.assertFalse(w.choose.isEnabled())
+        self.assertFalse(w.add.isEnabled())
+        w.connect_button.click()
+        self.session.disconnect.assert_called_once()
+        self.session.poll.return_value = [dict(event='status', state='ready')]
+        w.poll()
+        self.assertEqual(w.status['state'], 'disconnecting')
+        self.session.poll.return_value = [dict(event='status', state='offline')]
+        w.poll()
+        self.assertTrue(w.choose.isEnabled())
+
+    def test_preferences_atomic_and_no_profile_contents(self):
+        profile = self.file.parent.parent / 'home.conf'
+        profile.write_text('PrivateKey=never_copy_to_settings')
+        with patch.object(W.QFileDialog, 'getOpenFileName', return_value=(str(profile), '')):
+            self.window.choose.click()
+        self.add('EXAMPLE.ORG.')
+        self.add('example.org', 'direct')
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        blob = self.file.read_text()
+        self.assertNotIn('never_copy', blob)
+        self.assertEqual(json.loads(blob)['rules'], [{'target': 'example.org', 'mode': 'direct'}])
+        with patch.object(os, 'replace', side_effect=OSError()):
+            self.add('demo.org')
+        self.assertEqual(self.file.read_text(), blob)
+        self.assertEqual(self.window.config, gui.read_config(self.file))
+
+    def test_both_languages_render_and_persist(self):
+        w = self.window
+        self.add('8.8.8.8')
+        for _ in range(2):
+            w.lang.click()
+            expected = 'Tünel' if w.config['language'] == 'tr' else 'Tunnel'
+            self.assertEqual(w.rules.item(0, 1).text(), expected)
+            self.assertEqual(w.config['language'], gui.read_config(self.file)['language'])
+            for i in range(3):
+                w.tabs.setCurrentIndex(i)
+                self.app.processEvents()
+                self.assertFalse(w.grab().isNull())
+
+    def test_rule_validation(self):
+        for invalid in ('file:///etc/hosts', 'https://test.org', 'local', 'user@demo.org',
+                        '127.0.0.1', '10.0.0.1', 'fe80::1', 'a..com', 'example.org/subpath'):
+            self.add(invalid)
+        self.add('8.8.8.8', 'auto')
+        self.assertEqual(self.window.config['rules'], [])
+        self.add('büro.de', 'auto')
+        self.assertEqual(self.window.config['rules'][0]['target'], 'xn--bro-hoa.de')
+
+    def test_live_rule_removal_and_update(self):
+        self.connected()
+        self.add('demo.org', 'direct')
+        self.session.update.assert_called_once_with([dict(target='demo.org', mode='direct')])
+        self.window.remove.click()
+        self.session.update.assert_called_with([])
+        self.assertEqual(self.window.rules.rowCount(), 0)
+
+    def test_reset_preserves_all_preferences(self):
+        self.add('demo.org', 'auto')
+        self.add('8.8.8.8', 'direct')
+        self.connected(learned=1)
+        snapshot = self.file.read_bytes()
+        with patch.object(W.QMessageBox, 'question', return_value=W.QMessageBox.Cancel):
+            self.window.reset.click()
+        self.session.reset.assert_not_called()
+        with patch.object(W.QMessageBox, 'question', return_value=W.QMessageBox.Yes):
+            self.window.reset.click()
+        self.session.reset.assert_called_once()
+        self.assertEqual(snapshot, self.file.read_bytes())
+        self.assertEqual(self.window.rules.rowCount(), 2)
+
+    def test_updated_rule_does_not_inherit_prior_observation(self):
+        self.add('demo.org')
+        self.connected(items=[dict(target='demo.org', result='tunnel')])
+        self.add('demo.org', 'direct')
+        self.assertEqual(self.window.rules.item(0, 2).text(), self.window.name('pending'))
+
+    def test_status_is_independent_from_manual_route(self):
+        self.add('demo.org')
+        self.connected(items=[dict(target='demo.org', result='conflict')], rx=2048)
+        w = self.window
+        self.assertEqual(w.rules.item(0, 1).text(), w.name('tunnel'))
+        self.assertEqual(w.rules.item(0, 2).text(), w.name('conflict'))
+        self.assertEqual(w.metrics[0][1].text(), w.t('Waiting', 'Bekleniyor'))
+        self.assertEqual(w.metrics[2][1].text(), '2.0 KiB')
+        w.diagnose.click()
+        self.session.diagnose.assert_called_once()
+
+    def test_apps_launch_requires_backend_support(self):
+        w = self.window
+        with patch.object(W.QFileDialog, 'getOpenFileName', return_value=('/usr/bin/true', '')):
+            w.pick_app.click()
+        self.assertFalse(w.launch.isEnabled())
+        w.app_mode.click()
+        self.connected(apps=False)
+        self.assertFalse(w.launch.isEnabled())
+        self.session.poll.return_value = [dict(event='status', state='ready', apps=True)]
+        w.poll()
+        w.launch.click()
+        self.session.launch.assert_called_once_with('/usr/bin/true')
+        w.forget.click()
+        self.assertEqual(w.config['apps'], [])
+
+    def test_errors_are_plain_and_redacted(self):
+        w = self.window
+        self.session.poll.return_value = [
+            dict(event='error', message='<p>PrivateKey = VERY_PRIVATE_VALUE\nother key'),
+            dict(event='info', message='A' * 43 + '=')]
+        w.poll()
+        msg = w.history.toPlainText()
+        self.assertNotIn('VERY_PRIVATE', msg)
+        self.assertNotIn('other key', msg)
+        self.assertNotIn('A' * 32, msg)
+        self.assertIn('<p>', msg)
+        w.clear.click()
+        self.assertEqual(w.history.toPlainText(), '')
+
+    def test_malformed_file_is_preserved(self):
+        self.file.parent.mkdir()
+        self.file.write_text('{')
+        self.file.chmod(0o600)
+        w = gui.Panel(self.session, self.file, enable_tray=False)
+        self.addCleanup(w.close)
+        self.assertTrue(w.readonly)
+        w.switch_language()
+        self.assertEqual(self.file.read_text(), '{')
+
+    def test_close_without_tray_stops_session(self):
+        self.connected()
+        self.window.close()
+        self.window.close()
+        self.session.close.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=RouteLeap
+Comment=Choose which sites and apps use WireGuard
+Comment[tr]=WireGuard kullanacak site ve uygulamaları seçin
+Exec=routeleap
+Icon=routeleap
+Type=Application
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true

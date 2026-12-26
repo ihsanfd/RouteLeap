@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Own one ephemeral WireGuard link and private IPv4 policy tables."""
+import fcntl
+import ipaddress
+import json
+import os
+import stat
+import subprocess
+import time
+
+from .apps import AppRoutes
+
+IFACE = "rlwg0"
+SITES, PROBE = "48931", "48932"
+TUNNEL_MARK, DIRECT_MARK = 0x524C01, 0x524C02
+PRIORITY = 16571
+IP = "/usr/sbin/ip"
+WG = "/usr/bin/wg"
+
+
+class NetworkError(RuntimeError):
+    pass
+
+
+def run(*argv, data=None):
+    try:
+        r = subprocess.run(argv, input=data or b"", capture_output=True, timeout=5,
+                           cwd="/", env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+    except (OSError, subprocess.TimeoutExpired):
+        raise NetworkError("Linux networking tools unavailable or timed out.") from None
+    if r.returncode:
+        # wg can include private keys in stderr on configuration errors.
+        raise NetworkError("Linux could not complete " + os.path.basename(argv[0]) +
+                           " " + argv[1] + ". Check profile, permissions and conflicts.")
+    return r.stdout.decode("utf-8", "replace")
+
+
+def ip(*args):
+    return run(IP, "-4", *args)
+
+
+class Network:
+    def __init__(self, uid, profile, endpoint):
+        self.uid, self.profile, self.endpoint = uid, profile, endpoint
+        self.lock = self.index = self.apps = None
+        self.routes = set()
+        self.rules = []
+
+    def _claim(self):
+        ns = os.stat("/proc/self/ns/net").st_ino
+        self.lock = os.open(f"/run/routeleap-{ns}.lock",
+                            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        st = os.fstat(self.lock)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid or st.st_mode & 0o077:
+            raise NetworkError("Unsafe runtime lock.")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise NetworkError("Another RouteLeap session is active.") from None
+        rows = json.loads(ip("-j", "rule", "show"))
+        tables = {SITES, PROBE}
+        if any(str(x.get("table")) in tables or x.get("priority") in range(PRIORITY, PRIORITY + 3)
+               or x.get("fwmark") in (hex(TUNNEL_MARK), hex(DIRECT_MARK)) for x in rows):
+            raise NetworkError("A routing policy already uses RouteLeap priorities or tables.")
+        if any(str(r.get("table")) in tables for r in json.loads(ip("-j", "route", "show", "table", "all"))):
+            raise NetworkError("Another application is using a RouteLeap table.")
+        addresses = json.loads(ip("-j", "addr", "show"))
+        if any(a.get("local") == self.profile.address for i in addresses for a in i.get("addr_info", [])):
+            raise NetworkError("Profile address is already assigned on this machine.")
+
+    def _rule(self, n, *spec):
+        row = ("priority", str(PRIORITY + n), *spec)
+        ip("rule", "add", *row)
+        self.rules.append(row)
+
+    @staticmethod
+    def link_index():
+        try:
+            import socket
+            return socket.if_nametoindex(IFACE)
+        except OSError:
+            return None
+
+    def start(self, want_apps):
+        self._claim()
+        cfg = self.profile.config(self.endpoint)
+        ip("link", "add", "dev", IFACE, "type", "wireguard")
+        self.index = self.link_index()
+        if not self.index:
+            raise NetworkError("WireGuard link did not appear.")
+        run(WG, "setconf", IFACE, "/dev/stdin", data=cfg.encode())
+        ip("address", "add", self.profile.address + "/32", "dev", IFACE)
+        ip("link", "set", "dev", IFACE, "mtu", str(self.profile.mtu), "up")
+        # This default is scoped to a dedicated mark. Never replace the host default.
+        ip("route", "add", "table", PROBE, "default", "dev", IFACE, "src", self.profile.address)
+        self._rule(0, "fwmark", hex(DIRECT_MARK), "lookup", "main")
+        self._rule(1, "fwmark", hex(TUNNEL_MARK), "lookup", PROBE)
+        self._rule(2, "uidrange", f"{self.uid}-{self.uid}", "lookup", SITES)
+        if want_apps:
+            if ipaddress.ip_network("0.0.0.0/0") not in self.profile.allowed:
+                raise NetworkError("App routing requires a peer with AllowedIPs 0.0.0.0/0.")
+            self.apps = AppRoutes(self.uid, self.endpoint, self.profile.address)
+            self.apps.start()
+
+    def apply(self, wanted, exceptions):
+        if not self.index or self.index != self.link_index():
+            raise NetworkError("The WireGuard link changed. Session stopped.")
+        if self.apps:
+            self.apps.exclude(exceptions)
+        for addr in sorted(self.routes - wanted):
+            ip("route", "del", "table", SITES, addr + "/32", "dev", IFACE)
+            self.routes.remove(addr)
+        for addr in sorted(wanted - self.routes):
+            ip("route", "add", "table", SITES, addr + "/32", "dev", IFACE, "src", self.profile.address)
+            self.routes.add(addr)
+        # Other higher-priority routing policies may win. Never report a path
+        # solely because an entry exists in one table.
+        for addr in sorted(wanted):
+            route = json.loads(ip("-j", "route", "get", addr, "uid", str(self.uid)))
+            if not route or route[0].get("dev") != IFACE:
+                raise NetworkError("A higher-priority network policy conflicts with a selected route.")
+
+    def counters(self):
+        if self.index != self.link_index() or not self.index:
+            raise NetworkError("RouteLeap interface no longer available.")
+        handshake = int(run(WG, "show", IFACE, "latest-handshakes").split()[-1])
+        rx, tx = map(int, run(WG, "show", IFACE, "transfer").split()[-2:])
+        return dict(handshake=bool(handshake and 0 <= time.time() - handshake < 180), rx=rx, tx=tx)
+
+    def close(self):
+        errors = []
+        def remove(fn, *args):
+            try:
+                fn(*args)
+            except Exception:
+                errors.append("cleanup")
+        if self.apps is not None:
+            remove(self.apps.close)
+            self.apps = None
+        for row in reversed(self.rules):
+            remove(ip, "rule", "del", *row)
+        self.rules.clear()
+        if self.index is not None and self.index == self.link_index():
+            # Kernel automatically removes routes bound to this device.
+            remove(ip, "link", "del", "dev", IFACE)
+        self.index = None
+        if self.lock is not None:
+            os.close(self.lock)
+            self.lock = None
+        if errors:
+            raise NetworkError("Some RouteLeap objects could not be removed. Inspect your network before reconnecting.")

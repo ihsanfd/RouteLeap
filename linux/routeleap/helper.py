@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Bounded, session-scoped standard I/O channel. No listener and no arbitrary commands."""
+import json
+import os
+import resource
+import select
+import signal
+import sys
+import time
+
+from .engine import Decisions, addresses, validate
+from .network import Network, NetworkError
+from .profile import parse_profile
+
+MAX_REQUEST = 196608
+
+
+def send(event, **values):
+    print(json.dumps({"event": event, **values}, separators=(",", ":")), flush=True)
+
+
+def main():
+    polkit = "PKEXEC_UID" in os.environ
+    uid = int(os.environ.get("PKEXEC_UID", os.getuid()))
+    if os.geteuid() != 0 or not 0 <= uid < 4294967295 or len(sys.argv) != 1:
+        return 1
+    os.umask(0o077)
+    os.chdir("/")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LANG="C.UTF-8", HOME="/root")
+    net = engine = None
+    stopped = False
+    def stop(*args):
+        nonlocal stopped
+        stopped = True
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+
+    def status():
+        send("status", state="ready", routes=len(net.routes), learned=engine.learned,
+             apps=bool(net.apps), items=engine.items, **net.counters())
+
+    if polkit:
+        send("authorized")
+    pending = b""
+    start = time.monotonic()
+    next_status = 0
+    rc = 0
+    try:
+        while not stopped:
+            if net is None and time.monotonic() - start > 30:
+                raise ValueError("Initial request timed out.")
+            if select.select([0], [], [], 0.15)[0]:
+                data = os.read(0, 65536)
+                if not data:
+                    break
+                pending += data
+                if len(pending) > MAX_REQUEST:
+                    raise ValueError("Request too large.")
+                while b"\n" in pending and not stopped:
+                    raw, pending = pending.split(b"\n", 1)
+                    msg = json.loads(raw)
+                    if not isinstance(msg, dict):
+                        raise ValueError("Invalid request.")
+                    op = msg.get("op")
+                    if op == "disconnect":
+                        stopped = True
+                    elif op == "connect" and net is None:
+                        rules = validate(msg.get("rules"))
+                        if type(msg.get("apps")) is not bool:
+                            raise ValueError("Invalid app setting.")
+                        profile = parse_profile(msg.get("profile"))
+                        peer = addresses(profile.endpoint_host)
+                        if not peer:
+                            raise ValueError("No IPv4 address for the WireGuard endpoint.")
+                        net = Network(uid, profile, peer[0])
+                        net.start(msg["apps"])
+                        engine = Decisions(net)
+                        engine.begin(rules)
+                    elif engine is None:
+                        raise ValueError("Connect first.")
+                    elif op == "update":
+                        engine.begin(msg.get("rules"))
+                    elif op == "reset":
+                        engine.begin(engine.rules, reset=True)
+                    elif op in ("diagnose", "status"):
+                        if not engine.pending:
+                            status()
+                        if op == "diagnose":
+                            send("info", message="WireGuard handshake and byte counters checked. "
+                                 "An idle peer may need traffic before a handshake.")
+                    else:
+                        raise ValueError("Unsupported operation.")
+                    del msg, raw
+            if stopped or engine is None:
+                continue
+            now = time.monotonic()
+            changed = engine.finish()
+            if not engine.pending and (changed or now >= next_status):
+                status()
+                next_status = now + 3
+            if not engine.pending and now >= engine.next_refresh:
+                engine.begin(engine.rules, refresh=True)
+    except BrokenPipeError:
+        pass
+    except Exception as exc:
+        rc = 1
+        try:
+            if type(exc) in (ValueError, NetworkError, RuntimeError):
+                send("error", message=str(exc)[:170])
+            else:
+                send("error", message="Session failed. Check Linux networking dependencies and profile.")
+        except BrokenPipeError:
+            pass
+    finally:
+        if engine:
+            engine.close()
+        if net:
+            try:
+                net.close()
+            except Exception:
+                rc = 1
+                try:
+                    send("error", message="RouteLeap cleanup incomplete. Check the route tables.")
+                except BrokenPipeError:
+                    pass
+    return rc

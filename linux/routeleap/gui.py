@@ -1,0 +1,692 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""User-session controls for the Linux client. Only Session handles WireGuard."""
+import ipaddress
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+
+MODES = ('tunnel', 'direct', 'auto')
+MAX_RULES = 64
+NAMES = {
+    'offline': ('Disconnected', 'Bağlantı yok'),
+    'connecting': ('Connecting…', 'Bağlanıyor…'),
+    'ready': ('Interface ready', 'Arayüz hazır'),
+    'disconnecting': ('Disconnecting…', 'Bağlantı kesiliyor…'),
+    'tunnel': ('Tunnel', 'Tünel'),
+    'direct': ('Direct', 'Doğrudan'),
+    'auto': ('Smart', 'Akıllı'),
+    'pending': ('Pending', 'Bekliyor'),
+    'conflict': ('Conflict', 'Çakışma'),
+    'failed': ('Failed', 'Başarısız'),
+}
+
+
+def target_name(raw, mode):
+    name = raw.strip().removesuffix('.').lower()
+    if not name or not name.isprintable() or len(name) > 253 or mode not in MODES:
+        raise ValueError()
+    if re.fullmatch(r'[0-9.]+', name):
+        ip = ipaddress.IPv4Address(name)
+        if mode == 'auto' or not ip.is_global or ip.is_multicast or ip.is_reserved:
+            raise ValueError()
+        return str(ip)
+    name = name.encode('idna').decode('ascii')
+    labels = name.split('.')
+    if (len(labels) < 2 or len(name) > 253 or
+            not re.fullmatch(r'(?:[a-z]{2,63}|xn--[a-z0-9-]+)', labels[-1]) or
+            labels[-1] in ('localhost', 'local', 'localdomain', 'lan', 'internal', 'home',
+                           'corp', 'arpa', 'alt', 'example', 'onion', 'test', 'invalid') or
+            not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', part)
+                    for part in labels)):
+        raise ValueError()
+    return name
+
+
+def config_file():
+    folder = Path(os.environ.get('XDG_CONFIG_HOME', ''))
+    if not folder.is_absolute():
+        folder = Path.home() / '.config'
+    return folder / 'routeleap' / 'panel.json'
+
+
+def _private_folder(directory, create=False):
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    meta = directory.lstat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+        raise PermissionError()
+
+
+def read_config(path):
+    _private_folder(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+        info = os.fstat(stream.fileno())
+        if (info.st_uid != os.getuid() or info.st_mode & 0o077 or
+                not stat.S_ISREG(info.st_mode) or info.st_size > 262144):
+            raise PermissionError()
+        d = json.load(stream)
+    if (not isinstance(d, dict) or d.get('language') not in ('tr', 'en') or
+            not isinstance(d.get('app_mode'), bool) or
+            not isinstance(d.get('apps'), list) or len(d['apps']) > 32 or
+            not isinstance(d.get('rules'), list) or len(d['rules']) > MAX_RULES):
+        raise ValueError()
+    if not all(d['apps']) or any(str(p).endswith('.desktop') for p in d['apps']):
+        raise ValueError()
+    for p in [d['profile']] + d['apps']:
+        if not isinstance(p, str) or (p and (not p.startswith('/') or not p.isprintable())):
+            raise ValueError()
+    seen = set()
+    for row in d['rules']:
+        if (not isinstance(row, dict) or set(row) != {'target', 'mode'} or
+                not isinstance(row['target'], str) or
+                target_name(row['target'], row['mode']) != row['target'] or
+                row['target'] in seen):
+            raise ValueError()
+        seen.add(row['target'])
+    return {k: d[k] for k in ('language', 'profile', 'apps', 'app_mode', 'rules')}
+
+
+def write_config(path, data):
+    _private_folder(path.parent, True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.panel-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=True)
+            if stream.tell() > 262144:
+                raise ValueError()
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def clean_message(text):
+    # Restrict messages to plain text. Never echo profile lines or key material.
+    msg = str(text).splitlines()
+    msg = msg[0][:512] if msg else ''
+    msg = re.sub(r'(?i)(privatekey|presharedkey|password|token|secret)\s*[:=]?.*', '[…]', msg)
+    msg = re.sub(r'[A-Za-z0-9_+/=-]{40,}', '[…]', msg)
+    msg = msg.replace(str(Path.home()) + '/', '~/')
+    return ''.join(c for c in msg[:240] if c.isprintable())
+
+
+def size_text(n):
+    for prefix in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if n < 1024 or prefix == 'TiB':
+            return ('%d B' % n) if prefix == 'B' else ('%.1f %s' % (n, prefix))
+        n /= 1024.0
+
+
+def icon():
+    out = G.QIcon()
+    for side in (24, 48, 96):
+        pix = G.QPixmap(side, side)
+        pix.fill(C.Qt.transparent)
+        painter = G.QPainter(pix)
+        painter.setRenderHint(G.QPainter.Antialiasing)
+        painter.scale(side / 48, side / 48)
+        painter.setPen(C.Qt.NoPen)
+        painter.setBrush(G.QColor('#075947'))
+        painter.drawRoundedRect(0, 0, 48, 48, 13, 13)
+        path = G.QPainterPath(C.QPointF(11, 32))
+        path.lineTo(19, 32)
+        path.cubicTo(29, 32, 19, 16, 32, 16)
+        path.lineTo(36, 16)
+        painter.setPen(G.QPen(G.QColor('#6ef4bb'), 4, C.Qt.SolidLine, C.Qt.RoundCap))
+        painter.drawPath(path)
+        painter.setPen(C.Qt.NoPen)
+        painter.setBrush(G.QColor('white'))
+        for x, y in ((11, 32), (36, 16)):
+            painter.drawEllipse(C.QPointF(x, y), 4, 4)
+        painter.end()
+        out.addPixmap(pix)
+    return out
+
+
+CSS = """
+QWidget { color:#153d36; font-size:14px; }
+QWidget#window { background:#f6faf8; }
+QLabel#title { font-size:23px; font-weight:700; }
+QLabel#small { color:#4c6861; font-size:13px; }
+QLabel#tag { color:#11644f; background:#dff4eb; border-radius:5px; padding:4px 8px; font-size:12px; font-weight:600; }
+QFrame#hero { background:#0c4139; border-radius:15px; }
+QLabel#state { color:white; font-size:22px; font-weight:600; }
+QLabel#pale { color:#c0dfd6; font-size:13px; }
+QLabel#metric { color:white; font-weight:600; font-size:15px; }
+QPushButton,QComboBox,QLineEdit { background:white; border:1px solid #c9dbd6; padding:8px 12px; border-radius:7px; min-height:20px; }
+QPushButton { font-weight:600; }
+QPushButton:hover { background:#e5f1ec; }
+QPushButton:disabled,QLineEdit:disabled,QComboBox:disabled { color:#7b8e87; background:#edf3ef; }
+QPushButton#primary { color:white; background:#09694e; border:1px solid #09694e; }
+QPushButton#primary:hover { background:#09513f; }
+QPushButton#primary:disabled { background:#edf3ef; color:#7b8e87; border:1px solid #c9dbd6; }
+QPushButton#connect { background:#75f2bb; color:#0c3b30; border:0; padding:12px 20px; font-size:15px; }
+QPushButton#connect:hover { background:#a9fcd7; }
+QPushButton#connect:disabled { background:#91b6ac; }
+QPushButton#choose { background:#23584e; color:white; border:1px solid #578178; padding:5px 10px; }
+QPushButton#choose:hover { background:#357164; }
+QPushButton#choose:disabled { color:#a7c7be; }
+QPushButton:focus,QComboBox:focus,QLineEdit:focus { border:2px solid #38ad88; }
+QComboBox::drop-down { border:0; width:26px; }
+QComboBox QAbstractItemView { background:white; color:#173d35; selection-background-color:#d8f6eb; selection-color:#074230; }
+QTabWidget::pane { border:0; border-top:1px solid #d9e6e1; }
+QTabBar::tab { padding:12px 18px; color:#4a625c; font-weight:600; border-bottom:3px solid transparent; }
+QTabBar::tab:selected { color:#046846; border-bottom:3px solid #0f926b; }
+QTabBar::tab:hover { background:#ebf4f0; }
+QTableWidget,QPlainTextEdit { background:white; border:1px solid #d6e4df; border-radius:8px; color:#173d35; selection-background-color:#d8f6eb; selection-color:#074230; }
+QTableWidget::item { padding:5px; border-bottom:1px solid #edf2f0; }
+QHeaderView::section { background:#e8f2ed; color:#48635a; border:0; padding:8px; font-size:13px; font-weight:600; }
+QToolTip { color:#153d36; background:white; padding:4px; }
+QLabel#warning { color:#a13b12; font-weight:600; }
+"""
+
+
+class ModeBox(W.QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = G.QPainter(self)
+        painter.setRenderHint(G.QPainter.Antialiasing)
+        painter.setPen(G.QPen(G.QColor('#315f52'), 1.7, C.Qt.SolidLine, C.Qt.RoundCap))
+        x, y = self.width() - 16, self.height() // 2
+        painter.drawLine(x - 4, y - 2, x, y + 2)
+        painter.drawLine(x, y + 2, x + 4, y - 2)
+
+
+def label(style='small', text=''):
+    item = W.QLabel()
+    item.setTextFormat(C.Qt.PlainText)
+    item.setObjectName(style)
+    item.setText(text)
+    return item
+
+
+def button(slot, style=''):
+    b = W.QPushButton()
+    b.setObjectName(style)
+    b.clicked.connect(lambda: slot())
+    b.setCursor(C.Qt.PointingHandCursor)
+    return b
+
+
+def row(layout, *items):
+    h = W.QHBoxLayout()
+    h.setSpacing(9)
+    for item in items:
+        if item is None:
+            h.addStretch()
+        elif isinstance(item, tuple):
+            h.addWidget(*item)
+        else:
+            h.addWidget(item)
+    layout.addLayout(h)
+    return h
+
+
+def table(n):
+    t = W.QTableWidget(0, n)
+    t.setShowGrid(False)
+    t.setTextElideMode(C.Qt.ElideMiddle)
+    t.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+    t.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+    t.setSelectionMode(W.QAbstractItemView.SingleSelection)
+    t.verticalHeader().hide()
+    t.verticalHeader().setDefaultSectionSize(37)
+    t.horizontalHeader().setDefaultAlignment(C.Qt.AlignLeft | C.Qt.AlignVCenter)
+    t.horizontalHeader().setSectionResizeMode(0, W.QHeaderView.Stretch)
+    for i in range(1, n):
+        t.setColumnWidth(i, 135)
+    t.setMinimumHeight(105)
+    empty_layout = W.QVBoxLayout(t.viewport())
+    t.empty = label()
+    t.empty.setAlignment(C.Qt.AlignCenter)
+    t.empty.setWordWrap(True)
+    t.empty.setAttribute(C.Qt.WA_TransparentForMouseEvents)
+    empty_layout.addWidget(t.empty)
+    return t
+
+
+class Panel(W.QWidget):
+    def __init__(self, session, path=None, enable_tray=True):
+        super().__init__()
+        self.session, self.path = session, path or config_file()
+        self.readonly = self.quitting = self.closed = False
+        try:
+            self.config = read_config(self.path)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+            self.readonly = not isinstance(exc, FileNotFoundError)
+            self.config = dict(profile='', rules=[], apps=[], app_mode=False,
+                               language='tr' if C.QLocale.system().name().startswith('tr') else 'en')
+        self.status = {'state': 'offline'}
+        self.setObjectName('window')
+        self.setWindowIcon(icon())
+        self.setWindowTitle('RouteLeap · Linux Preview 0.1.0')
+        self.setStyleSheet(CSS)
+        self.resize(820, 658)
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(22, 15, 22, 14)
+        layout.setSpacing(12)
+        logo = label()
+        logo.setPixmap(self.windowIcon().pixmap(34, 34))
+        self.lang = button(self.switch_language)
+        row(layout, logo, label('title', 'RouteLeap'), label('tag', 'Linux Preview 0.1.0'), None, self.lang)
+
+        hero = W.QFrame()
+        hero.setObjectName('hero')
+        area = W.QVBoxLayout(hero)
+        area.setContentsMargins(20, 17, 20, 17)
+        area.setSpacing(10)
+        self.state = label('state')
+        self.choose = button(self.select_profile, 'choose')
+        self.profile = label('pale')
+        self.profile.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+        self.connect_button = button(self.toggle, 'connect')
+        self.connect_button.setMinimumWidth(160)
+        row(area, self.state, None, self.connect_button)
+        row(area, self.choose, (self.profile, 1))
+        self.metrics = []
+        line = W.QHBoxLayout()
+        for _ in range(4):
+            column = W.QVBoxLayout()
+            title, value = label('pale'), label('metric')
+            column.setSpacing(2)
+            column.addWidget(title)
+            column.addWidget(value)
+            self.metrics.append((title, value))
+            line.addLayout(column, 1)
+        area.addLayout(line)
+        layout.addWidget(hero)
+
+        self.tabs = W.QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        sites, apps, diagnostics = self.page(), self.page(), self.page()
+        self.entry = W.QLineEdit()
+        self.entry.setMaxLength(253)
+        self.entry.returnPressed.connect(self.add_rule)
+        self.mode = ModeBox()
+        self.mode.addItems(MODES)
+        self.mode.setMinimumWidth(135)
+        self.add = button(self.add_rule, 'primary')
+        row(sites, (self.entry, 1), self.mode, self.add)
+        self.explain = label()
+        self.explain.setWordWrap(True)
+        sites.addWidget(self.explain)
+        self.rules = table(3)
+        sites.addWidget(self.rules, 1)
+        self.reset = button(self.reset_learning)
+        self.remove = button(lambda: self.delete('rules'))
+        self.rules.itemSelectionChanged.connect(self.enable_actions)
+        self.rules.cellDoubleClicked.connect(self.edit_rule)
+        row(sites, self.reset, None, self.remove)
+
+        self.app_mode = W.QCheckBox()
+        self.app_mode.setChecked(self.config['app_mode'])
+        self.app_mode.clicked.connect(self.app_mode_changed)
+        self.pick_app = button(self.add_app)
+        self.app_info = label()
+        self.app_info.setWordWrap(True)
+        row(apps, self.app_mode, None, self.pick_app)
+        apps.addWidget(self.app_info)
+        self.apps = table(1)
+        apps.addWidget(self.apps, 1)
+        self.launch = button(self.launch_app, 'primary')
+        self.forget = button(lambda: self.delete('apps'))
+        self.apps.itemSelectionChanged.connect(self.enable_actions)
+        row(apps, self.forget, None, self.launch)
+
+        self.observation = label()
+        self.observation.setWordWrap(True)
+        diagnostics.addWidget(self.observation)
+        self.history = W.QPlainTextEdit()
+        self.history.setReadOnly(True)
+        self.history.setMaximumBlockCount(75)
+        self.clear = button(self.clear_log)
+        diagnostics.addWidget(self.history, 1)
+        self.diagnose = button(lambda: self.call(self.session.diagnose), 'primary')
+        row(diagnostics, self.clear, None, self.diagnose)
+        self.message = label()
+        self.message.setWordWrap(True)
+        layout.addWidget(self.message)
+        self.tray = None
+        if enable_tray and W.QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = W.QSystemTrayIcon(self.windowIcon(), self)
+            self.tray.setToolTip('RouteLeap')
+            menu = W.QMenu(self)
+            self.tray_open = menu.addAction('RouteLeap', self.restore)
+            self.tray_exit = menu.addAction('Quit', self.quit)
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(self.activate)
+            self.tray.show()
+        self.translate()
+        self.hint()
+        self.timer = C.QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(300)
+
+    def page(self):
+        page = W.QWidget()
+        self.tabs.addTab(page, '')
+        layout = W.QVBoxLayout(page)
+        layout.setContentsMargins(0, 14, 0, 0)
+        layout.setSpacing(9)
+        return layout
+
+    def t(self, en, tr):
+        return tr if self.config['language'] == 'tr' else en
+
+    def name(self, code):
+        return self.t(*NAMES[code]) if code in NAMES else '—'
+
+    def translate(self):
+        t = self.t
+        self.lang.setText(t('Türkçe', 'English'))
+        for i, name in enumerate((t('Sites', 'Siteler'), t('Applications', 'Uygulamalar'),
+                                  t('Connection Doctor', 'Bağlantı Doktoru'))):
+            self.tabs.setTabText(i, name)
+        self.choose.setText(t('Choose profile', 'Profil seç'))
+        for (title, _), name in zip(self.metrics, (
+                t('WireGuard handshake', 'WireGuard el sıkışması'), t('IPv4 routes', 'IPv4 rotası'),
+                t('Received', 'Alınan'), t('Sent', 'Gönderilen'))):
+            title.setText(name)
+        self.entry.setPlaceholderText(t('Domain or public IPv4 address', 'Alan adı veya genel IPv4 adresi'))
+        self.entry.setAccessibleName(self.entry.placeholderText())
+        self.mode.setAccessibleName(t('Routing mode', 'Yönlendirme modu'))
+        for i, m in enumerate(MODES):
+            self.mode.setItemText(i, self.name(m))
+        self.add.setText(t('Add / update', 'Ekle / güncelle'))
+        self.rules.empty.setText(t('No sites yet. Add a destination above to choose its route.',
+                                   'Henüz site eklemediniz. Bağlantı yolunu seçmek için yukarıdan bir hedef ekleyin.'))
+        self.apps.empty.setText(t('Add an executable to create a launcher.', 'Başlatmak istediğiniz uygulamanın dosyasını ekleyin.'))
+        self.explain.setText(t('Smart checks added domains directly first. Sites sharing an IP may follow the same route.',
+                               'Akıllı mod eklediğiniz alan adlarında önce doğrudan yolu dener. Aynı IP’yi paylaşan siteler aynı yolu kullanabilir.'))
+        self.rules.setToolTip(t('Double-click a rule to edit its mode.', 'Modu düzenlemek için kurala çift tıklayın.'))
+        self.rules.setHorizontalHeaderLabels([t('Destination', 'Hedef'), t('Rule', 'Kural'), t('Result', 'Sonuç')])
+        self.reset.setText(t('Clear learned routes', 'Öğrenilenleri temizle'))
+        self.remove.setText(t('Remove rule', 'Kuralı kaldır'))
+        self.app_mode.setText(t('Enable app routing when connecting', 'Bağlanırken uygulama yönlendirmesini aç'))
+        self.pick_app.setText(t('Add application', 'Uygulama ekle'))
+        self.apps.setHorizontalHeaderLabels([t('Executable path', 'Çalıştırılabilir dosya yolu')])
+        self.app_info.setText(t(
+            'Enable before connecting. Your peer must allow 0.0.0.0/0. Close existing instances and launch the app here to route its IPv4 traffic through WireGuard.',
+            'Bağlanmadan önce bu seçeneği açın. Profil 0.0.0.0/0 ağına izin vermelidir. IPv4 trafiğini tünele yönlendirmek için uygulamayı tamamen kapatıp buradan başlatın.'))
+        self.launch.setText(t('Launch in tunnel', 'Tünelde başlat'))
+        self.forget.setText(t('Remove from list', 'Listeden kaldır'))
+        self.observation.setText(t('A WireGuard handshake confirms peer contact. It does not verify a specific site, call or game. Events stay in memory while this panel is open.',
+                                   'WireGuard el sıkışması karşı uca ulaşıldığını gösterir. Site, arama veya oyun başarısı ayrıca kontrol edilir. Olaylar panel açıkken bellekte kalır.'))
+        self.history.setPlaceholderText(t('Session events will appear here.', 'Oturum olayları burada görünecek.'))
+        self.clear.setText(t('Clear events', 'Olayları temizle'))
+        self.diagnose.setText(t('Check connection', 'Bağlantıyı kontrol et'))
+        if self.tray:
+            self.tray_exit.setText(t('Quit', 'Çıkış'))
+        self.render()
+
+    def hint(self):
+        self.message.setObjectName('small')
+        self.message.setStyleSheet('color:#4c6861;font-size:13px')
+        text = self.t('Choose a WireGuard .conf file to begin.', 'Başlamak için bir WireGuard .conf dosyası seçin.')
+        if self.config['profile']:
+            text = self.t('IPv4 only. Rules and paths are saved locally.', 'Yalnızca IPv4. Kurallar ve dosya yolları yerel olarak saklanır.')
+            if self.tray:
+                text += self.t(' Close to hide in the tray.', ' Kapatınca sistem tepsisine gizlenir.')
+        if self.readonly:
+            text = self.t('Preferences unavailable. Temporary session only.', 'Tercihler okunamadı. Değişiklikler bu oturumla sınırlı.')
+        self.message.setText(text)
+
+    def log(self, message, error=False):
+        text = clean_message(message)
+        if text:
+            self.history.appendPlainText(C.QTime.currentTime().toString('HH:mm:ss') + '   ' + text)
+            self.message.setStyleSheet('color:#a13b12;font-weight:600' if error else 'color:#14644e')
+            self.message.setText(self.fontMetrics().elidedText(text, C.Qt.ElideRight, max(350, self.width() - 56)))
+
+    def clear_log(self):
+        self.history.clear()
+        self.hint()
+
+    def save(self, **change):
+        new = dict(self.config, **change)
+        if not self.readonly:
+            try:
+                write_config(self.path, new)
+            except (OSError, ValueError):
+                self.log(self.t('Could not save preferences. No changes applied.', 'Tercihler kaydedilemedi. Değişiklik uygulanmadı.'), True)
+                return False
+        self.config = new
+        self.hint()
+        self.render()
+        return True
+
+    def switch_language(self):
+        if self.save(language=self.t('tr', 'en')):
+            self.translate()
+
+    def select_profile(self):
+        file, _ = W.QFileDialog.getOpenFileName(self, self.choose.text(), '', 'WireGuard (*.conf)')
+        if file and file.isprintable() and file.startswith('/'):
+            self.save(profile=file)
+
+    def toggle(self):
+        if self.status['state'] == 'offline':
+            if not self.config['profile']:
+                self.select_profile()
+                return
+            if self.call(self.session.connect, self.config['profile'], self.config['rules'], self.config['app_mode']):
+                self.status = {'state': 'connecting'}
+                self.render()
+        elif self.call(self.session.disconnect):
+            self.status = {'state': 'disconnecting'}
+            self.render()
+
+    def call(self, function, *args):
+        try:
+            function(*args)
+            return True
+        except Exception as exc:
+            self.log(str(exc) or self.t('Action failed.', 'İşlem başarısız.'), True)
+            return False
+
+    def apply_rules(self, rules):
+        if self.save(rules=rules):
+            if self.status['state'] == 'ready':
+                # Old decisions belong to a previous set of preferences.
+                self.status = dict(self.status, items=[], learned=0)
+                self.render()
+                if not self.call(self.session.update, rules):
+                    self.log(self.t('Reconnect to apply rules.', 'Kuralları uygulamak için yeniden bağlanın.'), True)
+            return True
+        return False
+
+    def edit_rule(self, index, column):
+        rule = self.config['rules'][index]
+        self.entry.setText(rule['target'])
+        self.mode.setCurrentIndex(MODES.index(rule['mode']))
+        self.mode.setFocus()
+
+    def add_rule(self):
+        mode = MODES[self.mode.currentIndex()]
+        try:
+            target = target_name(self.entry.text(), mode)
+        except ValueError:
+            self.log(self.t('Enter a public domain. Direct and Tunnel also accept public IPv4 addresses.', 'Geçerli alan adı girin. Doğrudan ve Tünel modları genel IPv4 adresi de kabul eder.'), True)
+            return
+        rules = [r for r in self.config['rules'] if r['target'] != target]
+        if len(rules) >= MAX_RULES:
+            self.log(self.t('Rule limit reached.', 'Kural sınırına ulaşıldı.'), True)
+            return
+        rules.append(dict(target=target, mode=mode))
+        if self.apply_rules(rules):
+            self.entry.clear()
+            self.rules.selectRow(len(rules) - 1)
+
+    def add_app(self):
+        file, _ = W.QFileDialog.getOpenFileName(self, self.pick_app.text(), '/usr/bin')
+        if not file:
+            return
+        if (not file.isprintable() or not file.startswith('/') or file.endswith('.desktop')
+                or not os.path.isfile(file) or not os.access(file, os.X_OK)):
+            self.log(self.t('Choose an executable file.', 'Çalıştırılabilir dosya seçin.'), True)
+            return
+        apps = self.config['apps']
+        if file not in apps:
+            if len(apps) >= 32:
+                self.log(self.t('Application limit reached.', 'Uygulama sınırına ulaşıldı.'), True)
+                return
+            if not self.save(apps=apps + [file]):
+                return
+        self.apps.selectRow(self.config['apps'].index(file))
+
+    def launch_app(self):
+        current = self.apps.currentRow()
+        if self.launch.isEnabled() and 0 <= current < len(self.config['apps']):
+            self.call(self.session.launch, self.config['apps'][current])
+
+    def delete(self, key):
+        table_view = self.apps if key == 'apps' else self.rules
+        index = table_view.currentRow()
+        if not 0 <= index < len(self.config[key]):
+            return
+        data = self.config[key].copy()
+        data.pop(index)
+        if key == 'apps':
+            self.save(apps=data)
+        else:
+            self.apply_rules(data)
+        table_view.clearSelection()
+        self.enable_actions()
+
+    def reset_learning(self):
+        value = int(self.status.get('learned', 0))
+        answer = W.QMessageBox.question(self, self.reset.text(), self.t(
+            f'Clear {value} learned routes? All saved rules and apps will stay.',
+            f'Öğrenilen {value} rota temizlensin mi? Kayıtlı kurallar ve uygulamalar korunur.'),
+            W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
+        if answer == W.QMessageBox.Yes and self.status['state'] == 'ready':
+            if self.call(self.session.reset):
+                auto = {r['target'] for r in self.config['rules'] if r['mode'] == 'auto'}
+                pending = [item for item in self.status.get('items', []) if item['target'] not in auto]
+                self.status = dict(self.status, learned=0, items=pending)
+                self.render()
+
+    def app_mode_changed(self, active):
+        if not self.save(app_mode=active):
+            self.app_mode.setChecked(not active)
+
+    def enable_actions(self):
+        ready = self.status['state'] == 'ready'
+        editable = self.status['state'] in ('ready', 'offline')
+        self.choose.setEnabled(self.status['state'] == 'offline')
+        self.app_mode.setEnabled(self.choose.isEnabled())
+        for widget in (self.entry, self.mode, self.add):
+            widget.setEnabled(editable)
+        self.remove.setEnabled(editable and bool(self.rules.selectedItems()))
+        self.reset.setEnabled(ready and self.status.get('learned', 0) > 0)
+        self.forget.setEnabled(bool(self.apps.selectedItems()))
+        self.launch.setEnabled(bool(self.forget.isEnabled() and ready and self.status.get('apps')))
+        self.diagnose.setEnabled(ready)
+
+    @staticmethod
+    def put(table_view, index, col, text):
+        item = table_view.item(index, col)
+        if item is None:
+            item = W.QTableWidgetItem()
+            table_view.setItem(index, col, item)
+        if text != item.text():
+            item.setText(text)
+            item.setToolTip(text.replace('&', '&amp;').replace('<', '&lt;'))
+
+    def render(self):
+        t, s = self.t, self.status
+        state = s['state']
+        self.state.setText(self.name(state))
+        self.connect_button.setEnabled(bool(self.config['profile']) and state != 'disconnecting')
+        self.connect_button.setText({'ready': t('Disconnect', 'Bağlantıyı kes'),
+                                     'connecting': t('Cancel', 'İptal'),
+                                     'disconnecting': self.name('disconnecting')}.get(
+                                      state, t('Connect', 'Bağlan')))
+        path = self.config['profile']
+        self.profile.setText(Path(path).name if path else t('WireGuard • .conf', 'WireGuard • .conf'))
+        self.profile.setToolTip(path.replace('&', '&amp;').replace('<', '&lt;'))
+        values = (t('Observed', 'Gözlendi') if s.get('handshake') else t('Waiting', 'Bekleniyor'),
+                  str(s.get('routes', 0)), size_text(s.get('rx', 0)), size_text(s.get('tx', 0)))
+        for (_, value), text in zip(self.metrics, values):
+            value.setText(text if state == 'ready' else '—')
+        results = {i['target']: i['result'] for i in s.get('items', [])} if state == 'ready' else {}
+        self.rules.empty.setVisible(not self.config['rules'])
+        self.apps.empty.setVisible(not self.config['apps'])
+        self.rules.setRowCount(len(self.config['rules']))
+        for idx, rule in enumerate(self.config['rules']):
+            self.put(self.rules, idx, 0, rule['target'])
+            self.put(self.rules, idx, 1, self.name(rule['mode']))
+            self.put(self.rules, idx, 2, self.name(results.get(rule['target'], 'pending')) if state == 'ready' else '—')
+        self.apps.setRowCount(len(self.config['apps']))
+        for idx, filename in enumerate(self.config['apps']):
+            self.put(self.apps, idx, 0, filename)
+        self.enable_actions()
+
+    def poll(self):
+        try:
+            events = self.session.poll()
+        except Exception as exc:
+            self.log(str(exc), True)
+            return
+        for event in events:
+            if event.get('event') == 'status' and event.get('state') in ('ready', 'offline', 'connecting'):
+                if self.status['state'] == 'disconnecting' and event['state'] != 'offline':
+                    continue
+                if self.status['state'] != event['state']:
+                    self.history.appendPlainText(C.QTime.currentTime().toString('HH:mm:ss') + '   ' + self.name(event['state']))
+                self.status = event
+                self.render()
+            elif event.get('event') in ('error', 'info'):
+                self.log(event.get('message', ''), event['event'] == 'error')
+
+    def restore(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def activate(self, reason):
+        if reason in (W.QSystemTrayIcon.Trigger, W.QSystemTrayIcon.DoubleClick):
+            self.restore()
+
+    def quit(self):
+        self.quitting = True
+        self.close()
+        W.QApplication.quit()
+
+    def closeEvent(self, event):
+        if not self.quitting and self.tray is not None and W.QSystemTrayIcon.isSystemTrayAvailable():
+            event.ignore()
+            self.hide()
+            return
+        if not self.closed:
+            self.closed = True
+            self.timer.stop()
+            if self.tray:
+                self.tray.hide()
+            self.call(self.session.close)
+        event.accept()
+
+
+def main():
+    from .client import Session
+    W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling, True)
+    W.QApplication.setAttribute(C.Qt.AA_UseHighDpiPixmaps, True)
+    app = W.QApplication([sys.argv[0]])
+    app.setStyle('Fusion')
+    app.setApplicationName('RouteLeap')
+    session = Session()
+    window = Panel(session)
+    window.show()
+    try:
+        return app.exec_()
+    finally:
+        if not window.closed:
+            session.close()

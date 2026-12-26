@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Unprivileged desktop side of a single Polkit-authorized session."""
+import json
+import os
+import stat
+import subprocess
+
+from . import apps
+from .engine import validate
+from .profile import parse_profile, MAX_PROFILE_BYTES
+
+
+def read_profile(path):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Choose a regular WireGuard profile file.")
+        data = f.read(MAX_PROFILE_BYTES + 1)
+    if len(data) > MAX_PROFILE_BYTES:
+        raise ValueError("Profile too large.")
+    try:
+        text = data.decode()
+    except UnicodeError:
+        raise ValueError("Expected a UTF-8 WireGuard configuration.") from None
+    parse_profile(text)
+    return text
+
+
+class Session:
+    def __init__(self):
+        self.child = None
+        self.active_apps = False
+        self.outgoing = self.incoming = b""
+        self.approved = self.closing = False
+        self.launched = []
+        self.reported = False
+
+    def _enqueue(self, obj):
+        if not self.child or self.closing:
+            raise ValueError("No active session.")
+        message = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        if len(message) + len(self.outgoing) > 180000:
+            raise ValueError("Session busy. Retry after the pending change.")
+        self.outgoing += message
+
+    def connect(self, profile_path, rules, apps_enabled):
+        if self.child is not None:
+            raise ValueError("A session is already open.")
+        validate(rules)
+        profile = read_profile(profile_path)
+        if apps_enabled:
+            apps.prepare_slice()
+        self.child = subprocess.Popen(
+            ["/usr/bin/pkexec", "--disable-internal-agent", "/usr/lib/routeleap/helper"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0, close_fds=True)
+        os.set_blocking(self.child.stdout.fileno(), False)
+        os.set_blocking(self.child.stdin.fileno(), False)
+        self.approved = self.closing = self.reported = self.active_apps = False
+        self.outgoing = self.incoming = b""
+        self._enqueue(dict(op="connect", profile=profile, rules=rules, apps=apps_enabled))
+
+    def update(self, rules):
+        validate(rules)
+        self._enqueue(dict(op="update", rules=rules))
+
+    def diagnose(self):
+        self._enqueue(dict(op="diagnose"))
+
+    def reset(self):
+        self._enqueue(dict(op="reset"))
+
+    def launch(self, executable_path):
+        if not self.active_apps or self.closing:
+            raise ValueError("Enable app routing and reconnect first.")
+        self.launched.append(apps.launch(executable_path))
+
+    def disconnect(self):
+        self.closing = True
+        self.outgoing = b""
+        if self.child and not self.child.stdin.closed:
+            # EOF also handles abrupt GUI exit.
+            self.child.stdin.close()
+
+    def poll(self):
+        events = []
+        alive = []
+        for launched in self.launched:
+            if launched.poll() is None:
+                alive.append(launched)
+            elif launched.returncode:
+                events.append(dict(event="error", message="The application returned an error."))
+        self.launched = alive
+        if not self.child:
+            return events
+        code = self.child.poll()
+        while True:
+            try:
+                data = os.read(self.child.stdout.fileno(), 32768)
+            except BlockingIOError:
+                break
+            if not data:
+                break
+            self.incoming += data
+            while b"\n" in self.incoming:
+                row, self.incoming = self.incoming.split(b"\n", 1)
+                event = json.loads(row)
+                if event.get("event") == "authorized":
+                    self.approved = True
+                    continue
+                if event.get("event") == "status":
+                    self.active_apps = event.get("apps", False)
+                if event.get("event") == "error":
+                    self.reported = True
+                events.append(event)
+        if code is not None:
+            if code != 0 and not self.reported and not self.closing:
+                events.append(dict(event="error", message="Authorization cancelled or helper unavailable. "
+                                   "Check the desktop Polkit agent." if not self.approved else "Session stopped."))
+            self.child.stdout.close()
+            self.child.stdin.close()
+            self.child = None
+            self.outgoing = self.incoming = b""
+            self.active_apps = False
+            events.append(dict(event="status", state="offline"))
+        elif self.outgoing and self.approved:
+            try:
+                self.outgoing = self.outgoing[os.write(self.child.stdin.fileno(), self.outgoing):]
+            except BlockingIOError:
+                pass
+            except BrokenPipeError:
+                self.outgoing = b""
+        return events
+
+    def close(self):
+        self.disconnect()
