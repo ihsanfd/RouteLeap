@@ -114,6 +114,15 @@ def main():
                         engine.begin(engine.rules, reset=True)
                         features.configure(engine.rules, list(features.discovery.scopes),
                                            features.discovery.enabled, reset=True)
+                    elif op == "forget":
+                        host = msg.get("host")
+                        if isinstance(host, str):
+                            features.discovery.records.pop(host, None)
+                            candidate = features.discovery.pending.pop(host, None)
+                            if candidate:
+                                candidate[-1].cancel()
+                            features.discovery.dirty = True
+                            next_status = 0
                     elif op == "repair":
                         features.request(msg.get("host"))
                     elif op == "check_tunnel":

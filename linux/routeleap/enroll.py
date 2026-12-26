@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Optional, user-confirmed WARP registration, mirroring the public Windows flow."""
-import base64
 import datetime
 import http.client
 import ipaddress
@@ -15,6 +14,13 @@ from .profile import parse_profile, _hostname, _key
 TERMS = "https://www.cloudflare.com/application/terms/"
 HOST = "api.cloudflareclient.com"
 API = "/v0a5641/reg"
+
+
+def _unique(entries):
+    data = dict(entries)
+    if len(data) != len(entries):
+        raise ValueError()
+    return data
 
 
 def _request(path, deadline, payload=None, token=None):
@@ -33,7 +39,7 @@ def _request(path, deadline, payload=None, token=None):
         data = response.read(65537)
         if len(data) > 65536 or time.monotonic() > deadline:
             raise ValueError()
-        return json.loads(data)
+        return json.loads(data, object_pairs_hook=_unique)
     finally:
         conn.close()
 
@@ -50,12 +56,20 @@ def _endpoint(endpoint):
     host, _, port = endpoint.get("host", "").rpartition(":")
     if host.endswith(".cloudflareclient.com") and port in ("2408", "51820"):
         return _hostname(host) + ":" + port
-    address, _, port = endpoint["v4"].partition(":")
+    address, sep, port = endpoint["v4"].partition(":")
     ip = ipaddress.IPv4Address(address)
-    if not ip.is_global or ip.is_multicast:
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
+        raise ValueError()
+    if sep and (not re.fullmatch("[0-9]{1,5}", port) or int(port) > 65535):
         raise ValueError()
     if port not in ("2408", "51820"):
-        port = next(str(x) for x in endpoint.get("ports", [] if port else [2408]) if x in (2408, 51820))
+        ports = endpoint.get("ports")
+        if ports is None and not int(port or 0):
+            port = "2408"
+        elif isinstance(ports, list):
+            port = next(str(x) for x in ports if type(x) is int and x in (2408, 51820))
+        else:
+            raise ValueError()
     return f"{ip}:{port}"
 
 
@@ -64,6 +78,8 @@ def register(*, accepted=False):
         raise ValueError("Review the provider terms before registering.")
     try:
         private, public = _pair()
+        if _key(private) == _key(public):
+            raise ValueError()
         stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         deadline = time.monotonic() + 15
         device = _request(API, deadline, {"key": public, "key_type": "curve25519",
@@ -76,8 +92,8 @@ def register(*, accepted=False):
             device = _request(API + "/" + identifier, deadline, token=token)
             if device["id"] != identifier:
                 raise ValueError()
-        if (device.get("key", public) != public or device.get("enabled") is False
-                or device.get("tunnel_type", "wireguard") != "wireguard"):
+        if (device.get("key") not in (None, public) or device.get("enabled", True) is not True
+                or device.get("tunnel_type") not in (None, "wireguard")):
             raise ValueError()
         cfg = device["config"]
         address = ipaddress.IPv4Address(cfg["interface"]["addresses"]["v4"].removesuffix("/32"))
@@ -86,7 +102,7 @@ def register(*, accepted=False):
         peer = cfg["peers"][0]
         key = peer["public_key"]
         _key(key)
-        if key == public:
+        if key in (public, private):
             raise ValueError()
         text = (f"[Interface]\nPrivateKey={private}\nAddress={address}/32\nMTU=1280\n"
                 f"[Peer]\nPublicKey={key}\nAllowedIPs=0.0.0.0/0\n"

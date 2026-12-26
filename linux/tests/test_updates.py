@@ -127,3 +127,13 @@ class ScheduleTest(unittest.TestCase):
         self.assertTrue(updates.due(dict(auto_check=True, last_check=now - 43200), now))
         self.assertFalse(updates.due(dict(auto_check=True, last_check=now - 43199), now))
         self.assertTrue(updates.due(dict(auto_check=True, last_check=now + 12), now))
+
+    def test_stable_only_ignores_higher_previews(self):
+        preview = release('linux-v12.0.0-preview.1')
+        stable = release('linux-v1.2.3')
+        blob = json.dumps([preview, stable]).encode()
+        self.assertEqual(updates.newer(blob), 'linux-v12.0.0-preview.1')
+        self.assertEqual(updates.newer(blob, previews=False), 'linux-v1.2.3')
+        self.assertIsNone(updates.newer(json.dumps([preview]).encode(), previews=False))
+        with self.assertRaises(ValueError):
+            updates.newer(b'[]', previews=False)

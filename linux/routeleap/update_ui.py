@@ -76,6 +76,8 @@ def install(panel, tag):
             upgrade.BROKEN: t('Installation status uncertain. Verify the package with your system package manager.',
                               'Kurulum durumu belirsiz. Sistem paket yöneticinizle paketi denetleyin.'),
             upgrade.BUSY: t('Disconnect other RouteLeap sessions first.', 'Önce diğer RouteLeap bağlantılarını kesin.'),
+            upgrade.APT_BUSY: t('Another package operation is running. Try again later.',
+                                'Başka bir paket işlemi sürüyor. Daha sonra tekrar deneyin.'),
             upgrade.NO_GH: t('A current, system-installed GitHub CLI is required.',
                              'Sisteme kurulu, güncel GitHub CLI gerekiyor.'),
         }

@@ -16,6 +16,7 @@ import secrets
 import selectors
 import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -52,7 +53,7 @@ def _stubs(uid):
                 addr, port = row[1].split(":")
                 if port != "0035" or row[3] != state:
                     continue
-                address = socket.inet_ntoa(int(addr, 16).to_bytes(4, os.sys.byteorder))
+                address = socket.inet_ntoa(int(addr, 16).to_bytes(4, sys.byteorder))
                 if address in _STUBS:
                     if int(row[7]) not in trusted or int(row[7]) == uid:
                         raise RuntimeError("The DNS stub must run separately from the desktop user.")
@@ -200,8 +201,11 @@ class DNSProxy:
 
     def status(self):
         with self._lock:
-            return {"active": not self._stop.is_set() and time.monotonic() < self._expires,
+            return {"active": self._active(),
                     "seen": self._seen, "blocked": self._blocked}
+
+    def _active(self):
+        return not self._stop.is_set() and time.monotonic() < self._expires
 
     def _resolve(self, stub, data, tcp):
         request = dns.message.from_wire(data)
@@ -238,14 +242,18 @@ class DNSProxy:
     def _serve(self, sock, peer, data):
         tcp = data is None
         try:
-            if not peer[0].startswith("127.") or self._stop.is_set():
+            if not peer[0].startswith("127.") or not self._active():
                 return
             stub = sock.getsockname()[0]
             for _ in range(8 if tcp else 1):
-                if self._stop.is_set():
+                if not self._active():
                     break
-                raw = self._resolve(stub, _frame(sock) if tcp else data, tcp)
-                if raw is None or self._stop.is_set():
+                if tcp:
+                    data = _frame(sock)
+                    if not self._active():
+                        break
+                raw = self._resolve(stub, data, tcp)
+                if raw is None or not self._active():
                     break
                 if tcp:
                     _send(sock, raw)

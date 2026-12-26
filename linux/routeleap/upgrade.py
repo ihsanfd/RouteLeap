@@ -23,7 +23,7 @@ _NUMBER = r'(0|[1-9][0-9]{0,8})'
 _TAG = re.compile(r'linux-v' + r'\.'.join([_NUMBER] * 3) + r'(?:-preview\.([1-9][0-9]{0,8}))?')
 ENV = dict(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LANG='C.UTF-8', HOME='/root',
            DEBIAN_FRONTEND='noninteractive')
-BLOCKED, RESTORED, BROKEN, BUSY, NO_GH = range(40, 45)
+BLOCKED, RESTORED, BROKEN, BUSY, NO_GH, APT_BUSY = range(40, 46)
 
 
 def version(tag):
@@ -168,22 +168,41 @@ def smoke(tag):
         raise RuntimeError('Readiness failed')
 
 
-def install(package):
+def _install_locked(package):
     # Only this file. No repositories, extra packages or dependency changes.
-    run('/usr/bin/dpkg', '--install', package, timeout=None, umask=0o022)
+    run('/usr/bin/dpkg', '--install', package, timeout=None, umask=0o022,
+        env=dict(ENV, DPKG_FRONTEND_LOCKED='1'))
 
 
 def transaction(previous, candidate, tag):
     """Called only with two verified, private packages and the session lock."""
+    # apt and dpkg coordinate through a POSIX record lock. Hold it across both
+    # installation and smoke checks so no other frontend can interleave.
+    fd = os.open('/var/lib/dpkg/lock-frontend',
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid or meta.st_mode & 0o022:
+            return BLOCKED
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            return APT_BUSY
+        return _activate(previous, candidate, tag)
+    finally:
+        os.close(fd)
+
+
+def _activate(previous, candidate, tag):
     if version(tag) <= version(CURRENT) or not installed(CURRENT):
         return BLOCKED
     try:
-        install(candidate)
+        _install_locked(candidate)
         smoke(tag)
         return 0
     except Exception:
         try:
-            install(previous)
+            _install_locked(previous)
             smoke(CURRENT)
             return RESTORED
         except Exception:

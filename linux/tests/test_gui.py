@@ -329,6 +329,18 @@ class PanelTest(unittest.TestCase):
             self.assertFalse(ask.call_args.args[-2] & W.QMessageBox.Yes)
             install.assert_called_once()
 
+    def test_updates_honor_stable_only_while_request_in_flight(self):
+        w = self.window
+        with patch.object(gui.updates, 'start') as req, patch.object(gui.update_ui, 'prompt') as prompt:
+            w.check_updates.click()
+            w.save(preview_updates=False)
+            req.call_args.args[1](True, 'linux-v1.2.3-preview.1')
+            prompt.assert_not_called()
+            w.check_updates.click()
+            self.assertIs(req.call_args.kwargs['previews'], False)
+            req.call_args.args[1](True, 'linux-v1.2.3')
+            prompt.assert_called_once_with(w, 'linux-v1.2.3')
+
     def test_upgrade_progress_cancel_error_and_result(self):
         w = self.window
         with patch.object(gui.C.QProcess, 'start') as start, patch.object(w, 'quit') as quit, patch.object(

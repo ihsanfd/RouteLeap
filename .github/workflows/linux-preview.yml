@@ -5,6 +5,8 @@ on:
     paths: ['linux/**', '.github/workflows/linux-preview.yml']
 permissions:
   contents: read
+  id-token: write
+  attestations: write
 jobs:
   verify:
     if: github.repository == 'ihsanfd/RouteLeap'
@@ -25,3 +27,17 @@ jobs:
           rustc --version
       - name: Test source and installed Debian package
         run: bash linux/tests/check.sh
+      - name: Issue build provenance for the tested Debian package
+        id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: linux/dist/routeleap_0.1.0-preview.2_amd64.deb
+          create-storage-record: false
+      - name: Verify Linux provenance without local GitHub credentials
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cd linux
+          cp "$BUNDLE" dist/routeleap.deb.sigstore.json
+          bash tests/upgrade_integration.sh --verify dist/*.deb dist/routeleap.deb.sigstore.json

@@ -126,7 +126,7 @@ def private_hosts(enabled, auto=False):
         fixture = Path("/dev/shm/routeleap-hosts")
         with fixture.open("x", encoding="ascii") as stream:
             stream.write(f"127.0.0.1 localhost\n{FIRST} {DOMAIN}\n{SECOND} {HEALTHY}\n"
-                         f"{CONTROL} {UNLISTED}\n")
+                         f"{CONTROL} {UNLISTED} routeleap.net\n")
         run("mount", "-n", "--bind", str(fixture), "/etc/hosts")
         try:
             require(os.path.samefile(fixture, "/etc/hosts"), "failed to isolate /etc/hosts")
@@ -477,12 +477,10 @@ def learning_check(profile):
     # Root verifies these names independently using the already private hosts file.
     # No resolv.conf change: the unprivileged client explicitly addresses each stub.
     hosts = Path("/dev/shm/routeleap-hosts")
-    require(os.path.samefile(hosts, "/etc/hosts") and not hosts.is_symlink()
-            and run("findmnt", "-n", "-o", "FSTYPE", "-T", hosts) == "tmpfs",
-            "missing private DNS fixture")
     parent = "routeleap.net"
-    with hosts.open("a", encoding="ascii") as stream:
-        stream.write(f"{CONTROL} {parent}\n")
+    require(os.path.samefile(hosts, "/etc/hosts") and not hosts.is_symlink()
+            and socket.gethostbyname(parent) == CONTROL and hosts.stat().st_dev == hosts.parent.stat().st_dev,
+            "missing private DNS fixture")
 
     def route(addr, iface):
         actual = json.loads(ip("-j", "-4", "route", "get", addr, "uid", str(user)))[0]

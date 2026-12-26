@@ -11,7 +11,8 @@ from pathlib import Path
 
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
-from . import vault, preferences
+from . import vault, preferences, profiles_ui
+from .controls import Controls
 from . import updates, update_ui
 
 MODES = ('tunnel', 'direct', 'auto')
@@ -265,7 +266,7 @@ def table(n):
     return t
 
 
-class Panel(W.QWidget):
+class Panel(Controls, W.QWidget):
     def __init__(self, session, path=None, enable_tray=True):
         super().__init__()
         self.session, self.path = session, path or config_file()
@@ -279,9 +280,9 @@ class Panel(W.QWidget):
         self.status = {'state': 'offline'}
         self.setObjectName('window')
         self.setWindowIcon(icon())
-        self.setWindowTitle('RouteLeap · Linux Preview 0.1.0')
+        self.setWindowTitle('RouteLeap · Linux 0.1.0 Preview 2')
         self.setStyleSheet(CSS)
-        self.resize(820, 658)
+        self.resize(874, 708)
         layout = W.QVBoxLayout(self)
         layout.setContentsMargins(22, 15, 22, 14)
         layout.setSpacing(12)
@@ -298,7 +299,7 @@ class Panel(W.QWidget):
         if self.auto_check.isChecked():
             self.release_timer.start(10000)
         self.check_updates = button(self.check_release)
-        row(layout, logo, label('title', 'RouteLeap'), label('tag', 'Linux Preview 0.1.0'), None,
+        row(layout, logo, label('title', 'RouteLeap'), label('tag', 'Linux 0.1.0 Preview 2'), None,
             self.auto_check, self.check_updates, self.lang)
 
         hero = W.QFrame()
@@ -313,7 +314,8 @@ class Panel(W.QWidget):
         self.connect_button = button(self.toggle, 'connect')
         self.connect_button.setMinimumWidth(160)
         row(area, self.state, None, self.connect_button)
-        row(area, self.choose, (self.profile, 1))
+        self.manage_profiles = button(lambda: profiles_ui.manage(self), 'choose')
+        row(area, self.choose, (self.profile, 1), self.manage_profiles)
         self.metrics = []
         line = W.QHBoxLayout()
         for _ in range(4):
@@ -385,6 +387,7 @@ class Panel(W.QWidget):
         self.message = label()
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
+        self.build_tools(sites, apps, diagnostics, row, button, label, table)
         self.tray = None
         if enable_tray and W.QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = W.QSystemTrayIcon(self.windowIcon(), self)
@@ -418,6 +421,7 @@ class Panel(W.QWidget):
     def translate(self):
         t = self.t
         self.lang.setText(t('Türkçe', 'English'))
+        self.labels()
         self.update_caption()
         self.auto_check.setText(t('Check every 12 h', '12 saatte bir denetle'))
         self.auto_check.setToolTip(t('Check GitHub while RouteLeap is running. Installation requires confirmation.',
@@ -454,8 +458,8 @@ class Panel(W.QWidget):
         self.pick_app.setText(t('Add application', 'Uygulama ekle'))
         self.apps.setHorizontalHeaderLabels([t('Executable path', 'Çalıştırılabilir dosya yolu')])
         self.app_info.setText(t(
-            'Enable before connecting. Your peer must allow 0.0.0.0/0. Close existing instances and launch the app here to route its IPv4 traffic through WireGuard.',
-            'Bağlanmadan önce bu seçeneği açın. Profil 0.0.0.0/0 ağına izin vermelidir. IPv4 trafiğini tünele yönlendirmek için uygulamayı tamamen kapatıp buradan başlatın.'))
+            'Requires 0.0.0.0/0. Dedicated application groups are detected automatically. Launch here to choose the route before the first packet.',
+            'Profil 0.0.0.0/0 ağına izin vermelidir. Ayrı işlem grupları otomatik tanınır. İlk paketten itibaren yönlendirmek için buradan başlatın.'))
         self.launch.setText(t('Launch in tunnel', 'Tünelde başlat'))
         self.forget.setText(t('Remove from list', 'Listeden kaldır'))
         self.observation.setText(t('A WireGuard handshake confirms peer contact. It does not verify a specific site, call or game. Events stay in memory while this panel is open.',
@@ -469,7 +473,7 @@ class Panel(W.QWidget):
 
     def hint(self):
         self.message.setObjectName('small')
-        self.message.setStyleSheet('color:#4c6861;font-size:13px')
+        self.message.setStyleSheet('color:#c1d9d0;font-size:13px' if self.config['dark'] else 'color:#4c6861;font-size:13px')
         text = self.t('Choose a WireGuard .conf file to begin.', 'Başlamak için bir WireGuard .conf dosyası seçin.')
         if self.config['profile'] or self.config['active'] >= 0:
             text = self.t('IPv4 only. Settings are protected by your desktop keyring.', 'Yalnızca IPv4. Ayarları masaüstü anahtarlığınız korur.')
@@ -483,7 +487,8 @@ class Panel(W.QWidget):
         text = clean_message(message)
         if text:
             self.history.appendPlainText(C.QTime.currentTime().toString('HH:mm:ss') + '   ' + text)
-            self.message.setStyleSheet('color:#a13b12;font-weight:600' if error else 'color:#14644e')
+            self.message.setStyleSheet(('color:#ffb893' if error else 'color:#80f1c4') if self.config['dark']
+                                       else ('color:#a13b12;font-weight:600' if error else 'color:#14644e'))
             self.message.setText(self.fontMetrics().elidedText(text, C.Qt.ElideRight, max(350, self.width() - 56)))
 
     def clear_log(self):
@@ -553,7 +558,7 @@ class Panel(W.QWidget):
             self.release_timer.stop()
             return
         self.automatic = automatic
-        self.release_reply = updates.start(self, self.release_result)
+        self.release_reply = updates.start(self, self.release_result, previews=self.config['preview_updates'])
         self.update_caption()
 
     def release_result(self, success, tag):
@@ -561,6 +566,8 @@ class Panel(W.QWidget):
         if self.closed:
             return
         self.update_caption()
+        if tag and not self.config['preview_updates'] and not updates.version(tag)[3]:
+            return
         if self.automatic:
             if self.auto_check.isChecked() and success and tag:
                 message = self.t('Linux update available', 'Linux güncellemesi var') + ' · ' + tag
@@ -614,7 +621,12 @@ class Panel(W.QWidget):
             return False
 
     def apply_rules(self, rules):
-        if self.save(rules=rules):
+        kept = {r["target"] for r in rules if r["mode"] == "tunnel"}
+        manual = {r["target"] for r in rules}
+        scopes = [h for h in self.config["scopes"] if h in kept]
+        if self.save(rules=rules, scopes=scopes, cached=[h for h in self.config["cached"] if h not in manual]):
+            if isinstance(self.session.options, dict):
+                self.session.options["scopes"] = scopes
             if self.status['state'] == 'ready':
                 # Old decisions belong to a previous set of preferences.
                 self.status = dict(self.status, items=[], learned=0)
@@ -654,12 +666,13 @@ class Panel(W.QWidget):
                 or not os.path.isfile(file) or not os.access(file, os.X_OK)):
             self.log(self.t('Choose an executable file.', 'Çalıştırılabilir dosya seçin.'), True)
             return
+        file = os.path.realpath(file)
         apps = self.config['apps']
         if file not in apps:
             if len(apps) >= 32:
                 self.log(self.t('Application limit reached.', 'Uygulama sınırına ulaşıldı.'), True)
                 return
-            if not self.save(apps=apps + [file]):
+            if not self.save_apps(apps + [file], self.config["app_choices"]):
                 return
         self.apps.selectRow(self.config['apps'].index(file))
 
@@ -727,19 +740,21 @@ class Panel(W.QWidget):
         data = self.config[key].copy()
         data.pop(index)
         if key == 'apps':
-            self.save(apps=data)
+            self.save_apps(data, {k:v for k,v in self.config["app_choices"].items() if k in data})
         else:
             self.apply_rules(data)
         table_view.clearSelection()
         self.enable_actions()
 
     def reset_learning(self):
-        value = int(self.status.get('learned', 0))
+        value = max(int(self.status.get('learned', 0)), len(self.config['cached']))
         answer = W.QMessageBox.question(self, self.reset.text(), self.t(
             f'Clear {value} learned routes? All saved rules and apps will stay.',
             f'Öğrenilen {value} rota temizlensin mi? Kayıtlı kurallar ve uygulamalar korunur.'),
             W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
         if answer == W.QMessageBox.Yes and self.status['state'] == 'ready':
+            if self.config['cached'] and not self.save(cached=[]):
+                return
             if self.call(self.session.reset):
                 auto = {r['target'] for r in self.config['rules'] if r['mode'] == 'auto'}
                 pending = [item for item in self.status.get('items', []) if item['target'] not in auto]
@@ -776,6 +791,7 @@ class Panel(W.QWidget):
                                     and not self.config['game']))
         self.render_observation()
         self.diagnose.setEnabled(ready)
+        self.tools_state()
 
     @staticmethod
     def put(table_view, index, col, text):
@@ -790,7 +806,7 @@ class Panel(W.QWidget):
     def render(self):
         t, s = self.t, self.status
         state = s['state']
-        self.state.setText(self.name(state))
+        self.state.setText(t('Tunnel verified', 'Tünel doğrulandı') if s.get('verified') is True else self.name(state))
         self.connect_button.setEnabled(bool(self.config['profile'] or self.config['active'] >= 0) and state != 'disconnecting')
         self.connect_button.setText({'ready': t('Disconnect', 'Bağlantıyı kes'),
                                      'connecting': t('Cancel', 'İptal'),
@@ -813,6 +829,7 @@ class Panel(W.QWidget):
             self.put(self.rules, idx, 0, rule['target'])
             self.put(self.rules, idx, 1, self.name(rule['mode']))
             self.put(self.rules, idx, 2, self.name(results.get(rule['target'], 'pending')) if state == 'ready' else '—')
+        self.refresh_learned()
         self.apps.setRowCount(len(self.config['apps']))
         for idx, filename in enumerate(self.config['apps']):
             self.put(self.apps, idx, 0, filename)
@@ -832,7 +849,17 @@ class Panel(W.QWidget):
                 if self.status['state'] != event['state']:
                     self.history.appendPlainText(C.QTime.currentTime().toString('HH:mm:ss') + '   ' + self.name(event['state']))
                 self.status = event
+                saved = list(self.config['cached'])
+                explicit = {r["target"] for r in self.config["rules"]}
+                for item in event.get('items', []):
+                    if (item.get("source") == "learned" and item["result"] == "tunnel" and
+                            item["target"] not in saved and item["target"] not in explicit):
+                        saved.append(item["target"])
+                if saved[-128:] != self.config["cached"]:
+                    self.save(cached=saved[-128:])
                 self.render()
+            elif event.get('event') == 'report':
+                self.report(event)
             elif event.get('event') in ('error', 'info'):
                 self.log(event.get('message', ''), event['event'] == 'error')
 

@@ -88,6 +88,9 @@ class Session:
     def repair(self, host):
         self._enqueue(dict(op="repair", host=host))
 
+    def forget(self, host):
+        self._enqueue(dict(op="forget", host=host))
+
     def cancel_check(self):
         self._enqueue(dict(op="cancel_check"))
 

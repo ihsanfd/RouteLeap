@@ -23,7 +23,7 @@ def page(tag):
     return RELEASES + tag
 
 
-def newer(payload):
+def newer(payload, previews=True):
     if not payload or len(payload) > MAX_BYTES:
         raise ValueError('Release response size')
     entries = json.loads(payload)
@@ -44,6 +44,10 @@ def newer(payload):
             tags.append((key, tag))
     if not tags:
         raise ValueError('No recognized Linux release')
+    if not previews:
+        tags = [(key, tag) for key, tag in tags if key[3]]
+        if not tags:
+            return None
     best, tag = max(tags)
     return tag if best > version(CURRENT) else None
 
@@ -60,7 +64,7 @@ def request():
     return req
 
 
-def start(parent, callback):
+def start(parent, callback, previews=True):
     manager = N.QNetworkAccessManager(parent)
     manager.setProxy(N.QNetworkProxy(N.QNetworkProxy.NoProxy))
     reply = manager.get(request())
@@ -79,7 +83,7 @@ def start(parent, callback):
             if (reply.error() != N.QNetworkReply.NoError or
                     reply.attribute(N.QNetworkRequest.HttpStatusCodeAttribute) != 200):
                 raise ValueError('Unexpected response')
-            tag = newer(bytes(reply.readAll()))
+            tag = newer(bytes(reply.readAll()), previews=previews)
         except (ValueError, RecursionError):
             callback(False, None)
         else:

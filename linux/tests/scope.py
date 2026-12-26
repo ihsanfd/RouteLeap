@@ -36,3 +36,46 @@ with tempfile.TemporaryDirectory() as td:
     if int(uid) != os.getuid() or cgroup != "0::/" + apps._cgroup(os.getuid()) + "/" + child.routeleap_scope:
         raise RuntimeError("Unexpected UID or app scope")
 print("PASS: non-root profile validation and systemd user launcher with real cgroup membership")
+
+
+def offline_enrollment(peer_key):
+    """Exercise installed WireGuard tools without registering or saving a device."""
+    import json
+    import socket
+    from unittest.mock import patch
+    from routeleap import enroll
+    from routeleap.profile import parse_profile
+
+    # No sockets, name resolution or real HTTP. The mocked response contains
+    # only a syntactically valid peer key and a provider-shaped test hostname.
+    with patch.object(socket, "getaddrinfo", side_effect=RuntimeError("DNS forbidden")), \
+            patch.object(socket.socket, "connect", side_effect=RuntimeError("Sockets forbidden")), \
+            patch.object(enroll.http.client, "HTTPSConnection") as https:
+        response = https.return_value.getresponse.return_value
+        response.status = 201
+        response.read.return_value = json.dumps({
+            "config": {"interface": {"addresses": {"v4": "172.16.0.2/32"}},
+                       "peers": [{"public_key": peer_key,
+                                  "endpoint": {"host": "fixture.cloudflareclient.com:2408"}}]}
+        }).encode()
+        profile_text = enroll.register(accepted=True)
+        parsed = parse_profile(profile_text)
+        request = https.return_value.request
+        if request.call_count != 1 or parsed.endpoint_port != 2408:
+            raise RuntimeError("Unexpected offline enrollment request or profile")
+        method, path, body, headers = request.call_args.args
+        # Obtain the exact private key that would reach wg setconf. Only the
+        # tool's stdin carries it and its value is never printed or persisted.
+        rendered = parsed.config("192.0.2.1")
+        secret = next(line.split(" = ", 1)[1] for line in rendered.splitlines()
+                      if line.startswith("PrivateKey = "))
+        derived = subprocess.run(["/usr/bin/wg", "pubkey"], input=secret + "\n",
+                                 text=True, capture_output=True, check=True, timeout=5).stdout.strip()
+        if (method != "POST" or path != "/v0a5641/reg" or not derived
+                or json.loads(body).get("key") != derived
+                or secret in body or secret in str(headers)):
+            raise RuntimeError("Offline enrollment keys failed independent verification")
+    print("PASS: real wg genkey and pubkey with synthetic WARP HTTP only")
+
+
+offline_enrollment(public)

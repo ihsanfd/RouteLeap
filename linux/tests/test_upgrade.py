@@ -84,12 +84,12 @@ class UpgradeTest(unittest.TestCase):
             transaction.assert_not_called()
 
     def test_stale_or_downgrade_blocked(self):
-        with patch.object(u, 'installed', return_value=False), patch.object(u, 'install') as install:
-            self.assertEqual(u.transaction('old', 'new', NEXT), u.BLOCKED)
+        with patch.object(u, 'installed', return_value=False), patch.object(u, '_install_locked') as install:
+            self.assertEqual(u._activate('old', 'new', NEXT), u.BLOCKED)
             install.assert_not_called()
-        with patch.object(u, 'installed', return_value=True), patch.object(u, 'install') as install:
+        with patch.object(u, 'installed', return_value=True), patch.object(u, '_install_locked') as install:
             for tag in (u.CURRENT, 'linux-v0.0.1'):
-                self.assertEqual(u.transaction('old', 'new', tag), u.BLOCKED)
+                self.assertEqual(u._activate('old', 'new', tag), u.BLOCKED)
             install.assert_not_called()
 
     def test_install_failure_and_readiness_rollback(self):
@@ -102,8 +102,8 @@ class UpgradeTest(unittest.TestCase):
             ([None, None], [RuntimeError(), RuntimeError()], u.BROKEN, [call(NEXT), call(u.CURRENT)])]
         for install, smoke, expected, health in cases:
             with self.subTest(expected=expected), patch.object(u, 'installed', return_value=True), patch.object(
-                    u, 'install', side_effect=install) as put, patch.object(u, 'smoke', side_effect=smoke) as check:
-                self.assertEqual(u.transaction('old', 'new', NEXT), expected)
+                    u, '_install_locked', side_effect=install) as put, patch.object(u, 'smoke', side_effect=smoke) as check:
+                self.assertEqual(u._activate('old', 'new', NEXT), expected)
                 self.assertEqual(put.call_args_list, [call('new')] + ([call('old')] if expected else []))
                 self.assertEqual(check.call_args_list, health)
 
@@ -122,3 +122,26 @@ class UpgradeTest(unittest.TestCase):
                 self.assertEqual(kwargs['user'], 65534)
                 self.assertEqual(kwargs['extra_groups'], ())
                 self.assertEqual(kwargs['env']['QT_QPA_PLATFORM'], 'offscreen')
+
+    def test_apt_frontend_held_across_activation(self):
+        with patch.object(u.os, 'open', return_value=123) as opened, patch.object(
+                u.os, 'fstat', return_value=Mock(st_uid=0, st_mode=0o100640)), patch.object(
+                u.os, 'close') as close, patch.object(u.fcntl, 'lockf') as lock, patch.object(
+                u, '_activate', return_value=0) as activate:
+            lock.side_effect = BlockingIOError()
+            self.assertEqual(u.transaction('old', 'new', NEXT), u.APT_BUSY)
+            activate.assert_not_called()
+            close.assert_called_once_with(123)
+            close.reset_mock()
+            lock.side_effect = None
+            def during_install(*args):
+                close.assert_not_called()
+                lock.assert_called_with(123, u.fcntl.LOCK_EX | u.fcntl.LOCK_NB)
+                return 0
+            activate.side_effect = during_install
+            self.assertEqual(u.transaction('old', 'new', NEXT), 0)
+            self.assertEqual(opened.call_args.args[0], '/var/lib/dpkg/lock-frontend')
+            close.assert_called_once_with(123)
+        with patch.object(u, 'run') as run:
+            u._install_locked('candidate')
+            self.assertEqual(run.call_args.kwargs['env']['DPKG_FRONTEND_LOCKED'], '1')
