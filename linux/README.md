@@ -1,35 +1,37 @@
-# RouteLeap for Linux · Preview 2
+# RouteLeap for Linux · Preview 3
 
-Choose the sites and applications that use WireGuard. Everything else follows the connection you already have. Built for **Ubuntu Desktop 24.04 x86-64**. English and Türkçe.
+Choose the sites and applications that use WireGuard. Unselected traffic normally stays on your existing connection. Shared destinations can affect routing. Built for **Ubuntu Desktop 24.04 x86-64**. English and Türkçe.
 
-[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.2/routeleap_0.1.0-preview.2_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.1.0-preview.2) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
+[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.3/routeleap_0.1.0-preview.3_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.1.0-preview.3) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
 
-![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.2/RouteLeap-Linux-en.png)
+![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.3/RouteLeap-Linux-en.png)
 
-## Install or upgrade from Preview 1
+## Install or upgrade
 
 Disconnect and quit any previous instance. From the directory containing the downloaded package, run
 
 ```sh
-sudo apt install ./routeleap_0.1.0-preview.2_amd64.deb
+sudo apt install ./routeleap_0.1.0-preview.3_amd64.deb
 routeleap
 ```
 
 Open the panel as your regular desktop user. You need a graphical Polkit agent. A Secret Service keyring such as GNOME Keyring is required for saved profiles and encrypted preferences. Application matching uses a systemd user session, cgroup v2 and nftables. DNS features require the systemd-resolved IPv4 stub over both UDP and TCP.
 
-1. Choose a single-peer WireGuard configuration you are authorized to use. **Choose profile** references an external file. Keep it private and readable by your user. **Profiles · WARP** can import a copy into one of eight encrypted slots. Check syntax offline with `routeleap --check-profile /path/to/client.conf`.
+1. **First connection** opens the import and optional registration dialog. Choose a single-peer WireGuard configuration you are authorized to use. **Choose profile** references an external file. Keep it private and readable by your user. **Profiles · WARP** can import a copy into one of eight encrypted slots. Check syntax offline with `routeleap --check-profile /path/to/client.conf`.
 2. For a site, add its domain and choose **Tunnel**, **Direct** or **Smart**. You can also add a public IPv4 address with a fixed route. For apps, enable app routing before connecting and choose an executable. Your peer must allow 0.0.0.0/0 for app routing.
 3. Select **Connect** and approve the session helper. **Interface ready** describes local configuration. The handshake indicates peer contact. **Tunnel verified** requires a separate successful TLS/HTTP check to www.cloudflare.com. The check is optional.
-4. Open **Routes** to search sites, apps, exclusions and learned names. **Connection Doctor** can compare a public site directly and through WireGuard. Application observation shows up to 60 seconds of IPv4 TCP and UDP counters. A web check or packet count cannot certify a voice call, a login or a game.
+4. Open **Routes** to search sites, apps, exclusions and learned names. **Connection Doctor** can compare a public site directly and through WireGuard. Application observation shows up to 60 seconds of IPv4 TCP and UDP counters. **Test service** checks the Discord public gateway response or the Roblox home page on the current IPv4 path. The selected service sees your exit IP. No account, token or cookie is required. These checks do not establish login, voice or gameplay.
 
 ## Choose the scope
 
 - **Smart** checks the direct TLS path first. A route requires verified tunnel success on every observed address when direct checks fail. The optional background discovery feature observes eligible DNS answers and checks sites asynchronously. The first connection can take the original path. Retry the site after verification.
 - **Pause** by turning off automatic discovery. Previously saved names can be rechecked. **Forget** lets a site be learned again. **Always direct** adds an exclusion. **Clear learned routes** keeps manual rules, scopes, apps and filters. Only a limited set of recently saved names is checked immediately at startup.
-- **Applications** matches dedicated application groups in the current user session. A launcher, interpreter, shared group, sandbox or an app that hands off to another process may evade matching. Launch through RouteLeap for an initial dedicated scope. Name-based matching requires separate confirmation and can cover unrelated installations with the same basename.
+- **Applications** shows which matcher is available for a selected rule. It can distinguish executables even inside a shared cgroup. On a compatible kernel with BTF and libbpf, RouteLeap tags new IPv4 TCP/UDP sockets by executable, desktop user and network namespace. This includes the first new connection after policy activation. Reopen existing connections after changing rules. For a replaced executable, reselect it or reconnect. If socket tagging is unavailable, RouteLeap matches verified dedicated groups. Launch through RouteLeap to create one. Shared interpreters, sandboxed apps, pre-existing sockets, alternative mount paths and handoffs to other processes can still escape matching. Name-based matching requires separate confirmation and can cover unrelated installations with the same basename.
 - **Game mode** sends only TCP/443 on selected addresses into the tunnel. UDP including QUIC and voice uses the existing path. This turns off whole-app routing. No latency or compatibility guarantee.
 - **Ad and tracker controls** use small built-in domain lists. Optional UTF-8 .txt lists support up to 4 MiB and 100,000 entries. Examples include `block ads.shop.org`, `*.ads.shop.org`, `allow billing.shop.org` and `direct Game`. Direct app names are case-sensitive and count toward the 32-app limit. Edit filters while disconnected. A shared hostname cannot reliably distinguish a video from its ads.
 - **DNS over HTTPS** is off by default. When enabled, selected public Smart and Tunnel domains and permitted subdomains can send IPv4 queries to Cloudflare. A failure falls back to the system resolver, which may be unencrypted. Browser DNS, non-stub resolvers, caches, IPv6 and applications using direct IP addresses can bypass DNS features. Synthesized replies do not provide DNSSEC validation.
+- **Retry failed DNS** separately lets Cloudflare resolve certain failed requests for selected or saved names. **Prefer IPv4** can withhold eligible unsigned IPv6 answers and optional IPv6 hints for selected domains with recent public IPv4 evidence. Both choices start off. This does not disable IPv6 on the system.
+- **Endpoint failover** uses up to three other public IPv4 addresses resolved for the same WireGuard hostname. The key, port, profile and MTU stay fixed. Fallback requires outgoing attempts without an initial authenticated handshake. A numeric endpoint is fixed.
 
 ## Privacy, recovery and updates
 
@@ -41,7 +43,7 @@ Discovery and diagnostics can make DNS, TLS and HTTPS requests. The optional sta
 
 Only IPv4 is routed. There is no kill switch. A shared address can affect more than one site. One RouteLeap session per network namespace. Disconnect or use the tray's emergency stop to restore the session's routing. A separate cleanup process watches the helper. If both processes terminate, reopen the panel, choose **Connection Doctor → Clean up session** while disconnected and approve the request. Recovery verifies the session record under /run, user, lock, interface identity, rules and table handles. Early startup failures, a missing record or external changes can prevent cleanup. Stop and check the machine before reconnecting if cleanup is incomplete. An ordinary reboot clears these temporary kernel objects.
 
-A change in the default network or a return from suspend triggers new route checks. This does not guarantee that an existing TCP connection survives the change. **Ctrl+Alt+F10** invokes emergency stop while the panel has keyboard focus.
+A change in the default network or a return from suspend triggers new route checks. This does not guarantee that an existing TCP connection survives the change. Use **Emergency stop** in the desktop launcher or assign a free keyboard shortcut to `routeleap --emergency-stop`. The command only asks your running panel to disconnect. It does not start a panel or prove recovery. On supported Wayland desktops the Connection Doctor can request a shortcut for this session through the GlobalShortcuts portal (requires python3-gi). Some desktops reserve Ctrl+Alt+F10.
 
 **Quit** ends a hidden session. To uninstall, disconnect, turn off login startup and quit, then run `sudo apt remove routeleap`. To remove encrypted data as well, use **Erase local data and quit** while disconnected before uninstalling. This leaves external profile files untouched.
 
@@ -49,19 +51,25 @@ A change in the default network or a return from suspend triggers new route chec
 
 Ubuntu 24.04 x64 için yukarıdaki paketi indirin. Önceki sürüm açıksa bağlantıyı kesip uygulamadan çıkın. Kurulum komutlarını indirme klasöründe çalıştırın. Paneli normal kullanıcı olarak açın. Yetki için Polkit, kayıtlı profiller için açık bir masaüstü anahtarlığı gerekir.
 
-**Profil seç** harici WireGuard dosyanızı yerinde kullanır. **Profiller · WARP** sekiz şifreli kayıt alanı sunar. WARP kaydı deneyseldir. Cloudflare koşullarını kabul edip ayrıca onay verdiğinizde kayıt isteği gönderilir. Sağlayıcı kaydı reddedebilir. Yerel kaydı silmek Cloudflare kaydını iptal etmez.
+**İlk bağlantı** ile profil içe aktarabilir veya ayrı onay vererek WARP kaydını başlatabilirsiniz. **Profil seç** harici WireGuard dosyanızı yerinde kullanır. **Profiller · WARP** sekiz şifreli kayıt alanı sunar. WARP kaydı deneyseldir. Cloudflare koşullarını kabul edip ayrıca onay verdiğinizde kayıt isteği gönderilir. Sağlayıcı kaydı reddedebilir. Yerel kaydı silmek Cloudflare kaydını iptal etmez.
 
 **Siteler** bölümünde hedefi ve yolu seçin. **Akıllı** mod önce doğrudan TLS bağlantısını sınar. Otomatik keşif açıkken uygun DNS yanıtlarından yeni siteler öğrenilebilir. İlk bağlantıyı tekrar denemeniz gerekebilir. **Yollar** sekmesinde uygulamaları, siteleri ve istisnaları birlikte arayabilirsiniz. Öğrenilenleri temizlemek elle eklenen kuralları ve istisnaları korur.
 
-Uygulamaları bağlanmadan önce etkinleştirin. Ayrı bir systemd grubunda çalışan uygulamalar tanınabilir. Paylaşılan işlem grupları, ilk paketler ve farklı bir sürece aktarılan bağlantılar kapsam dışında kalabilir. Oyun modunda seçili IPv4 adresleri için yalnızca TCP 443 tünele gider. Ses ve QUIC dahil UDP normal yolda kalır. Ses kalitesi ve ping garantisi yoktur.
+Uygulamaları bağlanmadan önce etkinleştirin. Çekirdek desteği ve libbpf varsa aynı işlem grubundaki uygulamalar yeni TCP ve UDP bağlantılarında ayrı tanınır. Bu destek yoksa yalnızca doğrulanabilen ayrı gruplar kullanılır. Eski bağlantıları yeniden açın. Program dosyası değiştiyse yeniden seçin veya tüneli yeniden başlatın. Ortak yorumlayıcılar, korumalı uygulamalar ve işlemi devralan başka programlar kapsam dışında kalabilir. Oyun modunda seçili IPv4 adresleri için yalnızca TCP 443 tünele gider. Ses ve QUIC dahil UDP normal yolda kalır. Ses kalitesi ve ping garantisi yoktur.
 
 DNS özellikleri systemd-resolved yerel IPv4 çözücüsünü gerektirir. Tarayıcının kendi DNS’i bunları atlayabilir. İsteğe bağlı HTTPS DNS seçilen sitelerin IPv4 sorgularını Cloudflare’a gönderir. Hata halinde sistem DNS’ine dönülür ve sorgular şifresiz gidebilir. Reklam filtresi yalnızca ayrı alan adlarını ayırabilir. IPv6 yönlendirilmez. Tünel durduğunda trafik engellenmez.
+
+**Bağlantı Doktoru → Hizmeti dene** ile Discord’un herkese açık Gateway yanıtını veya Roblox ana sayfasını kontrol edebilirsiniz. Hizmet çıkış IP adresinizi görür. Oturum açılmaz, ses ve oyun sınanmaz. **Hatalı DNS yanıtında Cloudflare’ı dene** uygun seçili veya kayıtlı alan adlarını Cloudflare’a iletebilir. **Seçili sitelerde IPv4’ü tercih et** ancak geçerli bir genel IPv4 yanıtı görüldüğünde devreye girer. İki seçenek de kapalı başlar.
+
+Sunucunun adı birden fazla genel IPv4 adresine çözülüyorsa ve ilk el sıkışması gerçekleşmezse aynı anahtar ve bağlantı noktasıyla en fazla üç alternatif denenir. Başka bir profile geçilmez.
+
+Uygulama simgesinin menüsünü kullanabilir veya masaüstü ayarlarından `routeleap --emergency-stop` komutuna kısayol atayabilirsiniz. Destekleyen Wayland masaüstlerinde Bağlantı Doktoru açık oturum için kısayol isteyebilir. Komut çalışan panele durdurma isteği gönderir. Temizliği ayrıca kontrol edin.
 
 Tepsiden **Acil durdur** etkin bağlantıyı keser. Ağ yardımcısı kapanırsa ayrı bir süreç geçici kuralları temizlemeyi dener. İki süreç de kapanırsa paneli yeniden açın ve bağlantı kapalıyken **Bağlantı Doktoru → Oturumu temizle** seçeneğini kullanın. Kurtarma için internet gerekmez. Sahipliği doğrulanamayan kurallar temizlenmez. Panel kapatıldığında tepsi kullanılabiliyorsa çalışmaya devam eder. Kaldırmak için bağlantıyı kesin, oturum açılışını devre dışı bırakıp uygulamadan çıkın ve `sudo apt remove routeleap` çalıştırın. İsteğe bağlı veri temizliğini paketi kaldırmadan önce yapın. Harici .conf dosyaları korunur.
 
 ## Build and verification
 
-The Linux panel and networking helpers use Python and PyQt5. The routing policy is Rust. Build from the matching source archive or branch with a recent stable rustc and dpkg on Ubuntu 24.04. The build reads the shared files `src/client_hello.rs` and `src/public-suffixes.txt` from the repository root.
+The Linux panel and networking helpers use Python and PyQt5. The routing policy is Rust. Build from the matching source archive or branch with a recent stable rustc, dpkg, clang-18, libbpf-dev and linux-libc-dev on Ubuntu 24.04. The build reads the shared files `src/client_hello.rs` and `src/public-suffixes.txt` from the repository root.
 
 ```sh
 cd linux

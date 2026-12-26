@@ -9,7 +9,7 @@ permissions:
   attestations: write
 jobs:
   verify:
-    if: github.repository == 'ihsanfd/RouteLeap'
+    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '6f2bd61ffcbcca1aa051e3c000fe3835cecbd641'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -44,3 +44,91 @@ jobs:
           bash tests/upgrade_integration.sh --verify dist/*.deb dist/routeleap.deb.sigstore.json
       - name: Verify the public Preview 2 upgrade path with the attested candidate
         run: sudo /usr/bin/python3 -IB linux/tests/previous_upgrade.py --ubuntu-vm
+      - name: Check the tested package in a clean Debian 13 user space
+        run: bash linux/tests/debian_smoke.sh
+      - name: Assemble the exact tested package and Linux sources
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz --prefix=RouteLeap-linux-0.1.0-preview.3/ -o linux/dist/RouteLeap-linux-0.1.0-preview.3.tar.gz "$GITHUB_SHA" linux src/client_hello.rs src/public-suffixes.txt LICENSE
+          cp linux/RELEASE.md linux/dist/RELEASE.md
+          cd linux/dist
+          sha256sum -c SHA256SUMS
+          sha256sum RouteLeap-linux-0.1.0-preview.3.tar.gz RouteLeap-Linux-{en,tr}.png routeleap.deb.sigstore.json >> SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-preview-tested
+          path: linux/dist/
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '6f2bd61ffcbcca1aa051e3c000fe3835cecbd641'
+    needs: verify
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-preview-tested
+          path: ready
+      - name: Publish only the tested Linux pre-release
+        working-directory: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          tag=linux-v0.1.0-preview.3
+          files=(routeleap_0.1.0-preview.3_amd64.deb RouteLeap-linux-0.1.0-preview.3.tar.gz RouteLeap-Linux-{en,tr}.png routeleap.deb.sigstore.json)
+          sha256sum "${files[@]}" | cmp SHA256SUMS -
+          test "$(gh api "repos/$repo/git/ref/heads/linux/preview-0.1.0" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api "repos/$repo/git/matching-refs/tags/$tag" --jq 'length' | grep -qx 0
+          gh api "repos/$repo/releases?per_page=100" --jq '[.[]|select(.tag_name=="linux-v0.1.0-preview.3")]|length' | grep -qx 0
+          gh release create "$tag" --repo "$repo" --target "$GITHUB_SHA" --prerelease --latest=false --title "RouteLeap for Linux 0.1.0 Preview 3 · Ubuntu 24.04 x64" --notes-file RELEASE.md "${files[@]}" SHA256SUMS
+          gh api "repos/$repo/releases/tags/$tag" --jq '[.prerelease, .draft, (.assets|length)]|@tsv' | grep -Fx $'true\tfalse\t6'
+          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release download "$tag" --repo "$repo" --dir "$RUNNER_TEMP/verify-release"
+          cmp SHA256SUMS "$RUNNER_TEMP/verify-release/SHA256SUMS"
+          cd "$RUNNER_TEMP/verify-release"
+          sha256sum --check SHA256SUMS
+
+  public-download:
+    needs: publish
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Test the Linux updater against the public package and its attached bundle
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cd linux
+          /usr/bin/python3 -IB - <<'PY'
+          from pathlib import Path
+          import sys, tempfile, time, hashlib, subprocess
+          sys.path.insert(0, str(Path('.').resolve()))
+          from routeleap import upgrade as u
+          assert u.CURRENT == "linux-v0.1.0-preview.3"
+          gh = u.find_gh()
+          if not gh:
+              raise RuntimeError('GitHub CLI not found')
+          for attempt in range(3):
+              with tempfile.TemporaryDirectory() as folder:
+                  try:
+                      result = u.prepare(gh, Path(folder), u.CURRENT)
+                  except (OSError, subprocess.SubprocessError):
+                      if attempt == 2:
+                          raise
+                      time.sleep(8)
+                      continue
+                  print('PASS: public updater download, GitHub provenance and Debian identity')
+                  print('Public package SHA256', hashlib.sha256(result.read_bytes()).hexdigest())
+                  break
+          PY

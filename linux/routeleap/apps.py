@@ -295,7 +295,9 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             raise RuntimeError("Cannot verify dedicated application scopes") from None
         old = {members: token for token, members in self._tokens.items()}
         current = {}
-        for row, group in zip(status, groups):
+        for i, (row, group) in enumerate(zip(status, groups)):
+            row["socket_match"] = (any(isinstance(x, Tagged) for x in group)
+                                   or (not group and i in self.sockets.rules))
             if group:
                 members = tuple(sorted(group))
                 token = old.get(members) or "matched-" + secrets.token_hex(16)

@@ -13,10 +13,10 @@ from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
 from . import vault, preferences, profiles_ui, __version__
 
-_VERSION_LABEL = 'Linux ' + __version__.replace('-preview.', ' Preview ')
 from .controls import Controls
 from . import updates, update_ui
 
+_VERSION_LABEL = 'Linux ' + __version__.replace('-preview.', ' Preview ')
 MODES = ('tunnel', 'direct', 'auto')
 MAX_RULES = 64
 NAMES = {
@@ -469,8 +469,8 @@ class Panel(Controls, W.QWidget):
         self.pick_app.setText(t('Add application', 'Uygulama ekle'))
         self.apps.setHorizontalHeaderLabels([t('Executable path', 'Çalıştırılabilir dosya yolu')])
         self.app_info.setText(t(
-            'Requires 0.0.0.0/0. Dedicated application groups are detected automatically. Launch here to choose the route before the first packet.',
-            'Profil 0.0.0.0/0 ağına izin vermelidir. Ayrı işlem grupları otomatik tanınır. İlk paketten itibaren yönlendirmek için buradan başlatın.'))
+            'Requires 0.0.0.0/0. New connections can match the executable, even in a shared group. If unavailable, launch the app here in a dedicated group.',
+            'Profil 0.0.0.0/0 ağına izin vermelidir. Yeni bağlantılar ortak grupta bile uygulamaya göre ayrılabilir. Destek yoksa uygulamayı buradan ayrı bir grupta başlatın.'))
         self.launch.setText(t('Launch in tunnel', 'Tünelde başlat'))
         self.forget.setText(t('Remove from list', 'Listeden kaldır'))
         self.observation.setText(t('A WireGuard handshake confirms peer contact. It does not verify a specific site, call or game. Events stay in memory while this panel is open.',
@@ -489,7 +489,8 @@ class Panel(Controls, W.QWidget):
     def hint(self):
         self.message.setObjectName('small')
         self.message.setStyleSheet('color:#c1d9d0;font-size:13px' if self.config['dark'] else 'color:#4c6861;font-size:13px')
-        text = self.t('Choose a WireGuard .conf file to begin.', 'Başlamak için bir WireGuard .conf dosyası seçin.')
+        text = self.t('Use First connection to import a profile or review WARP registration.',
+                      'Profil aktarmak veya WARP kaydını incelemek için İlk bağlantı’yı seçin.')
         if self.config['profile'] or self.config['active'] >= 0:
             text = self.t('IPv4 only. Settings are protected by your desktop keyring.', 'Yalnızca IPv4. Ayarları masaüstü anahtarlığınız korur.')
             if self.tray:
@@ -903,6 +904,10 @@ class Panel(Controls, W.QWidget):
                 message = event.get('message', '')
                 if message == 'Network changed or resumed. Rechecking routes.':
                     message = self.t(message, 'Ağ değişti veya sistem uyandı. Yollar yeniden denetleniyor.')
+                elif message == 'Trying another IPv4 address for the same WireGuard peer.':
+                    message = self.t(message, 'Aynı WireGuard sunucusunun başka bir IPv4 adresi deneniyor.')
+                elif message == 'No usable public IPv4 address for the WireGuard hostname.':
+                    message = self.t(message, 'Bu WireGuard sunucusu için kullanılabilir bir genel IPv4 adresi bulunamadı.')
                 self.log(message, event['event'] == 'error')
 
     def toggle_shortcut(self, enabled):

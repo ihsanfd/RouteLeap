@@ -418,6 +418,10 @@ class Controls:
                 self.app_state.setText({'matched':t('Matched','Eşleşti'), 'shared':t('Shared scope','Paylaşılan grup'),
                                         'conflict':t('Conflict','Çakışma'), 'waiting':t('Waiting','Bekliyor'),
                                         'unavailable':t('Unavailable','Kullanılamıyor')}.get(state, '—'))
+                if state in ("waiting", "matched"):
+                    how = (t("Executable", "Uygulama dosyası") if match.get("socket_match")
+                           else t("Dedicated group", "Ayrı grup"))
+                    self.app_state.setText(self.app_state.text() + " · " + how)
         self.learn.setEnabled(ready or offline)
         sel = self.rules.currentRow()
         rule = self.config['rules'][sel] if self.rules.selectedItems() and 0 <= sel < len(self.config['rules']) else {}

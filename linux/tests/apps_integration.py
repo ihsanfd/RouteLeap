@@ -285,6 +285,8 @@ def _test_auto(routes, selected, other, destination, port, direct, address, chec
                 raise AssertionError("Socket identity not attached on the reference kernel")
             with _fixture(second, selected, uid, destination, port) as unrelated:
                 token = expect(routes.refresh(), 1)
+                if not routes.app_status[0]["socket_match"]:
+                    raise AssertionError("Missing shared-group executable indicator")
                 routes.observe(token)
                 one(address, "rlwgpeer")
                 unrelated(direct, "rlpeer")
