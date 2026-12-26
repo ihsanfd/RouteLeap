@@ -48,7 +48,7 @@ class PanelTest(unittest.TestCase):
         with patch.object(W.QFileDialog, 'getOpenFileName', return_value=('/demo/test.conf', '')):
             w.choose.click()
         w.connect_button.click()
-        self.session.connect.assert_called_once_with('/demo/test.conf', [], False)
+        self.session.connect.assert_called_once_with('/demo/test.conf', [], False, False)
         self.assertFalse(w.choose.isEnabled())
         self.assertFalse(w.add.isEnabled())
         w.connect_button.click()
@@ -59,6 +59,21 @@ class PanelTest(unittest.TestCase):
         self.session.poll.return_value = [dict(event='status', state='offline')]
         w.poll()
         self.assertTrue(w.choose.isEnabled())
+
+    def test_game_mode_excludes_whole_apps_and_persists(self):
+        w = self.window
+        w.app_mode.click()
+        self.assertTrue(w.config['app_mode'])
+        w.game.click()
+        self.assertTrue(gui.read_config(self.file)['game'])
+        self.assertFalse(w.app_mode.isChecked())
+        self.assertFalse(w.app_mode.isEnabled())
+        w.game.click()
+        self.assertTrue(w.app_mode.isEnabled())
+        w.game.click()
+        self.connected()
+        self.assertFalse(w.game.isEnabled())
+        self.session.connect.assert_called_once_with('/demo/office.conf', [], False, True)
 
     def test_preferences_atomic_and_no_profile_contents(self):
         profile = self.file.parent.parent / 'home.conf'
@@ -175,6 +190,44 @@ class PanelTest(unittest.TestCase):
         self.assertTrue(w.readonly)
         w.switch_language()
         self.assertEqual(self.file.read_text(), '{')
+
+    def test_release_check_requires_click_and_confirmation(self):
+        w = self.window
+        with patch.object(gui.updates, 'start') as req, patch.object(
+                gui.G.QDesktopServices, 'openUrl') as opened, patch.object(
+                W.QMessageBox, 'question', return_value=W.QMessageBox.No) as ask:
+            w.poll()
+            w.lang.click()
+            req.assert_not_called()
+            w.check_updates.click()
+            w.check_updates.click()
+            req.assert_called_once()
+            self.assertFalse(w.check_updates.isEnabled())
+            req.call_args.args[1](True, 'linux-v1.2.3')
+            ask.assert_called_once()
+            opened.assert_not_called()
+            self.assertTrue(w.check_updates.isEnabled())
+            ask.return_value = W.QMessageBox.Yes
+            w.check_updates.click()
+            req.call_args.args[1](True, 'linux-v1.2.3')
+            opened.assert_called_once()
+            self.assertEqual(opened.call_args.args[0].toString(),
+                             'https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v1.2.3')
+
+    def test_release_failure_recovers_and_close_aborts(self):
+        w = self.window
+        with patch.object(gui.updates, 'start') as req, patch.object(
+                gui.G.QDesktopServices, 'openUrl') as opened:
+            w.check_updates.click()
+            req.call_args.args[1](False, None)
+            self.assertTrue(w.check_updates.isEnabled())
+            self.assertIn('GitHub', w.history.toPlainText())
+            w.check_updates.click()
+            req.call_args.args[1](True, None)
+            opened.assert_not_called()
+            w.check_updates.click()
+            w.close()
+            req.return_value.abort.assert_called_once()
 
     def test_close_without_tray_stops_session(self):
         self.connected()

@@ -64,7 +64,7 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(self.session.approved)
         message = json.loads(self.child.requests.read(4096))
         self.assertEqual(message, dict(op="connect", profile=self.profile.read_text(),
-                                       rules=self.rules, apps=False))
+                                       rules=self.rules, apps=False, game=False))
         self.assertEqual(self.session.outgoing, b"")
 
     def test_wait_for_complete_authorization_before_profile(self):

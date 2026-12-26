@@ -75,7 +75,7 @@ def main():
                         if not peer:
                             raise ValueError("No IPv4 address for the WireGuard endpoint.")
                         net = Network(uid, profile, peer[0])
-                        net.start(msg["apps"])
+                        net.start(msg["apps"], msg.get("game", False))
                         engine = Decisions(net)
                         engine.begin(rules)
                     elif engine is None:

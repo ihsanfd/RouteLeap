@@ -43,9 +43,11 @@ class Session:
             raise ValueError("Session busy. Retry after the pending change.")
         self.outgoing += message
 
-    def connect(self, profile_path, rules, apps_enabled):
+    def connect(self, profile_path, rules, apps_enabled, game=False):
         if self.child is not None:
             raise ValueError("A session is already open.")
+        if game and apps_enabled:
+            raise ValueError("Game mode and whole-app routing cannot run together.")
         validate(rules)
         profile = read_profile(profile_path)
         if apps_enabled:
@@ -58,7 +60,7 @@ class Session:
         os.set_blocking(self.child.stdin.fileno(), False)
         self.approved = self.closing = self.reported = self.active_apps = False
         self.outgoing = self.incoming = b""
-        self._enqueue(dict(op="connect", profile=profile, rules=rules, apps=apps_enabled))
+        self._enqueue(dict(op="connect", profile=profile, rules=rules, apps=apps_enabled, game=game))
 
     def update(self, rules):
         validate(rules)

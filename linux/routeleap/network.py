@@ -82,7 +82,10 @@ class Network:
         except OSError:
             return None
 
-    def start(self, want_apps):
+    def start(self, want_apps, game=False):
+        if type(game) is not bool or (game and want_apps):
+            raise NetworkError("Game mode and whole-app routing cannot run together.")
+        self.game = game
         self._claim()
         cfg = self.profile.config(self.endpoint)
         ip("link", "add", "dev", IFACE, "type", "wireguard")
@@ -96,7 +99,10 @@ class Network:
         ip("route", "add", "table", PROBE, "default", "dev", IFACE, "src", self.profile.address)
         self._rule(0, "fwmark", hex(DIRECT_MARK), "lookup", "main")
         self._rule(1, "fwmark", hex(TUNNEL_MARK), "lookup", PROBE)
-        self._rule(2, "uidrange", f"{self.uid}-{self.uid}", "lookup", SITES)
+        # Restrict the policy itself. Out-of-scope packets follow existing rules,
+        # even when a game and a website share an IPv4 address.
+        ports = ("ipproto", "tcp", "dport", "443") if game else ()
+        self._rule(2, "uidrange", f"{self.uid}-{self.uid}", *ports, "lookup", SITES)
         if want_apps:
             if ipaddress.ip_network("0.0.0.0/0") not in self.profile.allowed:
                 raise NetworkError("App routing requires a peer with AllowedIPs 0.0.0.0/0.")
@@ -121,7 +127,8 @@ class Network:
         # Other higher-priority routing policies may win. Never report a path
         # solely because an entry exists in one table.
         for addr in sorted(wanted):
-            route = json.loads(ip("-j", "route", "get", addr, "uid", str(self.uid)))
+            ports = ("ipproto", "tcp", "dport", "443") if self.game else ()
+            route = json.loads(ip("-j", "route", "get", addr, "uid", str(self.uid), *ports))
             if not route or route[0].get("dev") != IFACE:
                 raise NetworkError("A higher-priority network policy conflicts with a selected route.")
 

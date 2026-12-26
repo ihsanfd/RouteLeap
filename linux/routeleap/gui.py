@@ -11,6 +11,8 @@ from pathlib import Path
 
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
+from . import updates
+
 MODES = ('tunnel', 'direct', 'auto')
 MAX_RULES = 64
 NAMES = {
@@ -74,6 +76,8 @@ def read_config(path):
         d = json.load(stream)
     if (not isinstance(d, dict) or d.get('language') not in ('tr', 'en') or
             not isinstance(d.get('app_mode'), bool) or
+            not isinstance(d.get('game', False), bool) or
+            (d.get('game') and d['app_mode']) or
             not isinstance(d.get('apps'), list) or len(d['apps']) > 32 or
             not isinstance(d.get('rules'), list) or len(d['rules']) > MAX_RULES):
         raise ValueError()
@@ -90,7 +94,8 @@ def read_config(path):
                 row['target'] in seen):
             raise ValueError()
         seen.add(row['target'])
-    return {k: d[k] for k in ('language', 'profile', 'apps', 'app_mode', 'rules')}
+    d.setdefault('game', False)
+    return {k: d[k] for k in ('language', 'profile', 'apps', 'app_mode', 'rules', 'game')}
 
 
 def write_config(path, data):
@@ -262,7 +267,7 @@ class Panel(W.QWidget):
             self.config = read_config(self.path)
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             self.readonly = not isinstance(exc, FileNotFoundError)
-            self.config = dict(profile='', rules=[], apps=[], app_mode=False,
+            self.config = dict(profile='', rules=[], apps=[], app_mode=False, game=False,
                                language='tr' if C.QLocale.system().name().startswith('tr') else 'en')
         self.status = {'state': 'offline'}
         self.setObjectName('window')
@@ -276,7 +281,9 @@ class Panel(W.QWidget):
         logo = label()
         logo.setPixmap(self.windowIcon().pixmap(34, 34))
         self.lang = button(self.switch_language)
-        row(layout, logo, label('title', 'RouteLeap'), label('tag', 'Linux Preview 0.1.0'), None, self.lang)
+        self.release_reply = None
+        self.check_updates = button(self.check_release)
+        row(layout, logo, label('title', 'RouteLeap'), label('tag', 'Linux Preview 0.1.0'), None, self.check_updates, self.lang)
 
         hero = W.QFrame()
         hero.setObjectName('hero')
@@ -324,7 +331,10 @@ class Panel(W.QWidget):
         self.remove = button(lambda: self.delete('rules'))
         self.rules.itemSelectionChanged.connect(self.enable_actions)
         self.rules.cellDoubleClicked.connect(self.edit_rule)
-        row(sites, self.reset, None, self.remove)
+        self.game = W.QCheckBox()
+        self.game.setChecked(self.config['game'])
+        self.game.clicked.connect(self.game_changed)
+        row(sites, self.game, None, self.reset, self.remove)
 
         self.app_mode = W.QCheckBox()
         self.app_mode.setChecked(self.config['app_mode'])
@@ -387,6 +397,9 @@ class Panel(W.QWidget):
     def translate(self):
         t = self.t
         self.lang.setText(t('Türkçe', 'English'))
+        self.update_caption()
+        self.check_updates.setToolTip(t('Check public Linux releases on GitHub. No automatic downloads.',
+                                        'GitHub’da yayımlanan Linux sürümlerini kontrol et. Otomatik indirme yapılmaz.'))
         for i, name in enumerate((t('Sites', 'Siteler'), t('Applications', 'Uygulamalar'),
                                   t('Connection Doctor', 'Bağlantı Doktoru'))):
             self.tabs.setTabText(i, name)
@@ -409,6 +422,9 @@ class Panel(W.QWidget):
         self.rules.setToolTip(t('Double-click a rule to edit its mode.', 'Modu düzenlemek için kurala çift tıklayın.'))
         self.rules.setHorizontalHeaderLabels([t('Destination', 'Hedef'), t('Rule', 'Kural'), t('Result', 'Sonuç')])
         self.reset.setText(t('Clear learned routes', 'Öğrenilenleri temizle'))
+        self.game.setText(t('Game mode · TCP 443 only', 'Oyun modu · Yalnız TCP 443'))
+        self.game.setToolTip(t('Only TCP 443 to selected destinations uses the tunnel. UDP, including voice and QUIC, stays on the usual route. Disables whole-app routing.',
+                               'Seçili hedeflerde yalnız TCP 443 tünele girer. Ses ve QUIC dahil UDP normal yolu izler. Uygulama yönlendirmesini kapatır.'))
         self.remove.setText(t('Remove rule', 'Kuralı kaldır'))
         self.app_mode.setText(t('Enable app routing when connecting', 'Bağlanırken uygulama yönlendirmesini aç'))
         self.pick_app.setText(t('Add application', 'Uygulama ekle'))
@@ -467,6 +483,38 @@ class Panel(W.QWidget):
         if self.save(language=self.t('tr', 'en')):
             self.translate()
 
+    def update_caption(self):
+        checking = self.release_reply is not None
+        self.check_updates.setEnabled(not checking)
+        self.check_updates.setText(self.t('Checking…', 'Kontrol ediliyor…') if checking
+                                   else self.t('Check for updates', 'Güncellemeleri denetle'))
+
+    def check_release(self):
+        if self.release_reply is None:
+            self.release_reply = updates.start(self, self.release_result)
+            self.update_caption()
+
+    def release_result(self, success, tag):
+        self.release_reply = None
+        if self.closed:
+            return
+        self.update_caption()
+        if not success:
+            self.log(self.t('Could not check Linux releases on GitHub. Try again later.',
+                            'GitHub’daki Linux sürümleri kontrol edilemedi. Daha sonra tekrar deneyin.'), True)
+        elif not tag:
+            self.log(self.t('No newer Linux release found.', 'Daha yeni bir Linux sürümü bulunamadı.'))
+        else:
+            url = updates.page(tag)
+            title = self.t('Linux update available', 'Linux güncellemesi var')
+            self.log(title + ' · ' + tag)
+            answer = W.QMessageBox.question(
+                self, title, self.t('Open the release page in your browser?',
+                                    'Sürüm sayfası tarayıcıda açılsın mı?') + '\n\n' + url,
+                W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No)
+            if answer == W.QMessageBox.Yes and not G.QDesktopServices.openUrl(C.QUrl(url)):
+                self.log(self.t('Could not open the browser.', 'Tarayıcı açılamadı.'), True)
+
     def select_profile(self):
         file, _ = W.QFileDialog.getOpenFileName(self, self.choose.text(), '', 'WireGuard (*.conf)')
         if file and file.isprintable() and file.startswith('/'):
@@ -477,7 +525,7 @@ class Panel(W.QWidget):
             if not self.config['profile']:
                 self.select_profile()
                 return
-            if self.call(self.session.connect, self.config['profile'], self.config['rules'], self.config['app_mode']):
+            if self.call(self.session.connect, self.config['profile'], self.config['rules'], self.config['app_mode'], self.config['game']):
                 self.status = {'state': 'connecting'}
                 self.render()
         elif self.call(self.session.disconnect):
@@ -577,6 +625,15 @@ class Panel(W.QWidget):
                 self.status = dict(self.status, learned=0, items=pending)
                 self.render()
 
+    def game_changed(self, active):
+        if not self.save(game=active, app_mode=False if active else self.config['app_mode']):
+            self.game.setChecked(not active)
+            return
+        self.app_mode.setChecked(self.config['app_mode'])
+        if active:
+            self.log(self.t('Game mode keeps UDP on its usual route and turns off whole-app routing.',
+                            'Oyun modunda UDP normal yolu izler. Uygulama yönlendirmesi kapatıldı.'))
+
     def app_mode_changed(self, active):
         if not self.save(app_mode=active):
             self.app_mode.setChecked(not active)
@@ -585,7 +642,10 @@ class Panel(W.QWidget):
         ready = self.status['state'] == 'ready'
         editable = self.status['state'] in ('ready', 'offline')
         self.choose.setEnabled(self.status['state'] == 'offline')
-        self.app_mode.setEnabled(self.choose.isEnabled())
+        self.game.setEnabled(self.choose.isEnabled())
+        self.app_mode.setEnabled(self.choose.isEnabled() and not self.config['game'])
+        self.app_mode.setToolTip(self.t('Turn off Game mode in Sites first.',
+                                       'Önce Siteler sekmesinden oyun modunu kapatın.') if self.config['game'] else '')
         for widget in (self.entry, self.mode, self.add):
             widget.setEnabled(editable)
         self.remove.setEnabled(editable and bool(self.rules.selectedItems()))
@@ -672,6 +732,8 @@ class Panel(W.QWidget):
         if not self.closed:
             self.closed = True
             self.timer.stop()
+            if self.release_reply is not None:
+                self.release_reply.abort()
             if self.tray:
                 self.tray.hide()
             self.call(self.session.close)

@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 set -eu
+umask 022
 cd "$(dirname "$0")/.."
 [ "$(dpkg --print-architecture)" = amd64 ]
 [ -f ../src/client_hello.rs ] && [ -f ../LICENSE ] || { echo 'Build from the RouteLeap Linux branch'; exit 1; }
@@ -31,5 +32,5 @@ Description: Selective WireGuard desktop client for Linux
  Manage IPv4 routes for selected sites and applications.
  Requires a user-supplied WireGuard configuration and a desktop Polkit agent.
 EOF
-dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0~preview.1_amd64.deb
+dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0-preview.1_amd64.deb
 (cd dist && sha256sum *.deb > SHA256SUMS)

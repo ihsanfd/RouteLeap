@@ -10,7 +10,18 @@ export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 sh packaging/build.sh
 sudo apt-get install --no-install-recommends -y ./dist/*.deb
 routeleap --version
+test "$(id -u)" != 0
+test "$(echo 'tunnel 1.1.1.1 1.1.1.1=manual' | /usr/lib/routeleap/policy)" = tunnel
 desktop-file-validate /usr/share/applications/routeleap.desktop
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  # A headless hosted VM may have no logind session, unlike a desktop.
+  export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  sudo systemctl start "user@$(id -u).service"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+  systemctl --user daemon-reload
+  /usr/bin/python3 -IB tests/scope.py
+  systemctl --user stop routeleap.slice
+fi
 /usr/bin/python3 -IB - <<'PY'
 import sys, tempfile, os
 sys.path.insert(0, "/usr/lib/routeleap")
@@ -23,7 +34,11 @@ with tempfile.TemporaryDirectory() as td:
     window.show()
     app.processEvents()
     assert window.isVisible() and window.status['state']=='offline'
-    window.grab().save(os.path.join(td, "window.png"))
+    for language in ("en", "tr"):
+        if window.config['language'] != language:
+            window.switch_language()
+        app.processEvents()
+        assert window.grab().save(f"dist/RouteLeap-Linux-{language}.png")
     window.quit()
 print("PASS: installed panel and real Session, offline startup")
 PY

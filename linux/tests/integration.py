@@ -41,6 +41,7 @@ FIRST, SECOND, CONTROL = "93.184.216.34", "93.184.216.35", "93.184.216.36"
 TARGETS = FIRST, SECOND, CONTROL
 DOMAIN = "linux-probe.routeleap.net"
 HEALTHY = "linux-control.routeleap.net"
+UNLISTED = "linux-unlisted.routeleap.net"
 CAFILE = "/etc/ssl/certs/ca-certificates.crt"
 TLS_CERT, TLS_KEY = "/dev/shm/leaf.crt", "/dev/shm/leaf.key"
 UDP_INFO = getattr(socket, "IP_PKTINFO", 8)  # Linux uapi/linux/in.h
@@ -93,7 +94,7 @@ def private_tls(enabled):
         "-out", "/dev/shm/leaf.csr")
     with open("/dev/shm/leaf.ext", "x", encoding="ascii") as stream:
         stream.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-                     f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{DOMAIN},DNS:{HEALTHY}\n")
+                     f"extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{DOMAIN},DNS:{HEALTHY},DNS:{UNLISTED}\n")
     run("openssl", "x509", "-req", "-in", "/dev/shm/leaf.csr", "-days", "1",
         "-CA", ca_cert, "-CAkey", ca_key, "-set_serial", "1",
         "-extfile", "/dev/shm/leaf.ext", "-out", TLS_CERT)
@@ -124,7 +125,8 @@ def private_hosts(enabled, auto=False):
     try:
         fixture = Path("/dev/shm/routeleap-hosts")
         with fixture.open("x", encoding="ascii") as stream:
-            stream.write(f"127.0.0.1 localhost\n{FIRST} {DOMAIN}\n{SECOND} {HEALTHY}\n")
+            stream.write(f"127.0.0.1 localhost\n{FIRST} {DOMAIN}\n{SECOND} {HEALTHY}\n"
+                         f"{CONTROL} {UNLISTED}\n")
         run("mount", "-n", "--bind", str(fixture), "/etc/hosts")
         try:
             require(os.path.samefile(fixture, "/etc/hosts"), "failed to isolate /etc/hosts")
@@ -207,7 +209,11 @@ def peer():
     if instruction.get("tls"):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(TLS_CERT, TLS_KEY)
-        for addr in (FIRST, SECOND):
+        for addr in TARGETS:
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.bind((addr, 443))
+            udp.setsockopt(socket.IPPROTO_IP, UDP_INFO, 1)
+            selector.register(udp, selectors.EVENT_READ, socket.SOCK_DGRAM)
             listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             if addr == FIRST:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
@@ -248,6 +254,16 @@ def peer():
                     connection.sendall(json.dumps(observed).encode() + b"\n")
 
 
+def udp_echo(addr, port, source, ingress):
+    packet = secrets.token_hex(12) + "\n"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.settimeout(5)
+        udp.connect((addr, port))
+        udp.send(packet.encode())
+        observed = json.loads(udp.recv(1024))
+        require(observed == [source, ingress, packet], f"{addr} UDP/{port} path")
+
+
 def paths(label, tunnel=None):
     for addr in TARGETS:
         source = WG_CLIENT if addr == tunnel else CLIENT_ADDR
@@ -259,12 +275,7 @@ def paths(label, tunnel=None):
         with socket.create_connection((addr, PORT), timeout=5) as stream:
             stream.sendall(packet.encode())
             require(json.loads(tcp_line(stream)) == [source, packet], f"{label} {addr} TCP path")
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            udp.settimeout(5)
-            udp.connect((addr, PORT))
-            udp.send(packet.encode())
-            observed = json.loads(udp.recv(1024))
-            require(observed == [source, ingress, packet], f"{label} {addr} UDP path")
+        udp_echo(addr, PORT, source, ingress)
     print(f"{label}: 3 TCP + 3 UDP replies, peer sources and UDP ingress verified, "
           f"tunnel={tunnel or 'none'}", flush=True)
 
@@ -356,6 +367,39 @@ def automatic_checks(worker, reader):
     cleared = expect_ready(reader, None, expected={DOMAIN: "pending", HEALTHY: "pending"})
     require(cleared["learned"] == 0 and cleared["routes"] == 0, "reset retained learned route")
     paths("learned route cleared")
+
+
+def game_check(profile):
+    """Reuse the TLS fixtures from --auto in a separate Game session."""
+    before = snapshot()
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        reader = Events(worker.stdout)
+        send(worker.stdin, {"op": "connect", "profile": profile, "game": True,
+                            "rules": rules(FIRST, SECOND), "apps": False})
+        expect_ready(reader, FIRST)
+        paths("game non-443 TCP and UDP")
+        for addr, host in zip(TARGETS, (DOMAIN, HEALTHY, UNLISTED)):
+            for protocol in ("tcp", "udp"):
+                for port in (443, PORT):
+                    use_wg = addr == FIRST and protocol == "tcp" and port == 443
+                    via = WG_IF if use_wg else CLIENT_IF
+                    route = json.loads(ip("-j", "-4", "route", "get", addr,
+                                          "ipproto", protocol, "dport", str(port)))[0]
+                    require(route["dev"] == via, f"Game route mismatch: {addr} {protocol}/{port}")
+            verify_tls(addr, host, WG_CLIENT if addr == FIRST else CLIENT_ADDR)
+            udp_echo(addr, 443, CLIENT_ADDR, SERVER_IF)
+        send(worker.stdin, {"op": "status"})
+        expect_ready(reader, FIRST, check_handshake=True)
+        send(worker.stdin, {"op": "disconnect"})
+        require(worker.wait(timeout=10) == 0, "Game disconnect failed")
+        require(snapshot() == before, "Game disconnect left network state behind")
+        paths("game cleanup")
+        print("PASS: Game mode, only selected TCP/443 tunneled, UDP/443 direct", flush=True)
+    finally:
+        terminate(worker)
+        worker.stdin.close()
+        worker.stdout.close()
 
 
 def session(profile, abrupt_eof, apps=False, domains=False, auto=False):
@@ -537,6 +581,8 @@ def main(domains, auto):
         paths("initial direct paths")
         session(profile, abrupt_eof=False, apps="--apps" in sys.argv, domains=domains, auto=auto)
         session(profile, abrupt_eof=True)
+        if auto:
+            game_check(profile)
         if "--desktop" in sys.argv:
             desktop_check(profile)
         remote.stdin.close()
