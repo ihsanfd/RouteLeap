@@ -2,6 +2,7 @@
 """Read-only merged projection of desktop preferences and acknowledged policy state."""
 import functools
 from .filters import Filters
+from .preferences import learned_plan
 
 
 @functools.lru_cache(maxsize=1)
@@ -37,7 +38,16 @@ def entries(panel):
         entry = states.get((path, match, mode), {})
         kind = t("App · name", "Uyg. · ad") if match == "name" else t("App · path", "Uyg. · yol")
         yield row(("app", path), path, mode, kind, bool(entry.get('count')), names.get(entry.get('state')))
-    for name in imported(c["custom"]):
+    direct_names = imported(c["custom"])
+    for path, action in learned_plan(c, direct_names):
+        entry = states.get((path, "path", "tunnel"), {}) if action == "tunnel" else {}
+        result = {"direct": t("Excluded", "İstisna"), "manual": t("Manual rule", "Elle eklenen kural"),
+                  "limit": t("Rule limit", "Kural sınırı")}.get(action, names.get(entry.get("state")))
+        if action == "tunnel" and (not c['app_mode'] or c['game']):
+            entry, result = {}, t("Routing off", "Yönlendirme kapalı")
+        yield row(("learned_app", path), path, "direct" if action == "direct" else "tunnel",
+                  t("Learned · path", "Öğrenilen · yol"), bool(entry.get("count")), result, learned=True)
+    for name in direct_names:
         state = states.get(("/" + name, "name", "direct"), {})
         yield row(("list", name), name, "direct", t("Filter list", "Filtre listesi"),
                   bool(state.get('count')), names.get(state.get('state')), readonly=True)

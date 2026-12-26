@@ -1,17 +1,17 @@
-# RouteLeap for Linux · Preview 3
+# RouteLeap for Linux · Preview 4
 
 Choose the sites and applications that use WireGuard. Unselected traffic normally stays on your existing connection. Shared destinations can affect routing. Built for **Ubuntu Desktop 24.04 x86-64**. English and Türkçe.
 
-[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.3/routeleap_0.1.0-preview.3_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.1.0-preview.3) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
+[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.4/routeleap_0.1.0-preview.4_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.1.0-preview.4) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
 
-![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.3/RouteLeap-Linux-en.png)
+![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.4/RouteLeap-Linux-en.png)
 
 ## Install or upgrade
 
 Disconnect and quit any previous instance. From the directory containing the downloaded package, run
 
 ```sh
-sudo apt install ./routeleap_0.1.0-preview.3_amd64.deb
+sudo apt install ./routeleap_0.1.0-preview.4_amd64.deb
 routeleap
 ```
 
@@ -27,6 +27,7 @@ Open the panel as your regular desktop user. You need a graphical Polkit agent. 
 - **Smart** checks the direct TLS path first. A route requires verified tunnel success on every observed address when direct checks fail. The optional background discovery feature observes eligible DNS answers and checks sites asynchronously. The first connection can take the original path. Retry the site after verification.
 - **Pause** by turning off automatic discovery. Previously saved names can be rechecked. **Forget** lets a site be learned again. **Always direct** adds an exclusion. **Clear learned routes** keeps manual rules, scopes, apps and filters. Only a limited set of recently saved names is checked immediately at startup.
 - **Applications** shows which matcher is available for a selected rule. It can distinguish executables even inside a shared cgroup. On a compatible kernel with BTF and libbpf, RouteLeap tags new IPv4 TCP/UDP sockets by executable, desktop user and network namespace. This includes the first new connection after policy activation. Reopen existing connections after changing rules. For a replaced executable, reselect it or reconnect. If socket tagging is unavailable, RouteLeap matches verified dedicated groups. Launch through RouteLeap to create one. Shared interpreters, sandboxed apps, pre-existing sockets, alternative mount paths and handoffs to other processes can still escape matching. Name-based matching requires separate confirmation and can cover unrelated installations with the same basename.
+- **Learn apps from two verified sites** is a separate opt-in. Enable site learning and app routing, then confirm the application option. A local unprivileged check uses /proc to associate your open TCP/443 sockets with two different learned sites on separate IPv4 addresses. It does not inspect message content. Active connections must overlap. Browsers, interpreters and ambiguous matches are skipped where identifiable. Address sharing can still produce errors. The panel stores up to 16 learned paths in its encrypted settings, with no socket or IP history. The resulting rule covers new TCP and UDP traffic to other sites too. Manual rules and direct exceptions take priority. Review or remove learned entries on **Routes**.
 - **Game mode** sends only TCP/443 on selected addresses into the tunnel. UDP including QUIC and voice uses the existing path. This turns off whole-app routing. No latency or compatibility guarantee.
 - **Ad and tracker controls** use small built-in domain lists. Optional UTF-8 .txt lists support up to 4 MiB and 100,000 entries. Examples include `block ads.shop.org`, `*.ads.shop.org`, `allow billing.shop.org` and `direct Game`. Direct app names are case-sensitive and count toward the 32-app limit. Edit filters while disconnected. A shared hostname cannot reliably distinguish a video from its ads.
 - **DNS over HTTPS** is off by default. When enabled, selected public Smart and Tunnel domains and permitted subdomains can send IPv4 queries to Cloudflare. A failure falls back to the system resolver, which may be unencrypted. Browser DNS, non-stub resolvers, caches, IPv6 and applications using direct IP addresses can bypass DNS features. Synthesized replies do not provide DNSSEC validation.
@@ -58,6 +59,8 @@ Ubuntu 24.04 x64 için yukarıdaki paketi indirin. Önceki sürüm açıksa bağ
 Uygulamaları bağlanmadan önce etkinleştirin. Çekirdek desteği ve libbpf varsa aynı işlem grubundaki uygulamalar yeni TCP ve UDP bağlantılarında ayrı tanınır. Bu destek yoksa yalnızca doğrulanabilen ayrı gruplar kullanılır. Eski bağlantıları yeniden açın. Program dosyası değiştiyse yeniden seçin veya tüneli yeniden başlatın. Ortak yorumlayıcılar, korumalı uygulamalar ve işlemi devralan başka programlar kapsam dışında kalabilir. Oyun modunda seçili IPv4 adresleri için yalnızca TCP 443 tünele gider. Ses ve QUIC dahil UDP normal yolda kalır. Ses kalitesi ve ping garantisi yoktur.
 
 DNS özellikleri systemd-resolved yerel IPv4 çözücüsünü gerektirir. Tarayıcının kendi DNS’i bunları atlayabilir. İsteğe bağlı HTTPS DNS seçilen sitelerin IPv4 sorgularını Cloudflare’a gönderir. Hata halinde sistem DNS’ine dönülür ve sorgular şifresiz gidebilir. Reklam filtresi yalnızca ayrı alan adlarını ayırabilir. IPv6 yönlendirilmez. Tünel durduğunda trafik engellenmez.
+
+**İki doğrulanmış siteden uygulama öğren** ayrı bir onayla açılır. Site öğrenme ve uygulama yönlendirme açık olmalıdır. Aynı uygulamanın iki ayrı öğrenilmiş siteye farklı IPv4 adresleri üzerinden eşzamanlı TCP 443 bağlantısı kurması aranır. Yalnızca kendi işlemleriniz yerel olarak eşleştirilir. Mesaj içerikleri okunmaz. En fazla 16 uygulama yolu şifreli ayarlarda tutulur. IP geçmişi saklanmaz. Kural uygulamanın diğer sitelere giden yeni TCP ve UDP bağlantılarını da kapsar. Ortak sunucular hatalı eşleşme yaratabilir. **Yollar** sekmesinden kuralı kaldırabilir veya uygulamayı doğrudan bağlantıda tutabilirsiniz.
 
 **Bağlantı Doktoru → Hizmeti dene** ile Discord’un herkese açık Gateway yanıtını veya Roblox ana sayfasını kontrol edebilirsiniz. Hizmet çıkış IP adresinizi görür. Oturum açılmaz, ses ve oyun sınanmaz. **Hatalı DNS yanıtında Cloudflare’ı dene** uygun seçili veya kayıtlı alan adlarını Cloudflare’a iletebilir. **Seçili sitelerde IPv4’ü tercih et** ancak geçerli bir genel IPv4 yanıtı görüldüğünde devreye girer. İki seçenek de kapalı başlar.
 

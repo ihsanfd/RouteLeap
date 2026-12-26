@@ -300,6 +300,12 @@ def _test_auto(routes, selected, other, destination, port, direct, address, chec
                 unrelated(direct, "rlpeer")
                 routes.exclude(set())
                 routes.set_rules([path])
+                first_mark = routes.sockets.rules[0].mark
+                routes.set_rules([path, dict(path, path=str(second))])
+                if routes.sockets.rules[0].mark != first_mark:
+                    raise AssertionError("Adding a second application changed the first socket policy")
+                unrelated(address, "rlwgpeer")
+                routes.set_rules([path])
                 print("PASS: socket identity, shared group, counters, exception and bypass", flush=True)
             expect(routes.refresh(), 1)
             one(address, "rlwgpeer")

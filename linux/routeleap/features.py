@@ -5,7 +5,7 @@ import time
 from .appwatch import validate_app_rules
 from .filters import Filters, protected, public_name
 from .discovery import Discovery, valid_scopes
-from . import doctor, resolver
+from . import doctor, resolver, autolearn
 
 
 class Features:
@@ -173,6 +173,8 @@ class Features:
 
     def status(self):
         return dict(dns=self.dns.status() if self.dns else {}, held=self.discovery.held,
+                    app_evidence=(autolearn.evidence(self.engine)
+                                  if self.net.app_started and self.discovery.enabled else []),
                     ipv6=self.monitor.has_ipv6 if self.monitor else None,
                     learning=self.discovery.enabled, checking=bool(self.job),
                     verified=self.verified if time.monotonic() < self.expires else None,

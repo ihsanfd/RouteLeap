@@ -29,7 +29,7 @@ install -Dm644 README.md "$dest/usr/share/doc/routeleap/README.md"
 install -Dm644 docs/parity.md "$dest/usr/share/doc/routeleap/docs/parity.md"
 cat >"$dest/DEBIAN/control" <<'EOF'
 Package: routeleap
-Version: 0.1.0~preview.3
+Version: 0.1.0~preview.4
 Architecture: amd64
 Section: net
 Priority: optional
@@ -42,5 +42,5 @@ Description: Selective WireGuard desktop client for Linux
  Manage IPv4 routes for selected sites and applications.
  Supports managed profiles, DNS filters and site checks on a Polkit desktop.
 EOF
-dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0-preview.3_amd64.deb
+dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.1.0-preview.4_amd64.deb
 (cd dist && sha256sum *.deb > SHA256SUMS)

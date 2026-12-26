@@ -10,13 +10,13 @@ from .discovery import valid_scopes
 from .filters import Filters, public_name, protected
 from .profile import parse_profile
 
-FLAGS = ("doh", "recover", "prefer_ipv4", "learning", "ads", "trackers", "check_tunnel",
+FLAGS = ("doh", "recover", "prefer_ipv4", "learning", "learn_apps", "ads", "trackers", "check_tunnel",
          "auto_check", "dark", "preview_updates")
 
 
 def defaults():
     return {**{k: k == "preview_updates" for k in FLAGS}, "last_check": 0,
-            "cached": [], "scopes": [], "custom": "", "app_choices": {},
+            "cached": [], "scopes": [], "custom": "", "app_choices": {}, "learned_apps": [],
             "slots": [None]*8, "active": -1}
 
 
@@ -43,27 +43,70 @@ def validate(d):
     if extra["active"] >= 0 and not extra["slots"][extra["active"]]:
         raise ValueError("Missing selected profile")
     valid_scopes(extra["scopes"], d["rules"])
-    Filters(extra["ads"], extra["trackers"], extra["custom"])
+    if len(Filters(extra["ads"], extra["trackers"], extra["custom"]).direct_apps) > 32:
+        raise ValueError("At most 32 direct application names")
     for path, choice in extra["app_choices"].items():
         if (path not in d["apps"] or not isinstance(choice, dict)
                 or set(choice) != {"match", "mode"} or choice["match"] not in ("path", "name")
                 or choice["mode"] not in ("direct", "tunnel")):
             raise ValueError("Invalid application selection")
+    validate_learned_apps(extra["learned_apps"], d["apps"])
     return extra
+
+
+def validate_learned_apps(paths, manual=()):
+    if type(paths) is not list or len(paths) > 16:
+        raise ValueError("At most 16 learned applications")
+    validate_app_rules([dict(path=p, mode="tunnel", match="path") for p in paths])
+    if any(p in manual or p.endswith(".desktop") for p in paths):
+        raise ValueError("Invalid learned executable")
+
+
+def _manual(data, direct_names):
+    rules = []
+    for app in data["apps"]:
+        selection = data["app_choices"].get(app, {"mode": "tunnel", "match": "path"})
+        if selection["match"] != "name" or os.path.basename(app) not in direct_names:
+            rules.append(dict(selection, path=app))
+    rules.extend(dict(mode="direct", match="name", path="/"+name) for name in sorted(direct_names))
+    return rules
+
+
+def learned_plan(data, direct_names):
+    """Project exact paths without displacing a manual or imported rule."""
+    if not data.get("learned_apps"):
+        return
+    yield from _project(data["learned_apps"], _manual(data, direct_names))
+
+
+def _project(paths, manual):
+    remaining = 32 - len(manual)
+    exact = {r["path"]: r["mode"] for r in manual if r["match"] == "path"}
+    names = {os.path.basename(r["path"]): r["mode"] for r in manual if r["match"] == "name"}
+    for path in paths:
+        overrides = (exact.get(path), names.get(os.path.basename(path)))
+        if "direct" in overrides:
+            yield path, "direct"
+        elif "tunnel" in overrides:
+            yield path, "manual"
+        elif remaining <= 0:
+            yield path, "limit"
+        else:
+            remaining -= 1
+            yield path, "tunnel"
 
 
 def app_rules(data, filters=None):
     if not data["app_mode"] or data["game"]:
         return []
-    rules = []
-    for app in data["apps"]:
-        selection = data["app_choices"].get(app, {"mode": "tunnel", "match": "path"})
-        rules.append(dict(selection, path=app))
-    policy = filters or Filters(custom=data["custom"])
-    for name in sorted(policy.direct_apps):
-        rules = [r for r in rules if not (r["match"] == "name" and os.path.basename(r["path"]) == name)]
-        rules.append(dict(mode="direct", match="name", path="/"+name))
-    return validate_app_rules(rules)
+    direct_names = (filters or Filters(custom=data["custom"])).direct_apps
+    rules = _manual(data, direct_names)
+    # Pausing discovery affects new decisions only.
+    paths = data.get("learned_apps", [])
+    validate_learned_apps(paths)
+    learned = [dict(mode="tunnel", match="path", path=path)
+               for path, action in _project(paths, rules) if action == "tunnel"]
+    return validate_app_rules(rules + learned)
 
 
 def options(data):

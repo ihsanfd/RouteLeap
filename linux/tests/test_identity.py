@@ -32,6 +32,16 @@ class SocketTests(unittest.TestCase):
         self.assertNotEqual(tags[0].mark, tags[1].mark)
         self.assertNotEqual(keys[0][0], keys[1][0])
 
+    def test_adding_an_application_keeps_unrelated_socket_marks(self):
+        key = mod._pack(99, 1000, 3, 10, "Game")
+        prior = {(key, ROW["path"], "tunnel"): 2**30}
+        other = dict(ROW, path="/opt/desktop/Other")
+        tags, _ = mod.plan(1000, [other, ROW], {0: (3, 11), 1: (3, 10)}, 99, prior)
+        self.assertEqual(tags[1].mark, 2**30)
+        self.assertNotEqual(tags[0].mark, 2**30)
+        tags, _ = mod.plan(1000, [dict(ROW, mode="direct")], {0: (3, 10)}, 99, prior)
+        self.assertNotEqual(tags[0].mark, 2**30)
+
     def test_no_hash_collisions_or_reserved_marks(self):
         with patch.object(mod.secrets, 'randbits', side_effect=[0, 0x524c01, 2**27, 2**27, 2**26]):
             tags, _ = mod.plan(1000, [ROW, dict(ROW, path="/opt/b/Game")],

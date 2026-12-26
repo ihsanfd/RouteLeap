@@ -21,6 +21,9 @@ class Controls:
         self.app_choice.setMinimumWidth(175)
         self.app_state = label()
         row(apps, self.app_choice, (self.app_state, 1))
+        self.learn_apps = W.QCheckBox()
+        self.learn_apps.clicked.connect(self.app_learning_changed)
+        row(apps, self.learn_apps, None)
         self.test_host = W.QLineEdit()
         self.test_host.setMaxLength(253)
         self.repair = button(self.repair_site, 'primary')
@@ -114,6 +117,7 @@ class Controls:
         for control, en, tr in (
             (self.manage_profiles, "Profiles · WARP", "Profiller · WARP"),
             (self.learn, "Discover sites automatically", "Siteleri otomatik keşfet"),
+            (self.learn_apps, "Learn apps from two verified sites", "İki doğrulanmış siteden uygulama öğren"),
             (self.scope, "Include subdomains", "Alt alanları da kapsa"),
             (self.repair, "Diagnose and repair", "Tanıla ve onar"),
             (self.cancel_check, "Cancel", "İptal"),
@@ -146,6 +150,9 @@ class Controls:
             "Oturum açıldığında seçili profili kullanır. Masaüstü yetkilendirmesi gerekebilir."))
         self.learn.setToolTip(t("Observe your local DNS responses and compare TLS paths in the background. Encrypted DNS can bypass discovery.",
                                 "Yerel DNS yanıtlarını izler ve TLS yollarını arka planda karşılaştırır. Şifreli DNS keşfi atlayabilir."))
+        self.learn_apps.setToolTip(t(
+            "Requires app routing and automatic site discovery. Pausing keeps saved routes. Manage them in Routes → Learned.",
+            "Uygulama yönlendirmesi ve otomatik site keşfi gerekir. Duraklatınca kayıtlı yollar korunur. Yollar → Öğrenilen bölümünden düzenleyin."))
         self.recover_dns.setToolTip(t(
             "Retry missing names and known block pages only for selected or saved sites. Full HTTPS DNS takes priority.",
             "Yalnızca seçili veya kayıtlı sitelerde bulunamayan adları ve bilinen engel sayfasını yeniden sorgular. HTTPS DNS önceliklidir."))
@@ -315,6 +322,34 @@ class Controls:
         else:
             self.learn.setChecked(not value)
 
+    def can_learn_apps(self):
+        return (self.config["learning"] and self.config["app_mode"] and not self.config["game"]
+                and (self.status["state"] == "offline" or
+                     self.status["state"] == "ready" and self.status.get("apps", False)))
+
+    def app_learning_changed(self, value):
+        if value:
+            prompt = self.t(
+                "RouteLeap will use /proc to match your processes to established TCP connections on port 443 "
+                "in this network namespace. It checks for two verified tunnel sites with separate IPv4 addresses. "
+                "Shared servers can cause false matches. No message contents are read.\n\n"
+                "It saves up to 16 executable paths locally in encrypted settings, without IP history. "
+                "New TCP and UDP connections for these applications will use the tunnel, including traffic to other sites. "
+                "Manual rules and exclusions take priority. Pausing keeps learned routes. Enable app learning?",
+                "RouteLeap bu ağ ad alanında /proc üzerinden size ait işlemleri 443 numaralı bağlantı noktasındaki "
+                "kurulu TCP bağlantılarıyla eşleştirir. Ayrı IPv4 adresleri olan iki doğrulanmış tünel sitesi arar. "
+                "Paylaşılan sunucular hatalı eşleşmeye yol açabilir. Mesaj içerikleri okunmaz.\n\n"
+                "En fazla 16 uygulamanın dosya yolu yerel şifreli ayarlara kaydedilir. IP geçmişi tutulmaz. "
+                "Bu uygulamaların başka siteler dahil yeni TCP ve UDP bağlantıları tüneli kullanır. "
+                "Elle eklenen kurallar ve istisnalar önceliklidir. Duraklatınca öğrenilen yollar korunur. Öğrenme açılsın mı?")
+            if (not self.can_learn_apps() or
+                    W.QMessageBox.question(self, self.learn_apps.text(), prompt, W.QMessageBox.Yes | W.QMessageBox.Cancel,
+                                           W.QMessageBox.Cancel) != W.QMessageBox.Yes or not self.can_learn_apps()):
+                self.tools_state()
+                return
+        if not self.save(learn_apps=value):
+            self.tools_state()
+
     def change_scope(self, active):
         index = self.rules.currentRow()
         if index < 0:
@@ -363,18 +398,26 @@ class Controls:
         if not self.save_apps(self.config["apps"], choices):
             self.tools_state()
 
-    def save_apps(self, apps, choices):
-        data = dict(self.config, apps=apps, app_choices=choices)
+    def sync_apps(self, rules=None):
+        if self.status["state"] == "ready" and self.status.get("apps"):
+            self.call(self.session.watch, preferences.app_rules(self.config) if rules is None else rules)
+
+    def save_apps(self, apps, choices, learned_apps=None):
+        prior = self.config["learned_apps"] if learned_apps is None else learned_apps
+        learned = [path for path in prior if path not in apps]
+        data = dict(self.config, apps=apps, app_choices=choices, learned_apps=learned)
         try:
+            if len(apps) > 32:
+                raise ValueError(self.t("At most 32 applications.", "En fazla 32 uygulama."))
+            preferences.validate_learned_apps(learned, apps)
             rules = preferences.app_rules(data)
         except ValueError as exc:
             self.log(str(exc), True)
             self.tools_state()
             return False
-        if not self.save(apps=apps, app_choices=choices):
+        if not self.save(apps=apps, app_choices=choices, learned_apps=learned):
             return False
-        if self.status.get('apps'):
-            self.call(self.session.watch, rules)
+        self.sync_apps(rules)
         return True
 
     def tools_state(self):
@@ -423,6 +466,9 @@ class Controls:
                            else t("Dedicated group", "Ayrı grup"))
                     self.app_state.setText(self.app_state.text() + " · " + how)
         self.learn.setEnabled(ready or offline)
+        self.learn_apps.setChecked(self.config["learn_apps"])
+        self.learn_apps.setEnabled(self.can_learn_apps() or
+                                   ((ready or offline) and self.config["learn_apps"]))
         sel = self.rules.currentRow()
         rule = self.config['rules'][sel] if self.rules.selectedItems() and 0 <= sel < len(self.config['rules']) else {}
         host = rule.get('target', '')
@@ -434,7 +480,8 @@ class Controls:
             widget.setEnabled(ready and not busy)
         self.list_label.setText(t("Custom list loaded", "Özel liste yüklendi") if self.config['custom'] else
                                 t("No custom list", "Özel liste yok"))
-        self.reset.setEnabled((ready or offline) and bool(self.status.get("learned") or self.config["cached"]))
+        self.reset.setEnabled((ready or offline) and bool(self.status.get("learned") or self.config["cached"]
+                                                         or self.config["learned_apps"]))
 
     def repair_site(self):
         from .gui import target_name
@@ -482,13 +529,21 @@ class Controls:
         enabled = bool(selected and not selected["readonly"]) and self.status['state'] in ('offline','ready')
         for widget in (self.learned_keep, self.learned_remove, self.learned_direct):
             widget.setEnabled(enabled)
+        if selected and selected["key"][0] == "learned_app" and selected["mode"] == "direct":
+            self.learned_keep.setEnabled(False)
 
     def retain(self, mode):
         selected = routes_ui.selected(self)
         if not selected or selected["readonly"]:
             return
         kind, name = selected["key"]
-        if kind == "app":
+        if kind == "learned_app":
+            if (name not in self.config["learned_apps"] or name in self.config["apps"] or
+                    (mode == "tunnel" and selected["mode"] == "direct")):
+                return
+            choices = {**self.config["app_choices"], name: dict(mode=mode, match="path")}
+            self.save_apps(self.config["apps"] + [name], choices)
+        elif kind == "app":
             self.apps.selectRow(self.config['apps'].index(name))
             by_name = self.config['app_choices'].get(name, {}).get("match") == "name"
             self.set_app_choice(int(mode == "direct") + 2 * by_name)
@@ -502,6 +557,10 @@ class Controls:
         if not selected or selected["readonly"]:
             return
         kind, host = selected["key"]
+        if kind == "learned_app":
+            self.save_apps(self.config["apps"], self.config["app_choices"],
+                           [p for p in self.config["learned_apps"] if p != host])
+            return
         if kind == "app":
             self.apps.selectRow(self.config["apps"].index(host))
             self.delete("apps")

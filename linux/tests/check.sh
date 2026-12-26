@@ -54,6 +54,9 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   }
 fi
 sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/dns_integration.py
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/association_integration.py
+fi
 crash=()
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   crash=(--crash)

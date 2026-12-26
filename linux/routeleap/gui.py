@@ -14,7 +14,7 @@ from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 from . import vault, preferences, profiles_ui, __version__
 
 from .controls import Controls
-from . import updates, update_ui
+from . import updates, update_ui, autolearn
 
 _VERSION_LABEL = 'Linux ' + __version__.replace('-preview.', ' Preview ')
 MODES = ('tunnel', 'direct', 'auto')
@@ -280,6 +280,7 @@ class Panel(Controls, W.QWidget):
             self.config = dict(**preferences.defaults(), _vault=None, profile='', rules=[], apps=[], app_mode=False, game=False,
                                language='tr' if C.QLocale.system().name().startswith('tr') else 'en')
         self.status = {'state': 'offline'}
+        self.app_learner = autolearn.Learner(self)
         self.cache_timer = C.QTimer(self)
         self.cache_timer.setSingleShot(True)
         self.cache_timer.timeout.connect(self.flush_cache)
@@ -550,6 +551,10 @@ class Panel(Controls, W.QWidget):
                 self.log(self.t('Could not save preferences. No changes applied.', 'Tercihler kaydedilemedi. Değişiklik uygulanmadı.'), True)
                 return False
         self.cache_timer.stop()
+        if {"apps", "app_choices", "learned_apps", "learning", "app_mode", "game", "custom",
+                "learn_apps", "rules", "cached", "scopes"}.intersection(change):
+            removed = set(self.config.get("learned_apps", [])) - set(new.get("learned_apps", []))
+            self.app_learner.clear(removed)
         self.config = new
         self.hint()
         self.render()
@@ -779,14 +784,19 @@ class Panel(Controls, W.QWidget):
 
     def reset_learning(self):
         value = max(int(self.status.get('learned', 0)), len(self.config['cached']))
+        value += len(self.config['learned_apps'])
         preserved = len(self.config["rules"]) + len(self.config["apps"]) + len(self.config["scopes"])
         answer = W.QMessageBox.question(self, self.reset.text(), self.t(
             f'Clear {value} learned routes? {preserved} site, application and subdomain entries will stay. Filters are preserved.',
             f'Öğrenilen {value} yol temizlensin mi? {preserved} site, uygulama ve alt alan kaydı ile filtreler korunur.'),
             W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
         if answer == W.QMessageBox.Yes and self.status['state'] in ('ready','offline'):
-            if self.config['cached'] and not self.save(cached=[]):
+            had_apps = bool(self.config['learned_apps'])
+            self.app_learner.clear()
+            if (self.config['cached'] or had_apps) and not self.save(cached=[], learned_apps=[]):
                 return
+            if had_apps:
+                self.sync_apps()
             if self.status['state'] == 'ready' and self.call(self.session.reset):
                 auto = {r['target'] for r in self.config['rules'] if r['mode'] == 'auto'}
                 pending = [item for item in self.status.get('items', [])
@@ -898,6 +908,7 @@ class Panel(Controls, W.QWidget):
                 if event['state'] == 'offline' and self.cache_timer.isActive():
                     self.flush_cache()
                 self.render()
+                self.app_learner.tick()
             elif event.get('event') == 'report':
                 self.report(event)
             elif event.get('event') in ('error', 'info'):
@@ -956,6 +967,7 @@ class Panel(Controls, W.QWidget):
             return
         if not self.closed:
             self.closed = True
+            self.app_learner.clear()
             self.toggle_shortcut(False)
             if self.cache_timer.isActive():
                 self.flush_cache()

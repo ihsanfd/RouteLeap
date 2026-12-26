@@ -118,10 +118,11 @@ def _attach(path, entries):
         lib.bpf_object__close(obj)
 
 
-def plan(uid, rules, ids, cookie):
+def plan(uid, rules, ids, cookie, previous=None):
     by_name = {os.path.basename(row["path"]): i for i, row in enumerate(rules)
                if row["match"] == "name"}
-    marks, entries, used = {}, [], set()
+    previous = previous or {}
+    marks, entries, used = {}, [], set(previous.values())
     for i, (dev, ino) in ids.items():
         row = rules[i]
         name = os.path.basename(row["path"])
@@ -130,12 +131,17 @@ def plan(uid, rules, ids, cookie):
         # broader direct exclusion with a more specific positive route.
         if ino and wide is not None and rules[wide]["mode"] == "direct" and row["mode"] != "direct":
             continue
-        tag = secrets.randbits(32)
-        while tag < 0x01000000 or tag in used:
+        key = _pack(cookie, uid, dev, ino, name)
+        # A learned application can join a live session. Keep other selected
+        # sockets valid only when the exact identity and policy are unchanged.
+        tag = previous.get((key, row["path"], row["mode"]))
+        if tag is None:
             tag = secrets.randbits(32)
+            while tag < 0x01000000 or tag in used:
+                tag = secrets.randbits(32)
         used.add(tag)
         marks[i] = SocketRule(tag, dev, ino)
-        entries.append((_pack(cookie, uid, dev, ino, name), tag))
+        entries.append((key, tag))
     return marks, entries
 
 
@@ -143,20 +149,27 @@ class SocketIdentity:
     def __init__(self):
         self.fd = None
         self.rules = {}
+        self.previous = {}
 
     def start(self, uid, group, rules):
-        self.close()
         if not rules or not _OBJECT.is_file():
+            self.close()
             return
         try:
             ids = _identities(uid, rules)
             if not ids:
+                self.close()
                 return
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 cookie = int.from_bytes(sock.getsockopt(socket.SOL_SOCKET,
                                         getattr(socket, "SO_NETNS_COOKIE", 71), 8), "little")
-            marks, entries = plan(uid, rules, ids, cookie)
-            self.fd = _attach(group, entries)
+            marks, entries = plan(uid, rules, ids, cookie, self.previous)
+            previous = {(key, rules[i]["path"], rules[i]["mode"]): mark
+                        for i, (key, mark) in zip(marks, entries)}
+            if previous != self.previous:
+                self.close()
+                self.fd = _attach(group, entries)
+                self.previous = previous
             self.rules = marks
         except (OSError, ValueError, AttributeError, OverflowError, KeyError,
                 struct.error, subprocess.SubprocessError):
@@ -165,6 +178,7 @@ class SocketIdentity:
 
     def close(self):
         self.rules = {}
+        self.previous = {}
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
