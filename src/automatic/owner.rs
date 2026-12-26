@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Conservative, transient ownership snapshots. An inconclusive lookup permits no change.
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    mem::size_of,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, WAIT_TIMEOUT},
+    NetworkManagement::IpHelper::{
+        GetCurrentThreadCompartmentId, GetDefaultCompartmentId, GetExtendedTcpTable,
+        GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS, UDP_TABLE_OWNER_PID,
+    },
+    Networking::WinSock::{AF_INET, AF_INET6},
+    Security::{
+        GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenElevation,
+        TokenSessionId, TokenStatistics,
+    },
+    Storage::FileSystem::SYNCHRONIZE,
+    System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    },
+};
+
+use super::{
+    packet::Tuple,
+    snapshot::{rows, unique},
+};
+
+const MAX_TABLE: usize = 1024 * 1024;
+thread_local! {
+    static SCRATCH: RefCell<Vec<u32>> = RefCell::new(vec![0; 1024]);
+}
+
+fn port(raw: u32) -> u16 {
+    u16::from_be(raw as u16)
+}
+
+// These four MIB owner records contain only plain integers/byte arrays.
+// Bound each row by the returned byte count before reading the C layout.
+macro_rules! mib {
+    ($kind:ty, $data:expr, $bytes:expr) => {
+        rows($data, $bytes, size_of::<$kind>())?
+            .map(|words| unsafe { words.as_ptr().cast::<$kind>().read_unaligned() })
+    };
+}
+
+fn table<R>(udp: bool, family: u16, parse: impl FnOnce(&[u32], usize) -> Option<R>) -> Option<R> {
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.try_borrow_mut().ok()?;
+        for _ in 0..3 {
+            let mut size = (scratch.len() * 4) as u32;
+            let result = unsafe {
+                if udp {
+                    GetExtendedUdpTable(
+                        scratch.as_mut_ptr().cast::<c_void>(),
+                        &mut size,
+                        0,
+                        family as u32,
+                        UDP_TABLE_OWNER_PID,
+                        0,
+                    )
+                } else {
+                    GetExtendedTcpTable(
+                        scratch.as_mut_ptr().cast::<c_void>(),
+                        &mut size,
+                        0,
+                        family as u32,
+                        TCP_TABLE_OWNER_PID_CONNECTIONS,
+                        0,
+                    )
+                }
+            };
+            match result {
+                0 => return parse(&scratch, size as usize),
+                ERROR_INSUFFICIENT_BUFFER
+                    if (size as usize) <= MAX_TABLE && size as usize > scratch.len() * 4 =>
+                {
+                    scratch.resize((size as usize).div_ceil(4), 0);
+                }
+                _ => return None,
+            }
+        }
+        None
+    })
+}
+
+fn tcp(tuple: Tuple) -> Option<u32> {
+    let mut found = None;
+    match (tuple.local, tuple.remote) {
+        (SocketAddr::V4(local), SocketAddr::V4(remote)) => {
+            table(false, AF_INET, |data, bytes| {
+                for row in mib!(MIB_TCPROW_OWNER_PID, data, bytes) {
+                    if row.dwLocalAddr.to_ne_bytes() == local.ip().octets()
+                        && row.dwRemoteAddr.to_ne_bytes() == remote.ip().octets()
+                        && port(row.dwLocalPort) == local.port()
+                        && port(row.dwRemotePort) == remote.port()
+                    {
+                        unique(&mut found, row.dwOwningPid)?;
+                    }
+                }
+                Some(())
+            })?;
+        }
+        (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
+            table(false, AF_INET6, |data, bytes| {
+                for row in mib!(MIB_TCP6ROW_OWNER_PID, data, bytes) {
+                    if row.ucLocalAddr == local.ip().octets()
+                        && row.ucRemoteAddr == remote.ip().octets()
+                        && row.dwLocalScopeId == local.scope_id()
+                        && row.dwRemoteScopeId == remote.scope_id()
+                        && port(row.dwLocalPort) == local.port()
+                        && port(row.dwRemotePort) == remote.port()
+                    {
+                        unique(&mut found, row.dwOwningPid)?;
+                    }
+                }
+                Some(())
+            })?;
+        }
+        _ => return None,
+    }
+    found
+}
+
+fn udp(tuple: Tuple) -> Option<u32> {
+    // Require a single binding at this port across both families, including
+    // wildcards and mapped addresses. This deliberately rejects safe cases
+    // rather than guessing whether a v6 socket is dual stack or shared.
+    let mut found = None;
+    let mut matches = false;
+    table(true, AF_INET, |data, bytes| {
+        for row in mib!(MIB_UDPROW_OWNER_PID, data, bytes) {
+            if port(row.dwLocalPort) == tuple.local.port() {
+                unique(&mut found, row.dwOwningPid)?;
+                let addr = std::net::Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                matches = match tuple.local.ip() {
+                    IpAddr::V4(ip) => addr.is_unspecified() || addr == ip,
+                    IpAddr::V6(ip) => ip
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| addr.is_unspecified() || addr == v4),
+                };
+            }
+        }
+        Some(())
+    })?;
+    table(true, AF_INET6, |data, bytes| {
+        for row in mib!(MIB_UDP6ROW_OWNER_PID, data, bytes) {
+            if port(row.dwLocalPort) == tuple.local.port() {
+                unique(&mut found, row.dwOwningPid)?;
+                let addr = Ipv6Addr::from(row.ucLocalAddr);
+                matches = match tuple.local {
+                    // A v6 wildcard may be IPV6_V6ONLY; the table does not
+                    // reveal that socket option, so it cannot prove ownership.
+                    SocketAddr::V4(local) => addr.to_ipv4_mapped() == Some(*local.ip()),
+                    SocketAddr::V6(local) => {
+                        (addr.is_unspecified() || addr == *local.ip())
+                            && (row.dwLocalScopeId == 0 || row.dwLocalScopeId == local.scope_id())
+                    }
+                };
+            }
+        }
+        Some(())
+    })?;
+    if matches { found } else { None }
+}
+
+fn owner(tuple: Tuple) -> Option<u32> {
+    match tuple.protocol {
+        6 => tcp(tuple),
+        17 => udp(tuple),
+        _ => None,
+    }
+}
+
+type Logon = (u32, i32);
+static PANEL_LOGON: std::sync::OnceLock<Logon> = std::sync::OnceLock::new();
+
+// A packet worker serves a single controller session. Preferences can only
+// narrow routing and are immutable once received.
+#[cfg(feature = "dev-live")]
+static ROUTING: std::sync::OnceLock<super::bridge::Routing> = std::sync::OnceLock::new();
+
+#[cfg(feature = "dev-live")]
+pub(super) fn set_routing(rules: super::bridge::Routing) -> std::io::Result<()> {
+    ROUTING.set(rules).map_err(|_| std::io::ErrorKind::AlreadyExists.into())
+}
+
+#[cfg(feature = "dev-live")]
+pub(super) fn exceptions_enabled() -> bool {
+    ROUTING.get().is_some_and(|r| !r.direct.is_empty())
+        || EXCEPTIONS.with_borrow(|exceptions| !exceptions.is_empty())
+}
+
+fn token(process: HANDLE) -> Option<OwnedHandle> {
+    let mut raw = std::ptr::null_mut();
+    unsafe {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut raw) == 0 {
+            return None;
+        }
+        Some(OwnedHandle::from_raw_handle(raw))
+    }
+}
+
+// Only fixed-size plain Win32 token information structures are used here.
+fn information<T: Default>(token: &OwnedHandle, class: i32) -> Option<T> {
+    let mut value = T::default();
+    let mut returned = 0;
+    let size = size_of::<T>() as u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            (&raw mut value).cast(),
+            size,
+            &mut returned,
+        )
+    };
+    (ok != 0 && returned == size).then_some(value)
+}
+
+fn authentication(token: &OwnedHandle) -> Option<Logon> {
+    let id = information::<TOKEN_STATISTICS>(token, TokenStatistics)?.AuthenticationId;
+    Some((id.LowPart, id.HighPart))
+}
+
+pub(super) fn service_identity() -> bool {
+    use windows_sys::Win32::Security::{IsWellKnownSid, TOKEN_USER, TokenUser, WinLocalSystemSid};
+    let Some(current) = token(unsafe { GetCurrentProcess() }) else { return false };
+    if information::<u32>(&current, TokenSessionId) != Some(0) {
+        return false;
+    }
+    // TOKEN_USER and the SID share the returned, pointer-aligned buffer.
+    let mut user = [0usize; 32];
+    let mut size = 0;
+    unsafe {
+        GetTokenInformation(current.as_raw_handle(), TokenUser, user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32, &mut size) != 0
+            && size as usize >= size_of::<TOKEN_USER>()
+            && IsWellKnownSid((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, WinLocalSystemSid) != 0
+    }
+}
+
+pub(super) fn standard_panel() -> Option<u32> {
+    interactive_session(unsafe { GetCurrentProcess() })
+}
+
+fn interactive(session: u32, elevated: u32) -> Option<u32> {
+    (session != 0 && elevated == 0).then_some(session)
+}
+
+
+pub(super) fn interactive_session(process: HANDLE) -> Option<u32> {
+    let panel = token(process)?;
+    let session = information::<u32>(&panel, TokenSessionId)?;
+    interactive(session, information::<u32>(&panel, TokenElevation)?)
+}
+
+// The worker runs in Session 0. Use the broker-authenticated panel logon,
+// never SYSTEM or the administrator who approved setup.
+pub(super) fn bind_panel(process: HANDLE) -> Option<()> {
+    interactive_session(process)?;
+    PANEL_LOGON.set(authentication(&token(process)?)?).ok()
+}
+
+pub(super) fn creation(process: HANDLE) -> Option<u64> {
+    unsafe {
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+        let value = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        (value != 0).then_some(value)
+    }
+}
+
+// The authenticated controller holds curl at stdin until this check completes.
+pub(super) fn probe(pid: u32) -> Option<(u32, u64)> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::{
+        System::Threading::QueryFullProcessImageNameW, UI::Shell::FOLDERID_System,
+    };
+    let expected = crate::paths::folder(&FOLDERID_System)
+        .ok()?
+        .join("curl.exe");
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    let _process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut image = [0u16; 1024];
+    let mut len = image.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(raw, 0, image.as_mut_ptr(), &mut len) } == 0
+        || !OsString::from_wide(&image[..len as usize]).eq_ignore_ascii_case(expected.as_os_str())
+        || authentication(&token(raw)?)? != *PANEL_LOGON.get()?
+        || unsafe { WaitForSingleObject(raw, 0) } != WAIT_TIMEOUT
+    {
+        return None;
+    }
+    Some((pid, creation(raw)?))
+}
+
+// Retain only handles to already authenticated processes. An executable path
+// identifies a group while it is running, never a future occupant of that path.
+#[cfg(feature = "dev-live")]
+struct Member {
+    path: u64,
+    pid: u32,
+    started: u64,
+    id: u64,
+    name: String,
+    digest: Option<[u8; 32]>,
+    process: OwnedHandle,
+}
+
+#[cfg(feature = "dev-live")]
+impl Member {
+    fn alive(&self) -> bool {
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+}
+
+#[cfg(feature = "dev-live")]
+thread_local! {
+    // Evidence and flow admission run on the same serial packet loop.
+    static MEMBERS: RefCell<Vec<Member>> = const { RefCell::new(Vec::new()) };
+    static NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static EXCEPTIONS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static MANUAL: RefCell<std::collections::HashSet<[u8; 32]>> = RefCell::new(std::collections::HashSet::new());
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn manual_app(hash: [u8; 32], enabled: bool) {
+    MANUAL.with_borrow_mut(|apps| {
+        if enabled { apps.insert(hash); } else { apps.remove(&hash); }
+    });
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn manual_selected(app: u64) -> bool {
+    MEMBERS.with_borrow(|members| members.iter().any(|m| {
+        m.id == app && m.alive() && m.digest.is_some_and(|hash|
+            MANUAL.with_borrow(|apps| apps.contains(&hash)))
+    }))
+}
+
+#[cfg(feature = "dev-live")]
+pub(crate) fn app_label(app: u64) -> Option<String> {
+    MEMBERS.with_borrow(|members| {
+        members.iter().find(|member| member.id == app && member.alive())
+            .map(|member| member.name.clone())
+    })
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn prune_apps(associations: &mut Vec<(u64, super::bridge::SlotMask)>) {
+    MEMBERS.with_borrow_mut(|members| {
+        members.retain(Member::alive);
+        associations.retain(|(id, _)| members.iter().any(|m| m.id == *id));
+    });
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn app_exception(name: String, blocked: bool) -> Vec<u64> {
+    EXCEPTIONS.with_borrow_mut(|exceptions| {
+        if blocked { exceptions.insert(name.clone()); } else { exceptions.remove(&name); }
+    });
+    if !blocked { return Vec::new(); }
+    MEMBERS.with_borrow_mut(|members| {
+        let ids = members.iter().filter(|m| m.name == name).map(|m| m.id).collect();
+        members.retain(|m| m.name != name);
+        ids
+    })
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn application(identity: (u32, u64, u32)) -> Option<u64> {
+    use std::{
+        ffi::OsString,
+        hash::BuildHasher,
+        os::windows::ffi::OsStringExt,
+    };
+    use windows_sys::Win32::{
+        System::Threading::QueryFullProcessImageNameW, UI::Shell::FOLDERID_Windows,
+    };
+
+    static HASHER: std::sync::LazyLock<std::collections::hash_map::RandomState> =
+        std::sync::LazyLock::new(Default::default);
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            0,
+            identity.0,
+        )
+    };
+    if raw.is_null() {
+        return None;
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let handle = process.as_raw_handle();
+    let image = || {
+        let mut buffer = [0u16; 32768];
+        let mut len = buffer.len() as u32;
+        (unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) } != 0)
+            .then(|| OsString::from_wide(&buffer[..len as usize]))
+    };
+    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT
+        || creation(handle) != Some(identity.1)
+        || authentication(&token(handle)?)? != *PANEL_LOGON.get()?
+        || unsafe { GetCurrentThreadCompartmentId() } != identity.2
+    {
+        return None;
+    }
+    let path = image()?;
+    let pathbuf = std::path::Path::new(&path);
+    if !pathbuf.is_absolute() {
+        return None;
+    }
+    let name = pathbuf.file_name()?.to_string_lossy().to_lowercase();
+    let routing = ROUTING.get();
+    if routing.is_some_and(|rules| rules.direct.contains(&name))
+        || EXCEPTIONS.with_borrow(|exceptions| exceptions.contains(&name)) {
+        return None;
+    }
+    let windows = crate::paths::folder(&FOLDERID_Windows).ok()?;
+    let normalized = path.to_string_lossy().to_lowercase();
+    let system = windows.as_os_str().to_string_lossy().to_lowercase();
+    let system_image = normalized == system
+        || normalized
+            .strip_prefix(&system)
+            .is_some_and(|rest| rest.starts_with('\\'));
+    let excluded = system_image
+        || matches!(
+            name.as_str(),
+            "chrome.exe"
+                | "msedge.exe"
+                | "firefox.exe"
+                | "brave.exe"
+                | "opera.exe"
+                | "vivaldi.exe"
+                | "iexplore.exe"
+                | "msedgewebview2.exe"
+                | "webviewhost.exe"
+                | "webview2.exe"
+                | "curl.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "cmd.exe"
+                | "wscript.exe"
+                | "cscript.exe"
+        );
+    if image()?.ne(&path)
+        || authentication(&token(handle)?)? != *PANEL_LOGON.get()?
+        || creation(handle) != Some(identity.1)
+        || unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT
+        || unsafe { GetCurrentThreadCompartmentId() } != identity.2
+    {
+        return None;
+    }
+    let digest = crate::routing::app_identity(pathbuf).ok()
+        .filter(|(canonical_name, _)| canonical_name == &name)
+        .map(|(_, hash)| hash);
+    let selected = digest.is_some_and(|hash| MANUAL.with_borrow(|apps| apps.contains(&hash)));
+    if system_image || (!selected && (excluded || routing.is_some_and(|rules| rules.game))) {
+        return Some(0);
+    }
+    let path = HASHER.hash_one(&normalized);
+    MEMBERS.with_borrow_mut(|members| {
+        if let Some(m) = members.iter().find(|m| {
+            m.pid == identity.0 && m.started == identity.1 && m.path == path
+        }) {
+            return Some(m.id);
+        }
+        members.retain(Member::alive);
+        if members.len() >= super::bridge::SLOTS {
+            return Some(0);
+        }
+        let id = members.iter().find(|m| m.path == path).map(|m| m.id)
+            .unwrap_or_else(|| {
+                let generation = NEXT_ID.get();
+                NEXT_ID.set(generation.wrapping_add(1).max(1));
+                HASHER.hash_one((path, generation)).max(1)
+            });
+        members.push(Member { path, pid: identity.0, started: identity.1, id, name, digest, process });
+        Some(id)
+    })
+}
+
+#[cfg(feature = "dev-live")]
+pub(super) fn discord(identity: (u32, u64, u32)) -> bool {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::{
+        System::Threading::QueryFullProcessImageNameW, UI::Shell::FOLDERID_LocalAppData,
+    };
+
+    let Some(root) = crate::paths::folder(&FOLDERID_LocalAppData)
+        .ok()
+        .map(|p| p.join("Discord"))
+    else {
+        return false;
+    };
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            0,
+            identity.0,
+        )
+    };
+    if raw.is_null() {
+        return false;
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let handle = process.as_raw_handle();
+    let mut image = [0u16; 32768];
+    let mut len = image.len() as u32;
+    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT
+        || creation(handle) != Some(identity.1)
+        || unsafe { QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut len) } == 0
+    {
+        return false;
+    }
+    let image = std::path::PathBuf::from(OsString::from_wide(&image[..len as usize]));
+    let Some(parent) = image.parent() else {
+        return false;
+    };
+    let Some(name) = image.file_name() else {
+        return false;
+    };
+    let direct = parent.as_os_str().eq_ignore_ascii_case(root.as_os_str())
+        && name.eq_ignore_ascii_case("Update.exe");
+    let versioned = parent
+        .parent()
+        .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+        && parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| {
+                s.get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("app-"))
+                    && s[4..]
+                        .split('.')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            })
+        && name.eq_ignore_ascii_case("Discord.exe");
+    (direct || versioned)
+        && token(handle).and_then(|t| authentication(&t)) == PANEL_LOGON.get().copied()
+        && PANEL_LOGON.get().is_some()
+        && creation(handle) == Some(identity.1)
+        && unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT
+}
+
+pub(super) fn identify(tuple: Tuple) -> Option<(u32, u64, u32)> {
+    unsafe {
+        // IP Helper owner rows do not carry compartment IDs. Restrict to the
+        // ordinary default compartment rather than asserting an unknown one.
+        let compartment = GetCurrentThreadCompartmentId();
+        if compartment == 0 || compartment != GetDefaultCompartmentId() {
+            return None;
+        }
+        let pid = owner(tuple)?;
+        if pid <= 4 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        if raw.is_null() {
+            return None;
+        }
+        let process = OwnedHandle::from_raw_handle(raw);
+        let handle = process.as_raw_handle();
+        if WaitForSingleObject(handle, 0) != WAIT_TIMEOUT {
+            return None;
+        }
+        let started = creation(handle)?;
+        if authentication(&token(handle)?)? != *PANEL_LOGON.get()? {
+            return None;
+        }
+        // Hold the original process open and require a second consistent table
+        // snapshot while it is still alive, preventing PID reuse across lookup.
+        if owner(tuple)? != pid
+            || creation(handle)? != started
+            || WaitForSingleObject(handle, 0) != WAIT_TIMEOUT
+            || GetCurrentThreadCompartmentId() != compartment
+        {
+            return None;
+        }
+        Some((pid, started, compartment))
+    }
+}

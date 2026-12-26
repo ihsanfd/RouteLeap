@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The privileged service admits at most one interactive packet session.
+#[cfg(windows)]
+mod service;
+#[cfg(all(windows, feature = "dev-live"))]
+pub(crate) mod bridge;
+#[cfg(all(windows, feature = "dev-live"))]
+mod nrpt;
+#[cfg(windows)]
+mod divert;
+#[cfg(any(windows, test))]
+mod driver_evidence;
+#[cfg(windows)]
+mod owner;
+mod packet;
+#[cfg(any(windows, test))]
+mod safety;
+mod select;
+mod snapshot;
+pub mod split;
+#[cfg(windows)]
+mod supervisor;
+#[cfg(windows)]
+mod watchdog;
+use std::io;
+#[cfg(windows)]
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+#[cfg(any(windows, test))]
+mod approval;
+#[cfg(windows)]
+mod launch;
+
+pub const DIAGNOSTIC_HOSTS: [&str; 4] = [
+    "updates.discord.com",
+    "discord.com",
+    "gateway.discord.gg",
+    "pastebin.com",
+];
+
+/// The resolver transport and the packet filters must agree on these endpoints.
+pub const DOH_V4: [std::net::Ipv4Addr; 2] = [
+    std::net::Ipv4Addr::new(1, 1, 1, 1),
+    std::net::Ipv4Addr::new(1, 0, 0, 1),
+];
+
+/// OONI blocking-fingerprints ooni.tr_6: exact match, not a whole ISP range.
+/// Resolver disagreement alone is not a block-page fingerprint.
+pub fn known_block_page(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical() == std::net::IpAddr::from([195, 175, 254, 2])
+}
+
+/// Request a cooperative drain. A successful signal alone is not proof of cleanup.
+#[cfg(all(windows, feature = "desktop"))]
+pub fn emergency_stop() -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, watchdog::STOP_EVENT);
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = OwnedHandle::from_raw_handle(event);
+        if SetEvent(event.as_raw_handle()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn standard_user() -> bool {
+    owner::standard_panel().is_some()
+}
+
+#[cfg(all(windows, feature = "desktop"))]
+pub fn resume_event() -> io::Result<OwnedHandle> {
+    service::resume_event()
+}
+
+#[cfg(all(windows, feature = "desktop"))]
+pub fn repair_dns() -> io::Result<()> {
+    launch::repair_dns()
+}
+
+#[cfg(windows)]
+pub fn packet_entry() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    service::restrict_loader()?;
+    if !owner::service_identity() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    match (args.next(), args.next(), args.next(), args.next()) {
+        (None, None, None, None) => service::dispatch(),
+        (Some(role), None, None, None) if role == "packet-watchdog" => watchdog::watchdog(),
+        (Some(role), Some(id), Some(pid), None) if role == "session" => {
+            let id = approval::channel_id(id.to_str().ok_or(io::ErrorKind::InvalidInput)?)?;
+            let pid = pid.to_str().and_then(|p| p.parse::<u32>().ok())
+                .filter(|p| *p > 4).ok_or(io::ErrorKind::InvalidInput)?;
+            supervisor::worker(id, pid)
+        }
+        _ => Err(io::ErrorKind::InvalidInput.into()),
+    }
+}
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+    Storage::FileSystem::{CreateFileW, OPEN_EXISTING},
+};
+
+#[cfg(windows)]
+fn exclusive() -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError},
+        System::Threading::CreateMutexW,
+    };
+    unsafe {
+        SetLastError(0);
+        let handle = CreateMutexW(
+            std::ptr::null(),
+            0,
+            windows_sys::w!(r"Global\RouteLeap.Automatic"),
+        );
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let guard = OwnedHandle::from_raw_handle(handle);
+        if exists {
+            Err(io::ErrorKind::AlreadyExists.into())
+        } else {
+            Ok(guard)
+        }
+    }
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Stats {
+    #[cfg(all(windows, feature = "dev-live"))]
+    pub(crate) bridge: Option<bridge::Counts>,
+    #[cfg(all(windows, feature = "dev-live"))]
+    pub(crate) feedback: Option<bridge::Feedback>,
+    pub resets: usize,
+    pub retries: usize,
+    pub pending: usize,
+    pub udp: usize,
+    pub retired: usize,
+    pub discovery: [u32; 3],
+    /// Matched direct DNS A responses and the subset with a block fingerprint.
+    pub dns: [u32; 2],
+    /// Receive completions, fully submitted two- and three-segment batches.
+    pub packets: [u32; 3],
+    /// First matched SYN-ACK and pre-reply RST hop bytes, never an attribution.
+    pub reset_hops: Option<[u8; 2]>,
+}
+
+const WORKER_VERSION: u32 = 0x524c_0007;
+const HOPS: usize = 14 * size_of::<u32>();
+type WorkerFrame = [u8; HOPS + 2];
+
+fn worker_frame(
+    stats: [u32; 5],
+    discovery: [u32; 3],
+    dns: [u32; 2],
+    packets: [u32; 3],
+    hops: Option<[u8; 2]>,
+) -> WorkerFrame {
+    let mut frame = [0; size_of::<WorkerFrame>()];
+    for (chunk, value) in frame.as_chunks_mut::<4>().0.iter_mut().zip(
+        std::iter::once(WORKER_VERSION)
+            .chain(stats)
+            .chain(discovery)
+            .chain(dns)
+            .chain(packets),
+    ) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    if let Some(pair) = hops {
+        frame[HOPS..].copy_from_slice(&pair);
+    }
+    frame
+}
+
+fn worker_stats(frame: WorkerFrame) -> io::Result<Stats> {
+    let [
+        version,
+        resets,
+        retries,
+        pending,
+        udp,
+        retired,
+        requests,
+        replies,
+        adjusted,
+        matched,
+        blocked,
+        received,
+        two,
+        three,
+    ] = std::array::from_fn(|i| u32::from_le_bytes(frame[4 * i..4 * i + 4].try_into().unwrap()));
+    if version != WORKER_VERSION
+        || pending > 128
+        || replies > requests
+        || adjusted > requests
+        || blocked > matched
+        || two.saturating_add(three) > received
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let reset_hops = match [frame[HOPS], frame[HOPS + 1]] {
+        [0, 0] => None,
+        [0, _] | [_, 0] => return Err(io::ErrorKind::InvalidData.into()),
+        pair => Some(pair),
+    };
+    Ok(Stats {
+        resets: resets as usize,
+        retries: retries as usize,
+        pending: pending as usize,
+        udp: udp as usize,
+        retired: retired as usize,
+        discovery: [requests, replies, adjusted],
+        dns: [matched, blocked],
+        packets: [received, two, three],
+        reset_hops,
+        #[cfg(feature = "dev-live")]
+        bridge: None,
+        #[cfg(feature = "dev-live")]
+        feedback: None,
+    })
+}
+
+
+// Do not run concurrently with a still-loaded driver from an older installation.
+fn require_no_legacy_device() -> io::Result<()> {
+    let handle = unsafe {
+        CreateFileW(
+            windows_sys::w!(r"\\.\Global\RouteLeapStream"),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    if handle != INVALID_HANDLE_VALUE {
+        drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}

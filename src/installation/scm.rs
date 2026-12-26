@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Elevated setup only. Keep the same SCM object open across an upgrade. Never
+//! target a service by display name, enumerate drivers, or terminate processes.
+use crate::paths::{invalid, wide};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    time::{Duration, Instant},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::{
+            ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+            ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, LocalFree, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{CreateDirectoryW, SYNCHRONIZE},
+        System::{
+            Services::*,
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                WaitForSingleObject,
+            },
+        },
+        UI::WindowsAndMessaging::{
+            FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_COMMAND,
+        },
+    },
+    core::w,
+};
+
+const NAME: *const u16 = w!("RouteLeapService");
+const TIMEOUT: Duration = Duration::from_secs(45);
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+struct Security(SECURITY_ATTRIBUTES);
+impl Security {
+    fn new(sddl: *const u16) -> io::Result<Self> {
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            ..Default::default()
+        };
+        check(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                SDDL_REVISION_1,
+                &mut attributes.lpSecurityDescriptor,
+                null_mut(),
+            )
+        })?;
+        Ok(Self(attributes))
+    }
+}
+impl Drop for Security {
+    fn drop(&mut self) {
+        unsafe {
+            LocalFree(self.0.lpSecurityDescriptor);
+        }
+    }
+}
+
+pub(super) fn create_stage(path: &Path) -> io::Result<()> {
+    // Apply before the first file exists. The protected inheritable ACL travels
+    // with the directory on the same-volume rename into the service image path.
+    let security = Security::new(w!(
+        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)"
+    ))?;
+    check(unsafe { CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &security.0) })
+}
+
+fn process(pid: u32, expected: &Path) -> io::Result<OwnedHandle> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    check(unsafe { QueryFullProcessImageNameW(raw, 0, path.as_mut_ptr(), &mut len) })?;
+    if !OsString::from_wide(&path[..len as usize]).eq_ignore_ascii_case(expected.as_os_str()) {
+        return Err(invalid(
+            "Çalışan uygulama yolu RouteLeap kurulumuyla eşleşmiyor",
+        ));
+    }
+    Ok(handle)
+}
+
+fn wait_exit(handle: OwnedHandle) -> io::Result<()> {
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), TIMEOUT.as_millis() as u32) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn close_panel(dir: &Path) -> io::Result<()> {
+    let expected = dir.join("RouteLeap.exe");
+    let mut window = null_mut();
+    loop {
+        window = unsafe { FindWindowExW(null_mut(), window, w!("RouteLeapDailyWindow"), null()) };
+        if window.is_null() {
+            return Ok(());
+        }
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if thread == 0 || pid == 0 {
+            continue;
+        }
+        // A portable copy may use the same class. Ignore it, and hold the
+        // verified process while rechecking the window and waiting for exit.
+        let Ok(panel) = process(pid, &expected) else {
+            continue;
+        };
+        let mut current = 0;
+        if unsafe { GetWindowThreadProcessId(window, &mut current) } != thread || current != pid {
+            return Err(invalid("RouteLeap penceresi değişti"));
+        }
+        // WM_CLOSE minimizes to the tray; command 108 runs the panel's Quit path.
+        check(unsafe { PostMessageW(window, WM_COMMAND, 108, 0) })?;
+        return wait_exit(panel);
+    }
+}
+
+fn poll(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    Ok(())
+}
+
+struct Handle(SC_HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseServiceHandle(self.0);
+        }
+    }
+}
+
+impl Handle {
+    fn validate(&self, quoted: &OsStr) -> io::Result<u32> {
+        // QueryServiceConfigW returns pointers into its aligned 8 KiB buffer.
+        let mut buf = [0u64; 1024];
+        let raw = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        let mut needed = 0;
+        check(unsafe { QueryServiceConfigW(self.0, raw, size_of_val(&buf) as u32, &mut needed) })?;
+        let config = unsafe { &*raw };
+        let field = |ptr: *const u16| -> io::Result<OsString> {
+            let error = || invalid("Geçersiz hizmet yapılandırması");
+            let offset = (ptr as usize)
+                .checked_sub(buf.as_ptr() as usize)
+                .ok_or_else(error)?;
+            if offset >= size_of_val(&buf) || !offset.is_multiple_of(2) {
+                return Err(error());
+            }
+            let units =
+                unsafe { std::slice::from_raw_parts(ptr, (size_of_val(&buf) - offset) / 2) };
+            let end = units.iter().position(|&x| x == 0).ok_or_else(error)?;
+            Ok(OsString::from_wide(&units[..end]))
+        };
+        if config.dwServiceType != SERVICE_WIN32_OWN_PROCESS
+            || !field(config.lpBinaryPathName)?.eq_ignore_ascii_case(quoted)
+            || !field(config.lpServiceStartName)?.eq_ignore_ascii_case(OsStr::new("LocalSystem"))
+        {
+            return Err(invalid("Aynı adı kullanan farklı bir hizmete dokunulmadı"));
+        }
+        Ok(config.dwStartType)
+    }
+
+    fn status(&self) -> io::Result<SERVICE_STATUS_PROCESS> {
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let mut needed = 0;
+        check(unsafe {
+            QueryServiceStatusEx(
+                self.0,
+                SC_STATUS_PROCESS_INFO,
+                (&raw mut status).cast(),
+                size_of_val(&status) as u32,
+                &mut needed,
+            )
+        })?;
+        Ok(status)
+    }
+
+    fn start_type(&self, mode: u32) -> io::Result<()> {
+        check(unsafe {
+            ChangeServiceConfigW(
+                self.0,
+                SERVICE_NO_CHANGE,
+                mode,
+                SERVICE_NO_CHANGE,
+                null(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                null(),
+            )
+        })
+    }
+
+    fn stop(&self, image: &Path) -> io::Result<()> {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut active = None;
+        loop {
+            let status = self.status()?;
+            match status.dwCurrentState {
+                SERVICE_STOPPED => return active.map_or(Ok(()), wait_exit),
+                SERVICE_START_PENDING | SERVICE_STOP_PENDING => (),
+                SERVICE_RUNNING if active.is_none() => {
+                    active = Some(process(status.dwProcessId, image)?);
+                    let mut result = SERVICE_STATUS::default();
+                    if unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut result) } == 0 {
+                        let error = io::Error::last_os_error();
+                        if error.raw_os_error() != Some(ERROR_SERVICE_NOT_ACTIVE as i32) {
+                            return Err(error);
+                        }
+                    }
+                }
+                SERVICE_RUNNING => (),
+                _ => return Err(invalid("Beklenmeyen hizmet durumu")),
+            }
+            poll(deadline)?;
+        }
+    }
+
+    fn start(&self, image: &Path) -> io::Result<()> {
+        if unsafe { StartServiceW(self.0, 0, null()) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+                return Err(error);
+            }
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let status = self.status()?;
+            match status.dwCurrentState {
+                SERVICE_RUNNING => return process(status.dwProcessId, image).map(drop),
+                SERVICE_START_PENDING => poll(deadline)?,
+                _ => return Err(io::Error::other("RouteLeap hizmeti başlatılamadı")),
+            }
+        }
+    }
+}
+
+struct Previous {
+    start_type: u32,
+    running: bool,
+}
+
+pub(super) struct Registration {
+    manager: Handle,
+    service: Option<Handle>,
+    image: PathBuf,
+    quoted: OsString,
+    previous: Option<Previous>,
+}
+
+impl Registration {
+    pub(super) fn open(dir: &Path) -> io::Result<Self> {
+        let image = dir.join("RouteLeapService.exe");
+        let mut quoted = OsString::from("\"");
+        quoted.push(&image);
+        quoted.push("\"");
+        let raw = unsafe {
+            OpenSCManagerW(
+                null(),
+                null(),
+                SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+            )
+        };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let manager = Handle(raw);
+        let raw = unsafe { OpenServiceW(manager.0, NAME, SERVICE_ALL_ACCESS) };
+        let service = if raw.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+                return Err(error);
+            }
+            None
+        } else {
+            let service = Handle(raw);
+            service.validate(&quoted)?;
+            Some(service)
+        };
+        Ok(Self {
+            manager,
+            service,
+            image,
+            quoted,
+            previous: None,
+        })
+    }
+
+    pub(super) fn pause(&mut self, dir: &Path) -> io::Result<()> {
+        close_panel(dir)?;
+        let Some(service) = &self.service else {
+            return Ok(());
+        };
+        let start_type = service.validate(&self.quoted)?;
+        let state = service.status()?;
+        if state.dwCurrentState == SERVICE_RUNNING {
+            process(state.dwProcessId, &self.image)?;
+        }
+        // Prevent an interactive StartService call from racing the file swap.
+        service.start_type(SERVICE_DISABLED)?;
+        self.previous = Some(Previous {
+            start_type,
+            running: matches!(
+                state.dwCurrentState,
+                SERVICE_RUNNING | SERVICE_START_PENDING
+            ),
+        });
+        service.stop(&self.image)
+    }
+
+    pub(super) fn activate(&mut self) -> io::Result<()> {
+        // Last fallible step is replacing the DACL. Until then an upgrade can
+        // restore the original registration without reconstructing its ACL.
+        // IU: query config/status, start and stop only (CC, LC, RP, WP).
+        let acl = Security::new(w!(
+            "D:P(A;;0xF01FF;;;SY)(A;;0xF01FF;;;BA)(A;;CCLCRPWP;;;IU)"
+        ))?;
+        if self.service.is_none() {
+            let raw = unsafe {
+                CreateServiceW(
+                    self.manager.0,
+                    NAME,
+                    NAME,
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_DISABLED,
+                    SERVICE_ERROR_NORMAL,
+                    wide(&self.quoted).as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    w!("LocalSystem"),
+                    null(),
+                )
+            };
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            self.service = Some(Handle(raw));
+        }
+        let service = self.service.as_ref().unwrap();
+        service.validate(&self.quoted)?;
+        service.start_type(SERVICE_AUTO_START)?;
+        service.start(&self.image)?;
+        check(unsafe {
+            SetServiceObjectSecurity(
+                service.0,
+                DACL_SECURITY_INFORMATION,
+                acl.0.lpSecurityDescriptor,
+            )
+        })
+    }
+
+    pub(super) fn undo_activation(&mut self) -> io::Result<()> {
+        if let Some(service) = &self.service {
+            service.validate(&self.quoted)?;
+            service.start_type(SERVICE_DISABLED)?;
+            service.stop(&self.image)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore(&mut self, promoted: bool) -> io::Result<()> {
+        // Only activation can create a new registration. Restore the original
+        // files first, so external SCM handles cannot strand them in backup.
+        if promoted && self.previous.is_none() && self.service.is_some() {
+            return self.delete();
+        }
+        if let (Some(service), Some(old)) = (&self.service, &self.previous) {
+            service.validate(&self.quoted)?;
+            if old.running && old.start_type == SERVICE_DISABLED {
+                service.start_type(SERVICE_DEMAND_START)?;
+                let result = service.start(&self.image);
+                service.start_type(SERVICE_DISABLED)?;
+                return result;
+            }
+            service.start_type(old.start_type)?;
+            if old.running {
+                service.start(&self.image)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete(&mut self) -> io::Result<()> {
+        if let Some(service) = &self.service {
+            service.validate(&self.quoted)?;
+            check(unsafe { DeleteService(service.0) })?;
+            drop(self.service.take());
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let raw = unsafe { OpenServiceW(self.manager.0, NAME, SERVICE_QUERY_STATUS) };
+            if !raw.is_null() {
+                // A pending deletion can remain visible while other handles
+                // drain. Never send controls to a newly opened registration.
+                drop(Handle(raw));
+                poll(deadline)?;
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(()),
+                Some(ERROR_SERVICE_MARKED_FOR_DELETE) => poll(deadline)?,
+                _ => return Err(error),
+            }
+        }
+    }
+}

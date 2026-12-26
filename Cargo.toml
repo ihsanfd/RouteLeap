@@ -1,0 +1,80 @@
+[package]
+name = "routeleap"
+version = "0.3.0-beta.2"
+edition = "2024"
+rust-version = "1.101"
+license = "AGPL-3.0-only"
+publish = false
+default-run = "routeleap-desktop"
+
+[features]
+default = ["desktop"]
+dev-live = []
+desktop = ["dev-live", "dep:ring", "dep:semver", "windows-sys/Win32_Graphics_GdiPlus", "windows-sys/Win32_Networking_WinHttp"]
+
+[[bin]]
+name = "routeleap-desktop"
+path = "src/app.rs"
+required-features = ["desktop"]
+[[bin]]
+name = "routeleap-packet"
+path = "src/packet_main.rs"
+test = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(routeleap_setup)', 'cfg(routeleap_install_fixture)'] }
+
+[dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+serde_json = "1.0.157"
+
+[target.'cfg(windows)'.dependencies]
+boringtun = { version = "=0.7.1", default-features = false }
+native-tls = "0.2.18"
+ring = { version = "0.17.14", optional = true }
+semver = { version = "1.0.28", optional = true }
+tokio = { version = "~1.53.4", features = ["io-util", "net", "rt", "time"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Environment",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_EventLog",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Performance",
+    "Win32_System_IO",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

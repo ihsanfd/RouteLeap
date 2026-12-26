@@ -1,0 +1,35 @@
+name: Bug report / Hata bildirimi
+description: Report a reproducible problem / Tekrarlanabilen bir sorunu bildirin
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Public report.** Never share a `.conf` file, WireGuard key, personal IP address, account details, file paths or browsing history. Report vulnerabilities privately as described in SECURITY.md.
+
+        **Bu bildirim herkese açıktır.** Lütfen .conf dosyası, WireGuard anahtarı veya kişisel IP paylaşmayın. Hesap bilgilerini, dosya yollarını ve ziyaret ettiğiniz adresleri kaldırın. Güvenlik açıklarını SECURITY.md üzerinden gizli bildirin.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Steps, expected result and actual result / Adımlar, beklenen ve gerçekleşen sonuç
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: RouteLeap and Windows versions / RouteLeap ve Windows sürümü
+    validations:
+      required: true
+  - type: input
+    id: isp
+    attributes:
+      label: ISP name only (optional) / Yalnızca ISS adı (isteğe bağlı)
+  - type: input
+    id: antivirus
+    attributes:
+      label: Antivirus / Antivirüs
+  - type: textarea
+    id: diagnostic
+    attributes:
+      label: Anonymous diagnostics only / Yalnızca anonim teşhis çıktısı
+      description: Review before posting. Do not attach logs. / Paylaşmadan önce kontrol edin. Ham günlük eklemeyin.
+      render: text

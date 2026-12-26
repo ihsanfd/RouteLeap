@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Explicit dev-live comparison or guardian-scoped selective DNS session.
+use super::{
+    HOSTS, Trial, Worker, bounded, console, curl_request, guard, launch, now, session,
+    standard_user,
+};
+use crate::automatic::{
+    bridge::{Counts, DIRECT_OUT, Spec},
+    split::SessionStats,
+};
+use crate::tunnel::dns::{self, DnsCheck};
+use std::sync::{Arc, RwLock};
+#[path = "learning.rs"]
+mod learning;
+#[path = "probe.rs"]
+mod probe;
+
+type Resolve = fn(&str) -> io::Result<Ipv4Addr>;
+type ResolveAll = fn(&str) -> io::Result<Vec<std::net::IpAddr>>;
+struct AutoOptions {
+    interval: Option<u64>,
+    controls: bool,
+    resolve: Resolve,
+}
+use crate::tunnel::{
+    TunnelConfig,
+    bridge::{self, Counters, require_wiresock_closed},
+};
+use std::{
+    io,
+    net::{Ipv4Addr, UdpSocket},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(super) fn report(c: Counts) {
+    println!(
+        "worker active_dropped={} active_ipc_errors={} shutdown_aborted={}",
+        c[8], c[27], c[26]
+    );
+    println!(
+        "flows={} tcp_out={} tcp_in={} udp_out={} udp_in={} mss_syn={} mss_synack={} oversize_out={} drops={} unmatched_in={} ipc_in={} ipc_in_max_us={} ipc_out_overflow={}",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12]
+    );
+    println!(
+        "peak_flows={} oversize_tcp={} oversize_udp={} app_tcp={} app_udp={} ipc_in_p50_us={} ipc_in_p95_us={} ipc_in_p99_us={} ipc_in_gt10ms={} ipc_in_backlog_slow={} ipc_in_read_slow={} app_udp_out={} app_udp_in={}",
+        c[13], c[14], c[15], c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23], c[24], c[25]
+    );
+    println!(
+        "discord_media rtp_tunnel_out={} rtp_tunnel_in={} rtp_direct_out={} rtp_direct_in={} tunnel_bins_out={} tunnel_bins_in={} direct_bins_out={} direct_bins_in={} discovery_tunnel_out={} discovery_tunnel_in={} discovery_direct_out={} discovery_direct_in={} unattributed_candidates_out={} unattributed_candidates_in={}",
+        c[28],
+        c[29],
+        c[30],
+        c[31],
+        c[32],
+        c[33],
+        c[34],
+        c[35],
+        c[36],
+        c[37],
+        c[38],
+        c[39],
+        c[40],
+        c[41]
+    );
+    println!(
+        "discord_headers pt120_tunnel_out={} pt120_tunnel_in={} pt120_direct_out={} pt120_direct_in={}",
+        c[42], c[43], c[44], c[45]
+    );
+    for (i, path) in ["tunnel_out", "tunnel_in", "direct_out", "direct_in"]
+        .iter()
+        .enumerate()
+    {
+        // Do not interpret a missing timing sample as zero latency.
+        println!(
+            "media_path={path} other_rtp_candidates={} rtcp_candidates={} sequence_gaps={} reordered={} jitter_sum_us={} jitter_samples={} discovery_sum_ms={} discovery_samples={}",
+            c[46 + i],
+            c[50 + i],
+            c[54 + i],
+            c[58 + i],
+            c[62 + i],
+            c[74 + i],
+            c[66 + i],
+            c[70 + i]
+        );
+    }
+}
+
+fn sample(worker: &mut Worker) -> io::Result<Counts> {
+    // GetTickCount64 pulses must advance; allow late ACKs to reach the worker.
+    thread::sleep(Duration::from_millis(50));
+    worker
+        .tick()?
+        .bridge
+        .ok_or(io::ErrorKind::InvalidData.into())
+}
+
+fn measure(
+    worker: &mut Worker,
+    counters: &Counters,
+    spec: Spec,
+    dns: UdpSocket,
+    control: Ipv4Addr,
+    end: u64,
+) -> io::Result<()> {
+    let mut before = sample(worker)?;
+    let bytes = counters.bytes();
+    let format = "%{http_code} tls=%{ssl_verify_result} total=%{time_total}";
+    let (code, result) = curl_request("example.com", control, end, Some((worker, 0, 0)), format)?;
+    let after = sample(worker)?;
+    let [tx, rx] = counters.bytes();
+    println!(
+        "direct=example.com curl={code} {result} delta_tx={} delta_rx={}",
+        tx.saturating_sub(bytes[0]),
+        rx.saturating_sub(bytes[1])
+    );
+    if code != 0 || !result.starts_with("HTTP/200 tls=0 ") || [tx, rx] != bytes || after != before {
+        return Err(io::Error::other("direct connection control failed"));
+    }
+    let mut passed = true;
+    for (i, name) in HOSTS.into_iter().enumerate() {
+        require_wiresock_closed()?;
+        guard(end)?;
+        let ip = spec.targets[i];
+        let (code, result) = curl_request(name, ip, end, Some((worker, 1 << i, 0)), format)
+            .inspect_err(|e| eprintln!("curl/worker host={name} error={e}"))?;
+        let next = sample(worker)?;
+        let delta = |j: usize| next[j].saturating_sub(before[j]);
+        let bridged = delta(0) > 0 && delta(1) > 0 && delta(2) > 0;
+        println!(
+            "host={name} ip={ip} curl={code} {result} bridged={bridged} flows={} tcp_out={} tcp_in={} mss_syn={} mss_synack={} oversize={} drops={}",
+            delta(0),
+            delta(1),
+            delta(2),
+            delta(5),
+            delta(6),
+            delta(7),
+            delta(8)
+        );
+        passed &=
+            code == 0 && result.contains(" tls=0 ") && !result.starts_with("HTTP/000") && bridged;
+        before = next;
+    }
+    require_wiresock_closed()?;
+    let dns_result = bounded(end, Some(worker), move || bridge::dns_test(dns));
+    let next = sample(worker)?;
+    let dns_bridge = next[3] == before[3] + 1 && next[4] == before[4] + 1;
+    println!("dns_application_inbound={dns_bridge}");
+    dns_result??;
+    if !passed || !dns_bridge {
+        return Err(io::Error::other("incomplete bridge evidence"));
+    }
+    Ok(())
+}
+
+enum Request {
+    Address(Ipv4Addr, u32, mpsc::SyncSender<()>),
+    Check(DnsCheck),
+    Control(bool),
+    Sample,
+    Quit,
+}
+
+struct Panel<'a> {
+    filters: crate::tunnel::filters::Rules,
+    peer_addresses: fn(&str) -> io::Result<Vec<std::net::IpAddr>>,
+    prewarm: fn(),
+    stop: &'a AtomicBool,
+    resumes: &'a AtomicU64,
+    resume_at_start: u64,
+    publish: &'a (dyn Fn(Option<SessionStats>) + Sync),
+}
+
+struct Resolvers {
+    local: dns::Listener,
+    upstream: UdpSocket,
+    servers: Arc<[(u32, Ipv4Addr)]>,
+}
+
+fn selective_session(
+    worker: &mut Worker,
+    counters: &Counters,
+    Resolvers { local, upstream, servers }: Resolvers,
+    end: u64,
+    pump: &thread::ScopedJoinHandle<'_, io::Result<()>>,
+    automatic: Option<AutoOptions>,
+    (panel, port_recovery): (Option<&Panel<'_>>, Option<usize>),
+) -> io::Result<()> {
+    #[cfg(not(feature = "desktop"))]
+    let _ = port_recovery;
+    #[cfg(feature = "desktop")]
+    struct DoctorSession(bool);
+    #[cfg(feature = "desktop")]
+    impl Drop for DoctorSession {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::doctor::session(false);
+            }
+        }
+    }
+    #[cfg(feature = "desktop")]
+    let _doctor_session = {
+        if panel.is_some() {
+            crate::doctor::session(true);
+        }
+        DoctorSession(panel.is_some())
+    };
+    if let Some(panel) = panel {
+        let options = &panel.filters.routing;
+        if options.game || !options.direct.is_empty() {
+            worker.policy(crate::automatic::bridge::Change::Routing(options.clone()))?;
+        }
+    }
+    let controls = automatic.as_ref().is_some_and(|o| o.controls);
+    let mut learning =
+        automatic.map(|o| learning::Learning::new(o.resolve, o.interval, servers.clone(), panel.map(|p| p.peer_addresses)));
+    let routes = RwLock::new(learning::Routes::default());
+    let dynamic = learning.is_some();
+    let (send, requests) = mpsc::sync_channel(64);
+    if panel.is_none() {
+        let input = send.clone();
+        thread::Builder::new().spawn(move || {
+            let mut cmd = String::new();
+            loop {
+                cmd.clear();
+                let msg = match io::stdin().read_line(&mut cmd) {
+                    Ok(0) | Err(_) => Request::Quit,
+                    Ok(_) if cmd.trim().eq_ignore_ascii_case("q") => Request::Quit,
+                    Ok(_) if cmd.trim().eq_ignore_ascii_case("s") => Request::Sample,
+                    Ok(_) if controls && cmd.trim().eq_ignore_ascii_case("n") => {
+                        Request::Control(false)
+                    }
+                    Ok(_) if controls && cmd.trim().eq_ignore_ascii_case("r") => {
+                        Request::Control(true)
+                    }
+                    _ => continue,
+                };
+                let quit = matches!(msg, Request::Quit);
+                if input.send(msg).is_err() || quit {
+                    break;
+                }
+            }
+        })?;
+    }
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let cancel = &stop;
+        let table = &routes;
+        let resolver = scope.spawn(move || {
+            if dynamic {
+                let empty = crate::tunnel::filters::Rules::default();
+                return dns::forward(
+                    local,
+                    upstream,
+                    cancel,
+                    &servers,
+                    panel.map_or(&empty, |p| &p.filters),
+                    |name, ip| table.read().is_ok_and(|r| r.contains(name, ip))
+                        || (panel.is_some()
+                            && (crate::routing::saved(name) || crate::routing::forced(name))),
+                    |check| send.try_send(Request::Check(check)).is_ok(),
+                );
+            }
+            dns::run(local, upstream, cancel, |ip, ttl| {
+                let (ack, reply) = mpsc::sync_channel(1);
+                send.try_send(Request::Address(ip, ttl, ack))
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                reply
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| io::ErrorKind::TimedOut.into())
+            })
+        });
+        let result = (|| {
+            let mut pulse = 0;
+            let mut check = 0;
+            let publish_deadline = now().saturating_add(2_000);
+            let mut published = false;
+            #[cfg(feature = "desktop")]
+            let mut seen_verified = false;
+            let mut next_publish = 0;
+            let mut publish_interval = 0;
+            println!(
+                "selective_ready=true dns=127.0.0.1:53 remaining_ms={} S=stats Q=exit",
+                end.saturating_sub(now())
+            );
+            while now() < end {
+                if panel.is_some_and(|p| p.stop.load(Ordering::Acquire)) {
+                    break;
+                }
+                if worker.emergency_requested() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                #[cfg(feature = "desktop")]
+                if panel.is_some() {
+                    let health = crate::routing::internet();
+                    if health == "verified" {
+                        if !seen_verified && port_recovery.is_some_and(|port| port > 0) {
+                            crate::doctor::port_status("recovered");
+                        }
+                        seen_verified = true;
+                    }
+                    let repair = crate::doctor::take_reconnect();
+                    if port_recovery.is_some()
+                        && (repair || (!seen_verified && matches!(health, "tls-failed" | "no-path")))
+                    {
+                        return Err(io::Error::other(PortReconnect));
+                    }
+                }
+                if resolver.is_finished() || pump.is_finished() {
+                    return Err(io::Error::other("DNS or WireGuard pump terminated"));
+                }
+                if now() >= pulse {
+                    guard(end)?;
+                    let tick = worker.tick()?;
+                    let interval = crate::routing::telemetry_ms();
+                    if interval < publish_interval {
+                        next_publish = 0;
+                    }
+                    publish_interval = interval;
+                    if let (Some(p), Some(policy)) = (panel, &learning)
+                        && (published || !policy.restoring() || now() >= publish_deadline)
+                        && (now() >= next_publish || crate::routing::take_sample_request())
+                    {
+                        published = true;
+                        next_publish = now().saturating_add(interval);
+                        let c = tick.bridge.ok_or(io::ErrorKind::InvalidData)?;
+                        let [tx, rx] = counters.bytes();
+                        let [drops, errors, rekeys] = counters.health();
+                        (p.publish)(Some(SessionStats {
+                            rules: policy.active_count(),
+                            tx,
+                            rx,
+                            direct_out: u64::from(c[DIRECT_OUT])
+                                | (u64::from(c[DIRECT_OUT + 1]) << 32),
+                            reconnects: counters.reconnects(),
+                            peak_flows: c[13],
+                            drops: drops.saturating_add(u64::from(c[8])),
+                            ipc_errors: errors.saturating_add(u64::from(c[27])),
+                            ipc_in_us: [c[18], c[19], c[20], c[11]],
+                            udp: [c[3], c[4]],
+                            oversize: [c[14], c[15]],
+                            rekeys,
+                        }));
+                    }
+                    pulse = now() + 300;
+                }
+                if now() >= check {
+                    require_wiresock_closed()?;
+                    check = now() + 2000;
+                }
+                if let Some(policy) = &mut learning {
+                    policy.tick(worker, &routes)?;
+                }
+                let delay = if learning.as_ref().is_some_and(learning::Learning::busy) {
+                    5
+                } else {
+                    75
+                };
+                match requests.recv_timeout(Duration::from_millis(delay)) {
+                    Ok(Request::Address(ip, ttl, ack)) => {
+                        worker.allow(ip, ttl)?;
+                        ack.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    }
+                    Ok(Request::Check(check)) => {
+                        if let Some(policy) = &mut learning {
+                            policy.dns(worker, check)?;
+                        }
+                    }
+                    Ok(Request::Control(recovery)) => {
+                        if let Some(policy) = &mut learning {
+                            policy.control(worker, recovery)?;
+                        }
+                    }
+                    Ok(Request::Sample) => {
+                        report(sample(worker)?);
+                        counters.report();
+                        if let Some(policy) = &learning {
+                            policy.report();
+                        }
+                        println!("sample_complete");
+                        pulse = now() + 300;
+                    }
+                    Ok(Request::Quit) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    Err(_) => return Err(io::ErrorKind::BrokenPipe.into()),
+                }
+            }
+            Ok(())
+        })();
+        // Stop admission first; keep the loopback responder alive (direct
+        // fallback only) until the guardian has removed the root policy.
+        drop(requests);
+        drop(learning);
+        let drain = if dynamic {
+            let drain = worker.drain_bridge();
+            let removed = wait_policy_release();
+            drain.and(removed)
+        } else {
+            Ok(())
+        };
+        stop.store(true, Ordering::Release);
+        let dns_result = resolver
+            .join()
+            .map_err(|_| io::Error::other("resolver panic"))?;
+        drain.and(dns_result).and(result)
+    })
+}
+
+fn wait_policy_release() -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND},
+        System::Threading::OpenEventW,
+    };
+    let deadline = Instant::now() + Duration::from_secs(32);
+    loop {
+        let h = unsafe {
+            OpenEventW(
+                0x0010_0000,
+                0,
+                windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive"),
+            )
+        };
+        if h.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        unsafe {
+            CloseHandle(h);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+pub fn tunnel_test(command: &str, options: &[String], resolve: Resolve) -> io::Result<()> {
+    let (selective, endurance, automatic) = match (command, options) {
+        ("tunnel-test", []) => (false, false, None),
+        ("selective-test", []) => (true, false, None),
+        ("selective-test", [flag]) if flag == "--endurance" => (true, true, None),
+        ("auto-test", []) => (
+            true,
+            true,
+            Some(AutoOptions {
+                interval: None,
+                controls: false,
+                resolve,
+            }),
+        ),
+        ("auto-test", [key, value, rest @ ..])
+            if key == "--recheck-seconds"
+                && (rest.is_empty() || matches!(rest,[flag] if flag=="--controls")) =>
+        {
+            let seconds = value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (3..=300).contains(n))
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            (
+                true,
+                true,
+                Some(AutoOptions {
+                    interval: Some(seconds * 1000),
+                    controls: !rest.is_empty(),
+                    resolve,
+                }),
+            )
+        }
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    run(selective, endurance, automatic, resolve, None, 0)
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Debug)]
+struct PortReconnect;
+#[cfg(feature = "desktop")]
+impl std::fmt::Display for PortReconnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tunnel health check failed")
+    }
+}
+#[cfg(feature = "desktop")]
+impl std::error::Error for PortReconnect {}
+
+#[derive(Debug)]
+struct PortHandshake;
+impl std::fmt::Display for PortHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WARP UDP handshake failed")
+    }
+}
+impl std::error::Error for PortHandshake {}
+
+#[cfg(feature = "desktop")]
+fn is_port_error<T: std::error::Error + 'static>(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<T>())
+}
+
+#[cfg(feature = "desktop")]
+pub fn run_desktop(
+    resolve: fn(&str) -> io::Result<Ipv4Addr>,
+    peer_addresses: fn(&str) -> io::Result<Vec<std::net::IpAddr>>,
+    prewarm: fn(),
+    stop: &AtomicBool,
+    resumes: &AtomicU64,
+    publish: &(dyn Fn(Option<SessionStats>) + Sync),
+) -> io::Result<()> {
+    crate::routing::reload()?;
+    let mut panel = Panel {
+        filters: crate::tunnel::filters::Rules::load()?,
+        stop,
+        resumes,
+        resume_at_start: resumes.load(Ordering::Acquire),
+        peer_addresses,
+        prewarm,
+        publish,
+    };
+    let mut last_restart: Option<Instant> = None;
+    let mut port = 0;
+    loop {
+        crate::routing::set_internet("pending");
+        let options = AutoOptions { interval: None, controls: false, resolve };
+        let result = run(true, false, Some(options), resolve, Some(&panel), port);
+        crate::routing::publish(None, Vec::new());
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if result.as_ref().is_err_and(|e| is_port_error::<PortHandshake>(e) || is_port_error::<PortReconnect>(e)) {
+            if port < 3 {
+                port += 1;
+                crate::doctor::port_status("trying");
+                continue;
+            }
+            crate::doctor::port_status("failed");
+            return Err(io::Error::other("No compatible WARP UDP port passed the connection health check"));
+        }
+        if !result.as_ref().is_err_and(bridge::NetworkChanged::matches)
+            || last_restart.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return result;
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Never retry a failed cleanup or a flapping interface.
+        last_restart = Some(Instant::now());
+        panel.resume_at_start = resumes.load(Ordering::Acquire);
+        prewarm();
+    }
+}
+
+fn run(
+    selective: bool,
+    endurance: bool,
+    automatic: Option<AutoOptions>,
+    resolve: Resolve,
+    panel: Option<&Panel<'_>>,
+    port: usize,
+) -> io::Result<()> {
+    if !standard_user() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let cancelled = || panel.is_some_and(|p| p.stop.load(Ordering::Acquire));
+    if cancelled() {
+        return Ok(());
+    }
+    require_wiresock_closed()?;
+    let local = selective
+        .then(crate::tunnel::dns::bind)
+        .transpose()
+        .inspect_err(|e| eprintln!("loopback_bind_failed={e} NRPT=not_attempted"))?;
+    let servers: Arc<[(u32, Ipv4Addr)]> = if automatic.is_some() {
+        let servers = probe::servers();
+        if servers.is_empty() {
+            return Err(io::Error::other(
+                "No physical IPv4 DNS server; NRPT not attempted",
+            ));
+        }
+        servers.into()
+    } else {
+        Arc::from([])
+    };
+    let _locks = launch::prepare(true, true)?;
+    let _handler = panel.is_none().then(console::handler).transpose()?;
+    let mut profile = if let Some(desktop) = panel {
+        crate::tunnel::profiles::load(desktop.peer_addresses)?
+    } else {
+        let path = std::env::var_os("ROUTELEAP_TUNNEL_PROFILE").ok_or(io::ErrorKind::NotFound)?;
+        let config = TunnelConfig::load(Path::new(&path), |name| resolve(name).map(Into::into))?;
+        if config.endpoint().port() != 2408 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        config
+    };
+    let original_endpoint = profile.endpoint();
+    let compatible = profile.warp_port(port);
+    if panel.is_some() && !compatible {
+        #[cfg(feature = "desktop")]
+        crate::doctor::port_status("manual");
+        if port != 0 {
+            return Err(io::Error::other("Automatic port recovery is unavailable for this profile"));
+        }
+    }
+    if cancelled() {
+        return Ok(());
+    }
+    let mut targets = [Ipv4Addr::UNSPECIFIED; 4];
+    let control = if selective {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        for (target, name) in targets.iter_mut().zip(HOSTS) {
+            *target = resolve(name)?;
+        }
+        let control = resolve("example.com")?;
+        if targets.contains(&control)
+            || targets
+                .iter()
+                .any(|ip| super::super::super::DOH_V4.contains(ip))
+        {
+            return Err(io::Error::other("overlapping probe destinations"));
+        }
+        control
+    };
+    let start = Instant::now();
+    let (mut tunnel, mut spec, dns) = match bridge::prepare(&profile, targets, Duration::from_secs(8), &cancelled) {
+        Err(e) if compatible && matches!(e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset |
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionAborted |
+            io::ErrorKind::NotConnected | io::ErrorKind::NetworkUnreachable |
+            io::ErrorKind::HostUnreachable) => return Err(io::Error::other(PortHandshake)),
+        other => other?,
+    };
+    spec.automatic = automatic.is_some();
+    println!(
+        "UDP/{} handshake={:?} keepalive={}s; Ctrl+C / Ctrl+Alt+F10",
+        profile.endpoint().port(),
+        start.elapsed(),
+        profile.keepalive_secs().unwrap_or(25)
+    );
+    let mut trial = Trial::new(60, 15, true)?;
+    trial.bridge = Some(spec);
+    trial.temporary = true;
+    if cancelled() {
+        return Ok(());
+    }
+    trial.deadline = match (selective, endurance) {
+        (true, _) if panel.is_some() => u64::MAX,
+        (true, true) => now() + crate::automatic::safety::ENDURANCE_MS,
+        (true, false) => now() + 240_000,
+        (false, _) => now() + 60_000,
+    };
+    let counters = Counters::default();
+    let result = session(trial, |worker| {
+        require_wiresock_closed()?;
+        let mut pipe = worker.data.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let stop = AtomicBool::new(false);
+        let revalidate = || {
+            let Some(panel) = panel else { return Ok(true) };
+            (panel.prewarm)();
+            let refreshed = crate::tunnel::profiles::load(panel.peer_addresses)?;
+            Ok(refreshed.endpoint() == original_endpoint)
+        };
+        let result = thread::scope(|scope| {
+            let pump = scope.spawn(|| bridge::run(
+                &mut tunnel, &mut pipe, spec, &stop, &counters,
+                panel.map(|p| (p.resumes, p.resume_at_start)), &revalidate,
+            ));
+            struct Halt<'a>(&'a AtomicBool);
+            impl Drop for Halt<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let halt = Halt(&stop);
+            let probes = if let Some(local) = local {
+                selective_session(
+                    worker,
+                    &counters,
+                    Resolvers { local, upstream: dns, servers },
+                    trial.deadline - 2000,
+                    &pump,
+                    automatic,
+                    (panel, compatible.then_some(port)),
+                )
+            } else {
+                measure(worker, &counters, spec, dns, control, trial.deadline - 1000)
+            };
+            drop(halt);
+            let pump_result = pump.join()
+                .map_err(|_| io::Error::other("tunnel pump failed"))?;
+            if worker.emergency_requested() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if panel.is_some_and(|p| p.stop.load(Ordering::Acquire)) {
+                return Ok(());
+            }
+            pump_result?;
+            probes
+        });
+        let [received, max_us, overflow] = pipe.metrics();
+        let [p50, p95, p99, slow, backlog, read] = pipe.latency_report();
+        println!(
+            "ipc_out={received} ipc_out_max_us={max_us} ipc_in_overflow={overflow} ipc_out_p50_us={p50} ipc_out_p95_us={p95} ipc_out_p99_us={p99} ipc_out_gt10ms={slow} ipc_out_backlog_slow={backlog} ipc_out_read_slow={read}"
+        );
+        // Keep the channel alive until FINISH has reached the worker.
+        worker.data = Some(pipe);
+        result
+    });
+    if selective {
+        wait_policy_release()?;
+    }
+    counters.report();
+    if let Some(panel) = panel
+        && result.as_ref().is_err_and(bridge::NetworkChanged::matches)
+    {
+        (panel.publish)(None);
+        crate::routing::publish(None, Vec::new());
+        bridge::wait_for_route(profile.endpoint(), panel.stop)?;
+    }
+    result.map(drop)
+}
