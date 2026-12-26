@@ -2,7 +2,7 @@
 use super::flows::media::{Media, Path};
 use super::{
     Api, Lane, api, current,
-    flows::{Decision, Flows},
+    flows::{Decision, Flows, observation::Watch},
     now,
 };
 use crate::automatic::{
@@ -36,6 +36,7 @@ struct Automatic {
     evidence: Evidence,
     installed: SlotMask,
     learning: bool,
+    observation: Option<Watch>,
 }
 impl Automatic {
     fn update(&mut self, flows: &mut Flows, change: Change) -> io::Result<Feedback> {
@@ -52,8 +53,27 @@ impl Automatic {
                 if !enabled { self.evidence.stop_learning(); }
             }
             Change::ManualApp(hash, enabled) => {
-                crate::automatic::owner::manual_app(hash, enabled);
+                let ids = crate::automatic::owner::manual_app(hash, enabled);
+                if !enabled {
+                    self.evidence.stop_learning();
+                    flows.forget_hash(hash, &ids);
+                }
                 flows.policy_changed();
+            }
+            Change::ExactException(hash, blocked) => {
+                let ids = crate::automatic::owner::exact_exception(hash, blocked);
+                if blocked {
+                    self.evidence.stop_learning();
+                    flows.forget_hash(hash, &ids);
+                }
+                flows.policy_changed();
+            }
+            Change::Observe(nonce, target) => {
+                if let Some((hash, tag)) = target {
+                    self.observation = Some(Watch::new(nonce, hash, tag, now));
+                } else if self.observation.as_ref().is_some_and(|w| w.nonce() == nonce) {
+                    self.observation = None;
+                }
             }
             Change::Repair(slot) => {
                 flows.repair(slot, now);
@@ -63,12 +83,20 @@ impl Automatic {
             }
             Change::Poll => {
                 feedback.signal = self.evidence.pop(now);
-                feedback.app_label = feedback.signal.as_ref()
+                if let Some((label, hash, root)) = feedback.signal.as_ref()
                     .filter(|signal| signal.app != 0)
-                    .and_then(|signal| crate::automatic::owner::app_label(signal.app));
+                    .and_then(|signal| crate::automatic::owner::app_identity(signal.app))
+                {
+                    feedback.app_label = Some(label);
+                    feedback.app_hash = Some(hash);
+                    feedback.app_root = root;
+                }
+                feedback.observation = self.observation.as_mut().map(|watch| watch.snapshot(now));
             }
             Change::Reset => {
                 flows.forget(None, now);
+                crate::automatic::owner::clear_manual();
+                self.observation = None;
                 self.evidence = Evidence::default();
                 self.installed = SlotMask::default();
             }
@@ -79,8 +107,11 @@ impl Automatic {
             }
             Change::AppException(name, blocked) => {
                 let ids = crate::automatic::owner::app_exception(name, blocked);
-                self.evidence.exclude_apps(&ids);
-                if blocked { flows.forget_apps(&ids); }
+                if blocked {
+                    self.evidence.stop_learning();
+                    flows.forget_global_exception(&ids);
+                }
+                flows.policy_changed();
             }
             Change::Probe(index, endpoint) => flows.probe(index, endpoint, now),
             Change::Add(slot, name, app) if !self.installed.contains(usize::from(slot)) => {
@@ -153,6 +184,7 @@ impl Bridge {
                 evidence: Evidence::default(),
                 installed: SlotMask::default(),
                 learning: true,
+                observation: None,
             })
         } else {
             None
@@ -259,6 +291,9 @@ impl Bridge {
                                     );
                                 }
                                 frame.pass()?;
+                                if let Some(watch) = policy.as_mut().and_then(|auto| auto.observation.as_mut()) {
+                                    watch.packet(now(), frame.interface(), frame.bytes, true, false);
+                                }
                                 self.direct_out =
                                     self.direct_out.saturating_add(frame.bytes.len() as u64);
                                 if spec.automatic {
@@ -280,6 +315,9 @@ impl Bridge {
                                 }
                                 match self.pipe.send(&buffer[..n]) {
                                     Ok(true) => {
+                                        if let Some(watch) = policy.as_mut().and_then(|auto| auto.observation.as_mut()) {
+                                            watch.packet(now(), frame.interface(), frame.bytes, true, true);
+                                        }
                                         if spec.automatic {
                                             self.media.observe(now(), Path::TunnelOut, frame.bytes);
                                         }
@@ -306,6 +344,9 @@ impl Bridge {
                         self.media.observe(now(), Path::DirectIn, frame.bytes);
                     }
                     let auto = policy.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+                    if !frame.outbound() && let Some(watch) = auto.observation.as_mut() {
+                        watch.packet(now(), frame.interface(), frame.bytes, false, false);
+                    }
                     if auto.learning {
                         auto.evidence.observe(now(), frame.interface(), frame.outbound(), frame.bytes, controller);
                     }
@@ -345,6 +386,9 @@ impl Bridge {
                         return Ok(());
                     }
                     lane.deliver(packet, indices)?;
+                    if let Some(watch) = policy.as_mut().and_then(|auto| auto.observation.as_mut()) {
+                        watch.packet(now(), u64::from(indices.0), packet, false, true);
+                    }
                     if spec.automatic {
                         self.media.observe(now(), Path::TunnelIn, packet);
                     }

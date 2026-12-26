@@ -179,6 +179,7 @@ fn owner(tuple: Tuple) -> Option<u32> {
 
 type Logon = (u32, i32);
 static PANEL_LOGON: std::sync::OnceLock<Logon> = std::sync::OnceLock::new();
+static PANEL_SESSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
 // A packet worker serves a single controller session. Preferences can only
 // narrow routing and are immutable once received.
@@ -194,6 +195,7 @@ pub(super) fn set_routing(rules: super::bridge::Routing) -> std::io::Result<()> 
 pub(super) fn exceptions_enabled() -> bool {
     ROUTING.get().is_some_and(|r| !r.direct.is_empty())
         || EXCEPTIONS.with_borrow(|exceptions| !exceptions.is_empty())
+        || EXACT_EXCEPTIONS.with_borrow(|exceptions| !exceptions.is_empty())
 }
 
 fn token(process: HANDLE) -> Option<OwnedHandle> {
@@ -263,7 +265,8 @@ pub(super) fn interactive_session(process: HANDLE) -> Option<u32> {
 // The worker runs in Session 0. Use the broker-authenticated panel logon,
 // never SYSTEM or the administrator who approved setup.
 pub(super) fn bind_panel(process: HANDLE) -> Option<()> {
-    interactive_session(process)?;
+    let session = interactive_session(process)?;
+    PANEL_SESSION.set(session).ok()?;
     PANEL_LOGON.set(authentication(&token(process)?)?).ok()
 }
 
@@ -319,6 +322,7 @@ struct Member {
     id: u64,
     name: String,
     digest: Option<[u8; 32]>,
+    root: Option<[u8; 32]>,
     process: OwnedHandle,
 }
 
@@ -335,14 +339,117 @@ thread_local! {
     static MEMBERS: RefCell<Vec<Member>> = const { RefCell::new(Vec::new()) };
     static NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static EXCEPTIONS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static EXACT_EXCEPTIONS: RefCell<std::collections::HashSet<[u8; 32]>> = RefCell::new(std::collections::HashSet::new());
     static MANUAL: RefCell<std::collections::HashSet<[u8; 32]>> = RefCell::new(std::collections::HashSet::new());
 }
 
 #[cfg(feature = "dev-live")]
-pub(in crate::automatic) fn manual_app(hash: [u8; 32], enabled: bool) {
+pub(in crate::automatic) fn clear_manual() {
+    MANUAL.with_borrow_mut(|apps| apps.clear());
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn manual_app(hash: [u8; 32], enabled: bool) -> Vec<u64> {
     MANUAL.with_borrow_mut(|apps| {
         if enabled { apps.insert(hash); } else { apps.remove(&hash); }
     });
+    if enabled { return Vec::new(); }
+    MEMBERS.with_borrow(|members| members.iter()
+        .filter(|m| m.digest == Some(hash)).map(|m| m.id).collect())
+}
+
+#[cfg(feature = "dev-live")]
+fn digest_blocked(digest: Option<[u8; 32]>) -> bool {
+    EXACT_EXCEPTIONS.with_borrow(|exceptions|
+        digest.map_or(!exceptions.is_empty(), |hash| exceptions.contains(&hash)))
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn exact_exception(hash: [u8; 32], blocked: bool) -> Vec<u64> {
+    EXACT_EXCEPTIONS.with_borrow_mut(|exceptions| {
+        if blocked { exceptions.insert(hash); } else { exceptions.remove(&hash); }
+    });
+    if !blocked { return Vec::new(); }
+    MEMBERS.with_borrow_mut(|members| {
+        let ids = members.iter().filter(|m| m.digest == Some(hash)).map(|m| m.id).collect();
+        members.retain(|m| m.digest != Some(hash));
+        ids
+    })
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn observation_identity(identity: (u32, u64, u32), digest: [u8; 32]) -> Option<bool> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, identity.0) };
+    if raw.is_null() { return None; }
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let handle = process.as_raw_handle();
+    let process_token = token(handle)?;
+    if creation(handle)? != identity.1 || authentication(&process_token)? != *PANEL_LOGON.get()?
+        || information::<u32>(&process_token, TokenSessionId)? != *PANEL_SESSION.get()?
+        || unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT
+        || unsafe { GetCurrentThreadCompartmentId() } != identity.2
+    { return None; }
+    let mut image = [0u16; 32768];
+    let mut len = image.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut len) } == 0 { return None; }
+    let path = OsString::from_wide(&image[..len as usize]);
+    let result = crate::routing::app_installation(std::path::Path::new(&path)).ok()?.1 == digest;
+    if creation(handle)? != identity.1 || authentication(&token(handle)?)? != *PANEL_LOGON.get()?
+        || unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
+        return None;
+    }
+    Some(result)
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn observation_running(digest: [u8; 32], tag: u64) -> (Option<(u32, u64, u32)>, bool) {
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, GetLastError, ERROR_NO_MORE_FILES},
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
+            PROCESSENTRY32W, TH32CS_SNAPPROCESS},
+    };
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE { return (None, true); }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut uncertain = false;
+    let mut found = None;
+    let mut count = 0;
+    let mut ok = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while ok != 0 && count < 65536 {
+        count += 1;
+        let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+        if super::bridge::image_tag(&name) == tag {
+            let pid = entry.th32ProcessID;
+            let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+            if raw.is_null() { uncertain = true; }
+            else {
+                let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+                if let Some(started) = creation(process.as_raw_handle()) {
+                    let who = (pid, started, unsafe { GetCurrentThreadCompartmentId() });
+                    match observation_identity(who, digest) {
+                        Some(true) if found.is_none() => found = Some(who),
+                        Some(false) => (),
+                        _ => uncertain = true,
+                    }
+                } else { uncertain = true; }
+            }
+        }
+        ok = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    if count == 65536 || unsafe { GetLastError() } != ERROR_NO_MORE_FILES { uncertain = true; }
+    (found, uncertain)
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn app_identity(app: u64) -> Option<(String, [u8; 32], Option<[u8; 32]>)> {
+    MEMBERS.with_borrow(|members| members.iter()
+        .find(|m| m.id == app && m.alive() && m.digest.is_some())
+        .map(|m| (m.name.clone(), m.digest.unwrap(), m.root)))
 }
 
 #[cfg(feature = "dev-live")]
@@ -351,14 +458,6 @@ pub(in crate::automatic) fn manual_selected(app: u64) -> bool {
         m.id == app && m.alive() && m.digest.is_some_and(|hash|
             MANUAL.with_borrow(|apps| apps.contains(&hash)))
     }))
-}
-
-#[cfg(feature = "dev-live")]
-pub(crate) fn app_label(app: u64) -> Option<String> {
-    MEMBERS.with_borrow(|members| {
-        members.iter().find(|member| member.id == app && member.alive())
-            .map(|member| member.name.clone())
-    })
 }
 
 #[cfg(feature = "dev-live")]
@@ -466,9 +565,13 @@ pub(in crate::automatic) fn application(identity: (u32, u64, u32)) -> Option<u64
     {
         return None;
     }
-    let digest = crate::routing::app_identity(pathbuf).ok()
-        .filter(|(canonical_name, _)| canonical_name == &name)
-        .map(|(_, hash)| hash);
+    let installation = crate::routing::app_installation(pathbuf).ok()
+        .filter(|(canonical_name, _, _)| canonical_name == &name);
+    let digest = installation.as_ref().map(|(_, hash, _)| *hash);
+    let root = installation.and_then(|(_, _, root)| root);
+    if digest_blocked(digest) {
+        return None;
+    }
     let selected = digest.is_some_and(|hash| MANUAL.with_borrow(|apps| apps.contains(&hash)));
     if system_image || (!selected && (excluded || routing.is_some_and(|rules| rules.game))) {
         return Some(0);
@@ -484,13 +587,13 @@ pub(in crate::automatic) fn application(identity: (u32, u64, u32)) -> Option<u64
         if members.len() >= super::bridge::SLOTS {
             return Some(0);
         }
-        let id = members.iter().find(|m| m.path == path).map(|m| m.id)
+        let id = members.iter().find(|m| m.path == path && digest.is_some() && m.digest == digest).map(|m| m.id)
             .unwrap_or_else(|| {
                 let generation = NEXT_ID.get();
                 NEXT_ID.set(generation.wrapping_add(1).max(1));
                 HASHER.hash_one((path, generation)).max(1)
             });
-        members.push(Member { path, pid: identity.0, started: identity.1, id, name, digest, process });
+        members.push(Member { path, pid: identity.0, started: identity.1, id, name, digest, root, process });
         Some(id)
     })
 }
@@ -557,6 +660,7 @@ pub(super) fn discord(identity: (u32, u64, u32)) -> bool {
         && creation(handle) == Some(identity.1)
         && unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT
 }
+
 
 pub(super) fn identify(tuple: Tuple) -> Option<(u32, u64, u32)> {
     unsafe {

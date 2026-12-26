@@ -264,12 +264,23 @@ pub(crate) enum Status {
     Failed,
 }
 
+fn error_label(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::Interrupted => "Yönetici onayı iptal edildi / Administrator approval cancelled",
+        io::ErrorKind::PermissionDenied => "İzin verilmedi / Permission denied",
+        io::ErrorKind::TimedOut => "İşlem zaman aşımına uğradı / Operation timed out",
+        io::ErrorKind::InvalidData => "Güncelleme doğrulanamadı / Update verification failed",
+        _ => "Güncelleme tamamlanamadı / Update could not be completed",
+    }
+}
+
 pub(crate) struct Updater {
     feed: Option<Feed>,
     current: Version,
     cache: Cache,
     status: Status,
     work: Option<JoinHandle<io::Result<Option<Cache>>>>,
+    error: Option<String>,
 }
 
 impl Updater {
@@ -294,6 +305,7 @@ impl Updater {
             cache: Cache::default(),
             status: Status::Disabled,
             work: None,
+            error: None,
         };
         if let Some(feed) = &updater.feed {
             match store::load(feed) {
@@ -309,6 +321,10 @@ impl Updater {
 
     pub(crate) fn status(&self) -> Status {
         self.status
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     pub(crate) fn beta(&self) -> bool {
@@ -348,12 +364,16 @@ impl Updater {
         status: Status,
         job: impl FnOnce() -> io::Result<Option<Cache>> + Send + 'static,
     ) {
+        self.error = None;
         match thread::Builder::new().spawn(job) {
             Ok(handle) => {
                 self.work = Some(handle);
                 self.status = status;
             }
-            Err(_) => self.status = Status::Failed,
+            Err(error) => {
+                self.error = Some(error_label(&error).into());
+                self.status = Status::Failed;
+            }
         }
     }
 
@@ -394,7 +414,14 @@ impl Updater {
                     self.resting()
                 }
                 Ok(Ok(None)) => self.resting(),
-                _ => Status::Failed,
+                Ok(Err(error)) => {
+                    self.error = Some(error_label(&error).into());
+                    Status::Failed
+                }
+                Err(_) => {
+                    self.error = Some("Güncelleme işlemi sonlandırıldı / Update worker stopped".into());
+                    Status::Failed
+                }
             };
             true
         } else if self.feed.is_some() && self.cache.due(now()) {

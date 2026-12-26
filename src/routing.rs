@@ -4,12 +4,19 @@ use super::{profiles::Locked, secrets::Sensitive};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::Path,
     sync::{LazyLock, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const STORE: &str = "rules.dat";
+#[path = "routing/apps.rs"]
+mod apps;
+use apps::{Binding, Kind};
+pub use apps::{Digest, Install, Key, add_app, all_matches, app_identity, app_installation, change_row, exclude_all, needs_original, rebind};
+pub(crate) use apps::remember_app;
+
+// Never overwrite the beta.2 store during an upgrade or while a rollback is possible.
+const STORE: &str = "rules-v2.dat";
+const PREVIOUS: &str = "rules.dat";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const LEGACY_DIRECT: &str = "direct.dat";
 const LEGACY_HINTS: &str = "hints.dat";
@@ -22,6 +29,8 @@ const CRITICAL: &[&str] = &[
 ];
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static RESET: AtomicU64 = AtomicU64::new(0);
+static ACKNOWLEDGED: AtomicU64 = AtomicU64::new(0);
+static DATA_ID: AtomicU64 = AtomicU64::new(0);
 static VIEW_ID: AtomicU64 = AtomicU64::new(0);
 // Separate from the user's route table: connection health is not a learned rule.
 static INTERNET: RwLock<&'static str> = RwLock::new("pending");
@@ -60,6 +69,7 @@ pub(crate) fn telemetry_ms() -> u64 {
 #[derive(Clone)]
 pub struct Route {
     pub name: String,
+    pub hash: Option<Digest>,
     pub reason: &'static str,
     pub app: bool,
     pub last_seen: u64,
@@ -79,7 +89,7 @@ struct State {
     excluded: BTreeSet<(bool, String)>,
     learning: bool,
     manual_sites: BTreeSet<String>,
-    manual_apps: BTreeSet<(String, [u8; 32])>,
+    apps: BTreeMap<Digest, Binding>,
     scopes: BTreeSet<String>,
     sites: BTreeSet<String>,
     direct_sites: BTreeSet<String>,
@@ -91,7 +101,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             learned: BTreeMap::new(), excluded: BTreeSet::new(), learning: true,
-            manual_sites: BTreeSet::new(), manual_apps: BTreeSet::new(), scopes: BTreeSet::new(),
+            manual_sites: BTreeSet::new(), apps: BTreeMap::new(), scopes: BTreeSet::new(),
             sites: BTreeSet::new(), direct_sites: BTreeSet::new(), direct_apps: BTreeSet::new(),
             error: None,
         }
@@ -115,16 +125,21 @@ pub fn verified() -> bool {
 pub fn snapshot() -> Snapshot {
     let state = STATE.read().unwrap_or_else(|e| e.into_inner());
     let view = VIEW.read().unwrap_or_else(|e| e.into_inner());
-    let mut routes = state.learned.clone();
-    for name in &state.manual_sites {
-        routes.insert((false, name.clone()), Route { name: name.clone(), reason: "manual", app: false, last_seen: 0, active: false });
+    let mut routes = BTreeMap::new();
+    for route in state.learned.values() {
+        routes.insert(route.key(), route.clone());
     }
-    for (name, _) in &state.manual_apps {
-        routes.insert((true, name.clone()), Route { name: name.clone(), reason: "manual", app: true, last_seen: 0, active: false });
+    for name in &state.manual_sites {
+        let row = Route { name: name.clone(), hash: None, reason: "manual", app: false, last_seen: 0, active: false };
+        routes.insert(row.key(), row);
+    }
+    for (&id, app) in &state.apps {
+        if app.kind != Kind::Direct {
+            routes.insert(app.key(id), app.route(id));
+        }
     }
     for route in &view.1 {
-        let key = (route.app, route.name.to_lowercase());
-        if is_direct(&state, &key.1, route.app) { continue; }
+        let key = route.key();
         let mut row = route.clone();
         if let Some(saved) = routes.get(&key) {
             row.reason = saved.reason;
@@ -132,16 +147,32 @@ pub fn snapshot() -> Snapshot {
         }
         routes.insert(key, row);
     }
+    let routes: Vec<_> = routes.into_values().filter(|r| !is_direct(&state, &r.name, r.app)
+        && !r.hash.is_some_and(|id| state.apps.get(&id).is_some_and(|a| a.kind == Kind::Direct))).collect();
     Snapshot {
         verified: view.0.is_some_and(|t| t.elapsed() < Duration::from_secs(300)),
-        saved_count: routes.values().filter(|r| !is_direct(&state, &r.name, r.app)).count(),
-        routes: routes.into_values().filter(|r| !is_direct(&state, &r.name, r.app)).collect(),
+        saved_count: routes.len(),
+        routes,
+    }
+}
+
+impl Route {
+    pub fn key(&self) -> Key {
+        Key { name: self.name.clone(), app: self.app, hash: self.hash }
     }
 }
 
 pub(crate) fn publish(proof: Option<Instant>, routes: Vec<Route>) {
     *VIEW.write().unwrap_or_else(|e| e.into_inner()) = (proof, routes);
     VIEW_ID.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn publish_current(generation: (u64, u64), proof: Option<Instant>, routes: Vec<Route>) {
+    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
+    if generation == revisions() {
+        *view = (proof, routes);
+        VIEW_ID.fetch_add(1, Ordering::Release);
+    }
 }
 
 fn canonical(name: &str, app: bool) -> io::Result<String> {
@@ -185,7 +216,7 @@ fn reason_from(code: u8) -> io::Result<&'static str> {
 // Each row is type, reason, timestamp, name length, and UTF-8 name.
 // Learned and excluded rows share one atomic DPAPI-protected replacement.
 fn encode(state: &State) -> io::Result<Sensitive<Vec<u8>>> {
-    let mut bytes = Sensitive(b"RLR1".to_vec());
+    let mut bytes = Sensitive(b"RLR2".to_vec());
     for ((app, name), route) in &state.learned {
         bytes.0.push(if *app { 1 } else { 0 });
         bytes.0.push(reason_code(route.reason).ok_or(io::ErrorKind::InvalidData)?);
@@ -211,11 +242,9 @@ fn encode(state: &State) -> io::Result<Sensitive<Vec<u8>>> {
     }
     if !state.learning { row(&mut bytes.0, 4, "off")?; }
     for name in &state.manual_sites { row(&mut bytes.0, 5, name)?; }
-    for (name, hash) in &state.manual_apps {
-        use std::fmt::Write;
-        let mut value = format!("{name}|");
-        for byte in hash { write!(value, "{byte:02x}").unwrap(); }
-        row(&mut bytes.0, 6, &value)?;
+    for (&hash, binding) in &state.apps {
+        let (tag, value) = binding.encode(hash);
+        row(&mut bytes.0, tag, &value)?;
     }
     for name in &state.scopes { row(&mut bytes.0, 7, name)?; }
     if bytes.0.len() > MAX_BYTES { return Err(io::ErrorKind::OutOfMemory.into()); }
@@ -223,7 +252,8 @@ fn encode(state: &State) -> io::Result<Sensitive<Vec<u8>>> {
 }
 
 fn decode(bytes: &[u8]) -> io::Result<State> {
-    let mut data = bytes.strip_prefix(b"RLR1").ok_or(io::ErrorKind::InvalidData)?;
+    let legacy = bytes.starts_with(b"RLR1");
+    let mut data = bytes.strip_prefix(if legacy { b"RLR1" } else { b"RLR2" }).ok_or(io::ErrorKind::InvalidData)?;
     let mut state = State::default();
     while !data.is_empty() {
         if data.len() < 12 { return Err(io::ErrorKind::InvalidData.into()); }
@@ -232,7 +262,7 @@ fn decode(bytes: &[u8]) -> io::Result<State> {
         let timestamp = u64::from_le_bytes(data[2..10].try_into().unwrap());
         let len = u16::from_le_bytes(data[10..12].try_into().unwrap()) as usize;
         data = &data[12..];
-        if len == 0 || data.len() < len || kind > 7 { return Err(io::ErrorKind::InvalidData.into()); }
+        if len == 0 || data.len() < len || kind > 10 || (legacy && kind > 7) { return Err(io::ErrorKind::InvalidData.into()); }
         let raw = std::str::from_utf8(&data[..len]).map_err(|_| io::ErrorKind::InvalidData)?;
         if kind >= 4 {
             if code != 0 || timestamp != 0 { return Err(io::ErrorKind::InvalidData.into()); }
@@ -244,17 +274,9 @@ fn decode(bytes: &[u8]) -> io::Result<State> {
                     let inserted = if kind == 5 { state.manual_sites.insert(name) } else { state.scopes.insert(name) };
                     if !inserted { return Err(io::ErrorKind::InvalidData.into()); }
                 }
-                6 => {
-                    let (name, hex) = raw.rsplit_once('|').ok_or(io::ErrorKind::InvalidData)?;
-                    if canonical(name, true).map_err(|_| io::ErrorKind::InvalidData)? != name || hex.len() != 64 {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
-                    let mut hash = [0; 32];
-                    for (i, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-                        fn digit(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b-b'0'), b'a'..=b'f' => Some(b-b'a'+10), _ => None } }
-                        hash[i] = digit(pair[0]).ok_or(io::ErrorKind::InvalidData)? * 16 + digit(pair[1]).ok_or(io::ErrorKind::InvalidData)?;
-                    }
-                    if !state.manual_apps.insert((name.to_owned(), hash)) { return Err(io::ErrorKind::InvalidData.into()); }
+                6 | 8..=10 => {
+                    let (id, binding) = Binding::decode(kind, raw)?;
+                    if state.apps.insert(id, binding).is_some() { return Err(io::ErrorKind::InvalidData.into()); }
                 }
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
@@ -267,7 +289,7 @@ fn decode(bytes: &[u8]) -> io::Result<State> {
         let key = (app, name.clone());
         if kind < 2 {
             let reason = reason_from(code)?;
-            if state.learned.insert(key, Route { name, reason, app, last_seen: timestamp, active: false }).is_some() {
+            if state.learned.insert(key, Route { name, hash: None, reason, app, last_seen: timestamp, active: false }).is_some() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         } else if code != 0 || timestamp != 0 || !state.excluded.insert(key) {
@@ -284,7 +306,7 @@ impl State {
         if !app && CRITICAL.contains(&name.as_str()) { return false; }
         // Reopening detection must not reinstate a previous manual grant.
         if app {
-            self.manual_apps.retain(|(label, _)| label != &name);
+            self.apps.retain(|_, a| a.name != name || a.kind == Kind::Direct);
         } else {
             self.manual_sites.remove(&name);
             self.scopes.remove(&name);
@@ -298,6 +320,13 @@ impl State {
     }
 
     fn reindex(&mut self) {
+        // A scope is explicit consent for its root, even on pre-beta.3 rows
+        // where the only other record of that root was learned.
+        for root in &self.scopes {
+            if !self.manual_sites.contains(root) {
+                self.manual_sites.insert(root.clone());
+            }
+        }
         self.sites = self.learned.keys().filter(|(app, _)| !app).map(|(_, name)| name.clone()).collect();
         self.direct_sites = self.excluded.iter().filter(|(app, _)| !app).map(|(_, name)| name.clone()).collect();
         self.direct_apps = self.excluded.iter().filter(|(app, _)| *app).map(|(_, name)| name.clone()).collect();
@@ -308,8 +337,19 @@ fn save(store: &Locked, state: &State) -> io::Result<()> {
     store.write_data(STORE, &mut encode(state)?.0, MAX_BYTES)
 }
 
+pub fn readiness() -> io::Result<()> {
+    read_rules(&Locked::open()?, false).map(drop)
+}
+
 fn load(store: &Locked) -> io::Result<State> {
+    read_rules(store, true)
+}
+
+fn read_rules(store: &Locked, migrate: bool) -> io::Result<State> {
     if let Some(bytes) = store.read_data(STORE, MAX_BYTES)? {
+        return decode(&bytes.0);
+    }
+    if let Some(bytes) = store.read_data(PREVIOUS, MAX_BYTES)? {
         return decode(&bytes.0);
     }
     let mut state = State::default();
@@ -340,14 +380,14 @@ fn load(store: &Locked) -> io::Result<State> {
             }
             if !is_direct(&state, &name, false) {
                 let key = (false, name.clone());
-                state.learned.insert(key, Route { name, reason: "cached", app: false, last_seen: timestamp, active: false });
+                state.learned.insert(key, Route { name, hash: None, reason: "cached", app: false, last_seen: timestamp, active: false });
             }
             data = &data[len..];
         }
     }
     // The new file is the migration marker. Legacy files remain intact on error.
     state.reindex();
-    if direct.is_some() || hints.is_some() { save(store, &state)?; }
+    if migrate && (direct.is_some() || hints.is_some()) { save(store, &state)?; }
     Ok(state)
 }
 
@@ -356,6 +396,10 @@ fn check(state: &State) -> io::Result<()> {
 }
 
 fn mutate(preferences: bool, f: impl FnOnce(&mut State) -> io::Result<bool>) -> io::Result<()> {
+    transaction(preferences, false, f)
+}
+
+fn transaction(preferences: bool, invalidate: bool, f: impl FnOnce(&mut State) -> io::Result<bool>) -> io::Result<()> {
     let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     check(&state)?;
     let mut next = state.clone();
@@ -364,7 +408,12 @@ fn mutate(preferences: bool, f: impl FnOnce(&mut State) -> io::Result<bool>) -> 
     save(&store, &next)?;
     next.reindex();
     *state = next;
+    if invalidate {
+        RESET.fetch_add(1, Ordering::AcqRel);
+        VIEW.write().unwrap_or_else(|e| e.into_inner()).1.clear();
+    }
     if preferences { REVISION.fetch_add(1, Ordering::Release); }
+    DATA_ID.fetch_add(1, Ordering::Release);
     VIEW_ID.fetch_add(1, Ordering::Release);
     Ok(())
 }
@@ -373,17 +422,21 @@ fn mutate(preferences: bool, f: impl FnOnce(&mut State) -> io::Result<bool>) -> 
 pub(crate) fn reload() -> io::Result<()> {
     let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     *state = load(&Locked::open()?)?;
+    DATA_ID.fetch_add(1, Ordering::Release);
     REVISION.fetch_add(1, Ordering::Release);
     VIEW_ID.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
-pub fn exceptions() -> io::Result<Vec<(String, bool, bool)>> {
+pub fn exceptions() -> io::Result<Vec<(Key, bool)>> {
     let state = STATE.read().unwrap_or_else(|e| e.into_inner());
     check(&state)?;
-    let mut result: Vec<_> = CRITICAL.iter().map(|s| ((*s).to_owned(), false, true)).collect();
+    let mut result: Vec<_> = CRITICAL.iter().map(|s| (
+        Key { name: (*s).to_owned(), app: false, hash: None }, true,
+    )).collect();
     result.extend(state.excluded.iter().filter(|(app, name)| *app || !CRITICAL.contains(&name.as_str()))
-        .map(|(app, name)| (name.clone(), *app, false)));
+        .map(|(app, name)| (Key { name: name.clone(), app: *app, hash: None }, false)));
+    result.extend(state.apps.iter().filter(|(_, a)| a.kind == Kind::Direct).map(|(&id, a)| (a.key(id), false)));
     Ok(result)
 }
 
@@ -409,43 +462,19 @@ pub fn add_site(name: &str) -> io::Result<()> {
     })
 }
 
-/// Identity is the SHA-256 of the UTF-8 lowercased canonical Windows path.
-pub fn app_identity(path: &Path) -> io::Result<(String, [u8; 32])> {
-    use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
-    if !path.is_absolute() { return Err(io::ErrorKind::InvalidInput.into()); }
-    let path = std::fs::canonicalize(path)?;
-    let name = path.file_name().and_then(|s| s.to_str()).ok_or(io::ErrorKind::InvalidInput)?;
-    let name = canonical(name, true)?;
-    let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-    let path = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else {
-        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
-    };
-    let normalized = path.replace('/', "\\").to_lowercase();
-    let len = u32::try_from(normalized.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut hash = [0u8; 32];
-    let status = unsafe {
-        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, normalized.as_ptr(), len, hash.as_mut_ptr(), 32)
-    };
-    if status < 0 { return Err(io::ErrorKind::Other.into()); }
-    Ok((name, hash))
-}
-
-pub fn add_app(path: &Path) -> io::Result<()> {
-    let (name, hash) = app_identity(path)?;
-    mutate(true, |state| {
-        if is_direct(state, &name, true) { return Err(io::ErrorKind::PermissionDenied.into()); }
-        Ok(state.manual_apps.insert((name, hash)))
-    })
-}
-
 pub fn manual_sites() -> Vec<String> {
     STATE.read().unwrap_or_else(|e| e.into_inner()).manual_sites.iter().cloned().collect()
 }
 
-pub fn manual_apps() -> Vec<(String, [u8; 32])> {
-    STATE.read().unwrap_or_else(|e| e.into_inner()).manual_apps.iter().cloned().collect()
+pub(crate) fn selected_apps() -> Vec<(String, Digest)> {
+    let state = STATE.read().unwrap_or_else(|e| e.into_inner());
+    state.apps.iter().filter(|(_, a)| a.kind != Kind::Direct && !is_direct(&state, &a.name, true))
+        .map(|(&id, a)| (a.name.clone(), id)).collect()
+}
+
+pub(crate) fn exact_exclusions() -> BTreeSet<Digest> {
+    STATE.read().unwrap_or_else(|e| e.into_inner()).apps.iter()
+        .filter(|(_, a)| a.kind == Kind::Direct).map(|(&id, _)| id).collect()
 }
 
 // The PSL policy independently rejects public suffixes, shared tenants and
@@ -466,6 +495,7 @@ pub fn cover(name: &str) -> io::Result<()> {
         if !state.manual_sites.contains(&name) && !state.learned.contains_key(&(false, name.clone())) {
             return Err(io::ErrorKind::NotFound.into());
         }
+        state.manual_sites.insert(name.clone());
         Ok(state.scopes.insert(name))
     })
 }
@@ -483,32 +513,69 @@ pub fn forced(name: &str) -> bool {
         name == *scope || name.strip_suffix(scope).is_some_and(|prefix| prefix.ends_with('.')))
 }
 
-pub fn exclude_target(name: &str, app: bool) -> io::Result<()> {
-    let name = canonical(name, app)?;
-    mutate(true, |state| Ok(state.exclude(name, app)))
-}
-
-pub fn include_target(name: &str, app: bool) -> io::Result<()> {
-    let name = canonical(name, app)?;
-    mutate(true, |state| state.include(name, app))
+pub fn exclude_site(name: &str) -> io::Result<()> {
+    let name = canonical(name, false)?;
+    mutate(true, |state| Ok(state.exclude(name, false)))
 }
 
 
-pub fn reset() -> io::Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ResetPreview {
+    pub removed: usize,
+    pub kept: usize,
+    revision: u64,
+}
+
+impl State {
+    fn preview(&self) -> ResetPreview {
+        ResetPreview {
+            removed: self.learned.keys().filter(|(app, name)| *app || !self.manual_sites.contains(name)).count()
+                + self.apps.values().filter(|a| a.kind == Kind::Learned).count(),
+            kept: self.manual_sites.len() + self.apps.values().filter(|a| a.kind != Kind::Learned).count()
+                + self.scopes.len() + self.excluded.len(),
+            revision: DATA_ID.load(Ordering::Acquire),
+        }
+    }
+
+    fn reset_learned(&mut self, store: &Locked, preview: ResetPreview) -> io::Result<()> {
+        if self.preview() != preview {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let mut next = self.clone();
+        next.learned.clear();
+        next.apps.retain(|_, a| a.kind != Kind::Learned);
+        next.reindex();
+        save(store, &next)?;
+        *self = next;
+        Ok(())
+    }
+}
+
+pub fn reset_preview() -> io::Result<ResetPreview> {
+    let state = STATE.read().unwrap_or_else(|e| e.into_inner());
+    check(&state)?;
+    Ok(state.preview())
+}
+
+pub fn reset(preview: ResetPreview) -> io::Result<u64> {
     let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     check(&state)?;
-    let mut next = state.clone();
-    next.learned.clear();
-    next.manual_sites.clear();
-    next.manual_apps.clear();
-    next.scopes.clear();
-    save(&Locked::open()?, &next)?;
-    next.reindex();
-    *state = next;
-    RESET.fetch_add(1, Ordering::AcqRel);
+    state.reset_learned(&Locked::open()?, preview)?;
+    let epoch = RESET.fetch_add(1, Ordering::AcqRel) + 1;
+    DATA_ID.fetch_add(1, Ordering::Release);
     REVISION.fetch_add(1, Ordering::Release);
+    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
+    view.1.clear();
     VIEW_ID.fetch_add(1, Ordering::Release);
-    Ok(())
+    Ok(epoch)
+}
+
+pub(crate) fn acknowledge(epoch: u64) {
+    ACKNOWLEDGED.fetch_max(epoch, Ordering::Release);
+}
+
+pub fn synchronized(epoch: u64) -> bool {
+    ACKNOWLEDGED.load(Ordering::Acquire) >= epoch
 }
 
 pub(crate) fn cached_names() -> Vec<String> {
@@ -524,9 +591,10 @@ pub(crate) fn saved(name: &str) -> bool {
     state.sites.contains(name) && !is_direct(&state, name, false)
 }
 
-pub(crate) fn remember_verified(name: &str, app: bool, reason: &'static str, reset_revision: u64) -> io::Result<()> {
+pub(crate) fn remember_verified(name: &str, reason: &'static str, reset_revision: u64) -> io::Result<()> {
+    let app = false;
     let name = canonical(name, app)?;
-    if (!app && name.parse::<std::net::IpAddr>().is_ok()) || reason_code(reason).is_none() {
+    if name.parse::<std::net::IpAddr>().is_ok() || reason_code(reason).is_none() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let timestamp = now();
@@ -547,9 +615,15 @@ pub(crate) fn remember_verified(name: &str, app: bool, reason: &'static str, res
         let previous = state.learned.get(&key);
         let reason = if reason == "cached" { previous.map_or(reason, |r| r.reason) } else { reason };
         if previous.is_some_and(|r| r.reason == reason && r.last_seen >= timestamp) { return Ok(false); }
-        state.learned.insert(key, Route { name, reason, app, last_seen: timestamp, active: false });
+        state.learned.insert(key, Route { name, hash: None, reason, app, last_seen: timestamp, active: false });
         Ok(true)
     })
+}
+
+pub(crate) fn network_changed() {
+    RESET.fetch_add(1, Ordering::AcqRel);
+    REVISION.fetch_add(1, Ordering::Release);
+    publish(None, Vec::new());
 }
 
 pub(crate) fn revisions() -> (u64, u64) {

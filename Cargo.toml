@@ -1,6 +1,6 @@
 [package]
 name = "routeleap"
-version = "0.3.0-beta.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.101"
 license = "AGPL-3.0-only"
@@ -10,7 +10,7 @@ default-run = "routeleap-desktop"
 [features]
 default = ["desktop"]
 dev-live = []
-desktop = ["dev-live", "dep:ring", "dep:semver", "windows-sys/Win32_Graphics_GdiPlus", "windows-sys/Win32_Networking_WinHttp"]
+desktop = ["dev-live", "dep:ring", "dep:semver", "windows-sys/Win32_Graphics_GdiPlus", "windows-sys/Win32_Networking_WinHttp", "windows-sys/Win32_System_RemoteDesktop"]
 
 [[bin]]
 name = "routeleap-desktop"

@@ -21,6 +21,7 @@ use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnv
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetCurrentProcess, OpenProcess,
     OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramFiles, SHGetKnownFolderPath,
@@ -144,6 +145,10 @@ impl ShellUser {
     }
 
     fn launch_panel(&self, panel: &Path) -> io::Result<()> {
+        self.launch(panel, None).map(drop)
+    }
+
+    fn launch(&self, panel: &Path, argument: Option<&str>) -> io::Result<OwnedHandle> {
         let mut environment = null_mut();
         if unsafe { CreateEnvironmentBlock(&mut environment, self.token.as_raw_handle(), 0) } == 0 {
             return Err(io::Error::last_os_error());
@@ -157,6 +162,10 @@ impl ShellUser {
         let mut command = OsString::from("\"");
         command.push(panel.as_os_str());
         command.push("\"");
+        if let Some(argument) = argument {
+            command.push(" ");
+            command.push(argument);
+        }
         let mut command = wide(&command);
         let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
         startup.cb = size_of::<STARTUPINFOW>() as u32;
@@ -168,10 +177,65 @@ impl ShellUser {
         }
         unsafe {
             drop(OwnedHandle::from_raw_handle(process.hThread));
-            drop(OwnedHandle::from_raw_handle(process.hProcess));
+            Ok(OwnedHandle::from_raw_handle(process.hProcess))
         }
-        Ok(())
     }
+}
+
+struct Candidate {
+    process: OwnedHandle,
+    server: crate::first_launch::Server,
+}
+static CANDIDATE: std::sync::Mutex<Option<Candidate>> = std::sync::Mutex::new(None);
+static VERIFIED_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn verify_first_launch() -> io::Result<()> {
+    let mut slot = CANDIDATE.lock().map_err(|_| io::Error::other("First-launch lock poisoned"))?;
+    if slot.is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let before = crate::local_dns::snapshot()?;
+    let user = ShellUser::current()?;
+    let server = crate::first_launch::Server::create()?;
+    let process = user.launch(&panel_path()?, Some(&server.argument()))?;
+    *slot = Some(Candidate { process, server });
+    let candidate = slot.as_mut().unwrap();
+    candidate.server.accept(&candidate.process)?;
+    if before != crate::local_dns::snapshot()? {
+        return Err(io::Error::other("DNS configuration changed during first launch"));
+    }
+    Ok(())
+}
+
+fn stop_candidate(process: &OwnedHandle) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    let raw = process.as_raw_handle();
+    if unsafe { TerminateProcess(raw, 1) } == 0 {
+        let error = io::Error::last_os_error();
+        if unsafe { WaitForSingleObject(raw, 0) } != WAIT_OBJECT_0 {
+            return Err(error);
+        }
+    }
+    match unsafe { WaitForSingleObject(raw, 5000) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn finish_first_launch(committed: bool) -> io::Result<()> {
+    let candidate = CANDIDATE.lock().map_err(|_| io::Error::other("First-launch lock poisoned"))?.take();
+    let Some(mut candidate) = candidate else { return Ok(()) };
+    if committed {
+        if let Err(error) = candidate.server.commit() {
+            stop_candidate(&candidate.process)?;
+            return Err(error);
+        }
+        VERIFIED_LAUNCH.store(true, std::sync::atomic::Ordering::Release);
+    } else {
+        stop_candidate(&candidate.process)?;
+    }
+    Ok(())
 }
 
 fn panel_path() -> io::Result<PathBuf> {
@@ -210,7 +274,7 @@ fn interactive() -> io::Result<()> {
                 if selected_startup != autostart { startup(&panel, selected_startup)?; }
                 Ok(())
             })?;
-            if ui::finished()? {
+            if ui::finished()? && !VERIFIED_LAUNCH.load(std::sync::atomic::Ordering::Acquire) {
                 user.launch_panel(&panel)?;
             }
             Ok(())
@@ -231,7 +295,6 @@ fn interactive() -> io::Result<()> {
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
-    let cli = !args.is_empty();
     let result = (|| {
         if !elevated()? {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Yönetici onayı gerekiyor"));
@@ -243,7 +306,10 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 let user = ShellUser::current()?;
                 let panel = panel_path()?;
                 files::install()?;
-                user.launch_panel(&panel)
+                if !VERIFIED_LAUNCH.load(std::sync::atomic::Ordering::Acquire) {
+                    user.launch_panel(&panel)?;
+                }
+                Ok(())
             }
             [operation] if operation == "--setup-uninstall-keep" => {
                 let user = ShellUser::current()?;
@@ -254,8 +320,18 @@ pub fn run(args: &[String]) -> io::Result<()> {
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "Geçersiz kurulum seçeneği")),
         }
     })();
-    if !cli && let Err(error) = &result && error.kind() != io::ErrorKind::Interrupted {
-        message(&format!("İşlem tamamlanamadı:\n{error}"), MB_OK | MB_ICONERROR);
+    if let Err(error) = &result && error.kind() != io::ErrorKind::Interrupted {
+        let reason = match error.kind() {
+            io::ErrorKind::PermissionDenied => "İzin verilmedi / Permission denied",
+            io::ErrorKind::TimedOut => "İşlem zaman aşımına uğradı / Operation timed out",
+            io::ErrorKind::InvalidData => "Doğrulama başarısız / Verification failed",
+            _ => "İşlem tamamlanamadı / Operation failed",
+        };
+        let installed = match files::recovered_version() {
+            Some(version) => format!("Kurtarılan doğrulanmış sürüm / Verified recovered version: {version}"),
+            None => "Kurtarılan sürüm doğrulanamadı / Recovered version could not be verified".to_owned(),
+        };
+        message(&format!("{reason}\n{installed}\nRouteLeap’i kapatıp yeniden deneyin; sorun sürerse kurulum paketini yeniden indirin. / Close RouteLeap and retry; if the problem persists, download the setup package again."), MB_OK | MB_ICONERROR);
     }
     result
 }

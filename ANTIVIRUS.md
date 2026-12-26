@@ -1,6 +1,6 @@
 # Antivirus detections and releases
 
-RouteLeap's privileged Windows service, session workers and WinDivert components can attract security software scrutiny. A detection is not proof that a file is safe or malicious. The beta candidate is unsigned; an expected digest alone does not establish publisher identity. Obtain packages only through a trusted channel and independently verify their provenance and digest. Never disable antivirus, add broad exclusions, bypass warnings or restore a file merely to make the app work.
+RouteLeap's privileged Windows service, session workers and WinDivert components can attract security software scrutiny. A detection is not proof that a file is safe or malicious. An Ed25519 signature on `SHA256SUMS` is not a Windows publisher signature. Check the release notes for Authenticode status; SmartScreen may warn about an unsigned build. Obtain packages only through a trusted channel and independently verify their provenance and digest. Never disable antivirus, add broad exclusions, bypass warnings or restore a file merely to make the app work.
 
 ## If a file is quarantined
 

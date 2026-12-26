@@ -134,15 +134,6 @@ impl Evidence {
         self.prefixes.clear();
     }
 
-    pub(in crate::automatic) fn exclude_apps(&mut self, apps: &[u64]) {
-        self.queries.retain(|q| !apps.contains(&q.app));
-        self.attempts.retain(|a| !apps.contains(&a.app));
-        self.transports.retain(|a| !apps.contains(&a.app));
-        self.seen.retain(|s| !apps.contains(&s.app));
-        self.signals.retain(|s| !apps.contains(&s.app));
-        self.prefixes.clear();
-    }
-
     fn expire(&mut self, now: u64) {
         self.queries.retain(|q| now < q.until);
         self.prefixes.retain(|p| now < p.until);

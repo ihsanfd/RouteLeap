@@ -665,17 +665,32 @@ fn run(
         require_wiresock_closed()?;
         let mut pipe = worker.data.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let stop = AtomicBool::new(false);
+        let invalidated = AtomicBool::new(false);
         let revalidate = || {
             let Some(panel) = panel else { return Ok(true) };
+            if !invalidated.swap(true, Ordering::AcqRel) {
+                crate::routing::network_changed();
+            }
             (panel.prewarm)();
             let refreshed = crate::tunnel::profiles::load(panel.peer_addresses)?;
-            Ok(refreshed.endpoint() == original_endpoint)
+            let same = refreshed.endpoint() == original_endpoint;
+            if same {
+                invalidated.store(false, Ordering::Release);
+            }
+            Ok(same)
         };
         let result = thread::scope(|scope| {
-            let pump = scope.spawn(|| bridge::run(
-                &mut tunnel, &mut pipe, spec, &stop, &counters,
-                panel.map(|p| (p.resumes, p.resume_at_start)), &revalidate,
-            ));
+            let pump = scope.spawn(|| {
+                let result = bridge::run(
+                    &mut tunnel, &mut pipe, spec, &stop, &counters,
+                    panel.map(|p| (p.resumes, p.resume_at_start)), &revalidate,
+                );
+                if panel.is_some() && result.as_ref().is_err_and(bridge::NetworkChanged::matches)
+                    && !invalidated.swap(true, Ordering::AcqRel) {
+                    crate::routing::network_changed();
+                }
+                result
+            });
             struct Halt<'a>(&'a AtomicBool);
             impl Drop for Halt<'_> {
                 fn drop(&mut self) {

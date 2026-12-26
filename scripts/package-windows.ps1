@@ -10,10 +10,12 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = [IO.Path]::GetFullPath("$PSScriptRoot/..")
 $inputs = "$root/.local/windivert-pc11"
-$target = "$root/.local/target"
+$packageVersion = (Select-String -LiteralPath "$root/Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+(?:-beta\.\d+)?)"$').Matches.Groups[1].Value
+if (!$packageVersion) { throw 'Invalid package version' }
+$target = "$root/.local/target/$packageVersion"
 $stage = "$target/desktop-payload"
 $buildTarget = "$target/desktop"
-$rawHelper = [IO.Path]::Combine($root, 'out', 'RouteLeapService-desktop-unsigned.exe')
+$rawHelper = Join-Path $target 'RouteLeapService-desktop-unsigned.exe'
 if ([bool]$env:ROUTELEAP_UPDATE_REPO -ne [bool]$env:ROUTELEAP_UPDATE_KEY) { throw 'Supply both ROUTELEAP_UPDATE_REPO and ROUTELEAP_UPDATE_KEY, or neither' }
 if ($env:ROUTELEAP_UPDATE_REPO) {
     if ($env:ROUTELEAP_UPDATE_REPO -cnotmatch '\A(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/RouteLeap\z') { throw 'Update repository must be owner/RouteLeap' }
@@ -24,7 +26,7 @@ if ([bool]$SignedHelper -ne [bool]$SignerSha256) { throw 'Supply both SignedHelp
 if ($SignedHelper -and [IO.Path]::GetFullPath($SignedHelper, $root) -eq $rawHelper) {
     throw 'SignedHelper must not be the unsigned handoff path'
 }
-$output = "$root/out/RouteLeap-Setup.exe"
+$output = "$target/RouteLeap-Setup.exe"
 Remove-Item Env:ROUTELEAP_PACKET_SHA256, Env:ROUTELEAP_PACKET_SIGNER -ErrorAction SilentlyContinue
 Remove-Item Env:ROUTELEAP_DEV_PACKET_SHA256 -ErrorAction SilentlyContinue
 $env:CARGO_HOME = "$root/.local/cargo"
@@ -100,12 +102,19 @@ function New-DesktopResources([string]$Version) {
         if (!$manifest.Contains('level="asInvoker"')) { throw 'Panel execution level missing' }
         [IO.File]::WriteAllText("$res/panel.manifest", $manifest)
         [IO.File]::WriteAllText("$res/setup.manifest", $manifest.Replace('level="asInvoker"', 'level="requireAdministrator"'))
-        foreach ($name in 'RouteLeap', 'RouteLeap-Setup') {
-            $description = if ($name -eq 'RouteLeap') { 'RouteLeap' } else { 'RouteLeap Setup' }
-            $manifestName = if ($name -eq 'RouteLeap') { 'panel.manifest' } else { 'setup.manifest' }
+        foreach ($name in 'RouteLeap', 'RouteLeap-Setup', 'RouteLeapService') {
+            $description = switch ($name) {
+                'RouteLeap'        { 'RouteLeap' }
+                'RouteLeap-Setup'  { 'RouteLeap Setup' }
+                'RouteLeapService' { 'RouteLeap Service' }
+            }
+            # SCM launches the service; it needs version metadata but no UI manifest.
+            $ui = if ($name -ne 'RouteLeapService') {
+                $manifestName = if ($name -eq 'RouteLeap') { 'panel.manifest' } else { 'setup.manifest' }
+                "1 ICON `"RouteLeap.ico`"`n1 24 `"$manifestName`""
+            }
             @"
-1 ICON "RouteLeap.ico"
-1 24 "$manifestName"
+$ui
 1 VERSIONINFO
 FILEVERSION $numbers
 PRODUCTVERSION $numbers
@@ -155,7 +164,8 @@ try {
     $featureFlags = @('--no-default-features', '--features', 'desktop')
     $metadata = & "$root/.local/rust/bin/cargo.exe" metadata --format-version 1 @featureFlags --locked --offline --filter-platform x86_64-pc-windows-gnu | ConvertFrom-Json
     $version = ($metadata.packages | Where-Object { $_.id -in $metadata.workspace_members }).version
-    $panelRes, $setupRes = New-DesktopResources $version
+    if ($version -cne $packageVersion) { throw 'Cargo package version mismatch' }
+    $panelRes, $setupRes, $serviceRes = New-DesktopResources $version
     $notices = [Text.StringBuilder]::new()
     [void]$notices.AppendLine('WinDivert 2.2.2-A (x64) | LGPLv3 or GPLv2').AppendLine('Copyright © Basil 2011-2022').AppendLine('Upstream: https://github.com/basil00/WinDivert').AppendLine('Bundled: WinDivert-LICENSE.txt, WinDivert-README.txt, WinDivert-2.2.2-Source.zip').AppendLine()
     [void]$notices.AppendLine('Public Suffix List | MPL-2.0 (Mozilla and contributors)').AppendLine('Source and license: https://publicsuffix.org/list/public_suffix_list.dat / https://mozilla.org/MPL/2.0/').AppendLine('Modified offline ASCII snapshot supplied in src/public-suffixes.txt.').AppendLine()
@@ -176,7 +186,7 @@ try {
         }
     }
     $payload['ThirdPartyNotices.txt'] = [Text.Encoding]::UTF8.GetBytes($notices.ToString())
-    & "$root/.local/rust/bin/cargo.exe" build --bin routeleap-packet --locked --release --offline @featureFlags --target-dir $buildTarget
+    & "$root/.local/rust/bin/cargo.exe" rustc --bin routeleap-packet --locked --release --offline @featureFlags --target-dir $buildTarget -- $serviceRes
     $unsigned = [IO.File]::ReadAllBytes("$buildTarget/release/routeleap-packet.exe")
     Assert-X64 $unsigned 'unsigned packet helper'
     [IO.File]::WriteAllBytes($rawHelper, $unsigned)
@@ -202,9 +212,10 @@ try {
     # Separate target tree: never replace the normal panel with a self-embedding build.
     $setupTarget = "$target/desktop-setup"
     & "$root/.local/rust/bin/cargo.exe" rustc @flags --target-dir $setupTarget -- --cfg routeleap_setup -Dwarnings $setupRes
-    foreach ($path in "$buildTarget/release/$panelBin.exe", "$setupTarget/release/$panelBin.exe") {
-        if ([Diagnostics.FileVersionInfo]::GetVersionInfo($path).ProductVersion -ne $version) {
-            throw 'Desktop version resource mismatch'
+    foreach ($path in "$stage/RouteLeapService.exe", "$stage/RouteLeap.exe", "$setupTarget/release/$panelBin.exe") {
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+        if ($info.ProductVersion -cne $version -or $info.FileVersion -cne $version) {
+            throw "Version resource mismatch: $([IO.Path]::GetFileName($path))"
         }
     }
     $image = [IO.File]::ReadAllBytes("$setupTarget/release/$panelBin.exe")

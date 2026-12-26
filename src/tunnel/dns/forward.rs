@@ -18,6 +18,9 @@ use super::{MAX_PACKET, name, parse_answers, response, u16_at};
 const LIMIT: usize = 256;
 const CLIENT_LIMIT: usize = 64;
 const DEADLINE: Duration = Duration::from_secs(2);
+// Only for speculative TLS classification of an otherwise normal A reply.
+// Known block-page and already-routed answers keep the full verification budget.
+const DIRECT_HOLD: Duration = Duration::from_millis(135);
 
 /// A decision must be queued without blocking the resolver. Return false if it
 /// cannot be queued; otherwise send the decision on `reply` before `deadline`.
@@ -28,6 +31,8 @@ pub(crate) struct DnsCheck {
     pub original: Ipv4Addr,
     pub clean: Vec<(Ipv4Addr, u32)>,
     pub deadline: Instant,
+    pub observed: Instant,
+    pub revisions: (u64, u64),
     pub reply: SyncSender<bool>,
 }
 
@@ -40,6 +45,8 @@ enum Stage {
     Physical(UdpSocket),
     Direct {
         original: Vec<u8>,
+        release: Instant,
+        revisions: (u64, u64),
         reply: Receiver<bool>,
     },
     PhysicalTcp {
@@ -54,6 +61,7 @@ enum Stage {
     Decision {
         original: Vec<u8>,
         clean: Vec<(Ipv4Addr, u32)>,
+        revisions: (u64, u64),
         reply: Receiver<bool>,
     },
 }
@@ -64,6 +72,7 @@ struct Pending {
     domain: Option<String>,
     clients: Vec<Client>,
     deadline: Instant,
+    revisions: (u64, u64),
     retry_at: Instant,
     next_server: usize,
     // Index in this iteration's WSAPoll result; moves with swap_remove.
@@ -217,6 +226,8 @@ fn direct_stage(p: &Pending, packet: &[u8], decide: &impl Fn(DnsCheck) -> bool) 
         original: Ipv4Addr::UNSPECIFIED,
         clean: ips,
         deadline: p.deadline,
+        observed: Instant::now(),
+        revisions: p.revisions,
         reply,
     }).then_some(rx)
 }
@@ -362,13 +373,21 @@ fn forward_udp(
                 deliver(&local, &[Client { addr, id, limit }], &packet);
                 continue;
             }
-            if let Some(existing) = pending.iter_mut().find(|p| p.query[2..] == query[2..]) {
-                if existing.clients.len() < CLIENT_LIMIT {
-                    existing.clients.push(Client { addr, id, limit });
+            let revisions = crate::routing::revisions();
+            if let Some(existing) = pending.iter_mut().find(|p| p.revisions == revisions && p.query[2..] == query[2..]) {
+                if !existing.clients.iter().any(|client| client.addr == addr && client.id == id) {
+                    if existing.clients.len() < CLIENT_LIMIT {
+                        existing.clients.push(Client { addr, id, limit });
+                    } else {
+                        let packet = response(query, &wire, kind, 2, &[]);
+                        deliver(&local, &[Client { addr, id, limit }], &packet);
+                    }
                 }
                 continue;
             }
             if pending.len() >= LIMIT {
+                let packet = response(query, &wire, kind, 2, &[]);
+                deliver(&local, &[Client { addr, id, limit }], &packet);
                 continue;
             }
             let (socket, next_server) = match physical(servers, query) {
@@ -382,6 +401,7 @@ fn forward_udp(
                 domain,
                 clients: vec![Client { addr, id, limit }],
                 deadline: Instant::now() + DEADLINE,
+                revisions,
                 retry_at: Instant::now() + DEADLINE / 2,
                 next_server,
                 poll_slot: usize::MAX,
@@ -426,8 +446,11 @@ fn forward_udp(
                 original: *ip,
                 clean: clean.clone(),
                 deadline: p.deadline,
+                observed: Instant::now(),
+                revisions: p.revisions,
                 reply: tx,
             };
+            let revisions = check.revisions;
             let original = std::mem::take(match &mut p.stage {
                 Stage::Tunnel { original, .. } => original,
                 _ => unreachable!(),
@@ -436,6 +459,7 @@ fn forward_udp(
             p.stage = Stage::Decision {
                 original,
                 clean,
+                revisions,
                 reply: rx,
             };
         }
@@ -531,13 +555,14 @@ fn forward_udp(
                         } else {
                             None
                         };
-                        if let Some((ip, _)) = candidate {
+                        if let Some((ip, _)) = candidate.filter(|_| p.revisions == crate::routing::revisions()) {
                             if let Err(original)=tunnel_question(p,original,ip,&mut used_ids,&mut next_id,&upstream) {
                                 deliver(&local, &p.clients, &original);
                                 remove = true;
                             }
-                        } else if let Some(reply) = direct_stage(p, &original, &decide) {
-                            p.stage = Stage::Direct { original, reply };
+                        } else if p.revisions == crate::routing::revisions()
+                            && let Some(reply) = direct_stage(p, &original, &decide) {
+                            p.stage = Stage::Direct { original, release: Instant::now() + DIRECT_HOLD, revisions: p.revisions, reply };
                         } else {
                             deliver(&local, &p.clients, &original);
                             remove = true;
@@ -545,8 +570,8 @@ fn forward_udp(
                     }
                 }
                 match &p.stage {
-                    Stage::Direct { original, reply } => match reply.try_recv() {
-                        Ok(true) if crate::routing::learning() && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
+                    Stage::Direct { original, release, revisions, reply } => match reply.try_recv() {
+                        Ok(true) if *revisions == crate::routing::revisions() && crate::routing::learning() && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
                             if let Some(ip)=parse_answers(original,&p.query,&p.wire,1,true)
                                 .and_then(|(_,ips)|ips.first().map(|r|r.0)) {
                                 let bytes=original.clone();
@@ -559,7 +584,7 @@ fn forward_udp(
                                 remove=true;
                             }
                         }
-                        Err(TryRecvError::Empty)=>(),
+                        Err(TryRecvError::Empty) if Instant::now() < *release && *revisions == crate::routing::revisions() => (),
                         _=>{
                             deliver(&local, &p.clients, original);
                             remove = true;
@@ -569,14 +594,16 @@ fn forward_udp(
                     Stage::Decision {
                         original,
                         clean,
+                        revisions,
                         reply,
                     } => match reply.try_recv() {
-                        Ok(true) => {
+                        Ok(true) if *revisions == crate::routing::revisions()
+                            && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
                             let packet = response(&p.query, &p.wire, 1, 0, clean);
                             deliver(&local, &p.clients, &packet);
                             remove = true;
                         }
-                        Ok(false) | Err(TryRecvError::Disconnected) => {
+                        Ok(_) | Err(TryRecvError::Disconnected) => {
                             deliver(&local, &p.clients, original);
                             remove = true;
                         }

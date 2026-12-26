@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Per-trial IPv4 flow authorization and address translation.
 pub(super) mod media;
+pub(super) mod observation;
 use crate::automatic::{bridge::{Spec, SlotMask, SLOTS}, owner, packet::Tuple, split::Trial};
 use std::{
     collections::HashMap,
@@ -458,6 +459,12 @@ impl Flows {
         if slot.is_none() {
             self.probe.fill(None);
             self.probes = 0;
+            self.flows.clear();
+            self.reverse.clear();
+            self.quic_failed.clear();
+            self.direct.clear();
+            self.direct_overflow = 0;
+            self.next_expiry = u64::MAX;
         }
     }
 
@@ -465,9 +472,27 @@ impl Flows {
         self.associations.retain(|(id, _)| !ids.contains(id));
         for index in (0..self.flows.len()).rev() {
             let flow = &self.flows[index];
-            if ids.contains(&flow.app)
-                || (flow.app == 0 && !flow.slots.is_empty() && owner::application(flow.owner).is_none())
-            {
+            if ids.contains(&flow.app) {
+                self.remove(index);
+            }
+        }
+        self.negative.clear();
+    }
+
+    pub(in crate::automatic) fn forget_global_exception(&mut self, ids: &[u64]) {
+        self.forget_apps(ids);
+        for index in (0..self.flows.len()).rev() {
+            let flow = &self.flows[index];
+            if flow.app == 0 && !flow.slots.is_empty() && owner::application(flow.owner).is_none() {
+                self.remove(index);
+            }
+        }
+    }
+
+    pub(in crate::automatic) fn forget_hash(&mut self, hash: [u8; 32], ids: &[u64]) {
+        self.forget_apps(ids);
+        for index in (0..self.flows.len()).rev() {
+            if owner::observation_identity(self.flows[index].owner, hash) == Some(true) {
                 self.remove(index);
             }
         }

@@ -8,6 +8,8 @@ pub(crate) mod bridge;
 mod nrpt;
 #[cfg(windows)]
 mod divert;
+#[cfg(all(windows, feature = "dev-live"))]
+pub(crate) use divert::publisher;
 #[cfg(any(windows, test))]
 mod driver_evidence;
 #[cfg(windows)]
@@ -82,6 +84,12 @@ pub fn repair_dns() -> io::Result<()> {
     launch::repair_dns()
 }
 
+/// Verify the authenticated panel-to-SCM request channel without changing state.
+#[cfg(all(windows, feature = "desktop"))]
+pub fn service_health() -> io::Result<()> {
+    service::health()
+}
+
 #[cfg(windows)]
 pub fn packet_entry() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -153,7 +161,7 @@ pub struct Stats {
     pub reset_hops: Option<[u8; 2]>,
 }
 
-const WORKER_VERSION: u32 = 0x524c_0007;
+const WORKER_VERSION: u32 = 0x524c_0008;
 const HOPS: usize = 14 * size_of::<u32>();
 type WorkerFrame = [u8; HOPS + 2];
 

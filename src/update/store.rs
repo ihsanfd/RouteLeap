@@ -218,9 +218,19 @@ pub(super) fn elevate(path: &Path) -> io::Result<()> {
     unsafe {
         hr(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32))?;
         let started = ShellExecuteExW(&mut info);
+        let start_error = (started == 0).then(io::Error::last_os_error);
         CoUninitialize();
-        if started == 0 || info.hProcess.is_null() {
-            return Err(io::Error::other("Setup elevation failed"));
+        if let Some(error) = start_error {
+            return Err(if error.raw_os_error() == Some(1223) {
+                io::ErrorKind::Interrupted.into()
+            } else {
+                io::ErrorKind::PermissionDenied.into()
+            });
+        }
+        if info.hProcess.is_null() {
+            return Err(io::Error::other(
+                "Kurulum işlemi alınamadı / Setup process unavailable",
+            ));
         }
         let child = OwnedHandle::from_raw_handle(info.hProcess);
         let mut code = 1;

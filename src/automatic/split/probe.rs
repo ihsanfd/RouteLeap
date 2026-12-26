@@ -79,11 +79,9 @@ enum Tls {
     Failed,
     Unknown,
 }
+// A stalled path is inconclusive even when the independent tunnel works.
 fn network_failure(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::ConnectionReset | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    )
+    kind == io::ErrorKind::ConnectionReset
 }
 
 // native-tls does not expose its Windows io::Error. Recognize only explicit
@@ -132,7 +130,7 @@ fn tls(name: &str, ip: Ipv4Addr) -> Tls {
     handshake(name, stream, connector, end)
 }
 
-// Direct probing treats timeouts as inconclusive, unlike the existing recheck.
+// Direct probing treats timeouts as inconclusive.
 pub(super) fn first_tls(name: &str, ip: Ipv4Addr, deadline: Instant) -> Option<bool> {
     if !valid_name(name) || !safe(ip) {
         return None;

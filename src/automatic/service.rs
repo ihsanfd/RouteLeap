@@ -96,6 +96,7 @@ impl Drop for Security {
 enum Request {
     Connect(u128),
     Repair,
+    Health,
 }
 impl Request {
     fn encode(self) -> [u8; HEADER] {
@@ -107,6 +108,7 @@ impl Request {
                 bytes[8..].copy_from_slice(&id.to_le_bytes());
             }
             Self::Repair => bytes[4] = 2,
+            Self::Health => bytes[4] = 3,
         }
         bytes
     }
@@ -123,6 +125,7 @@ impl Request {
         ) {
             (1, id) if id != 0 => Ok(Self::Connect(id)),
             (2, 0) => Ok(Self::Repair),
+            (3, 0) => Ok(Self::Health),
             _ => Err(ERROR_INVALID_DATA),
         }
     }
@@ -264,6 +267,11 @@ pub(super) fn connect(id: u128) -> io::Result<OwnedHandle> {
 #[cfg(feature = "desktop")]
 pub(super) fn repair() -> io::Result<()> {
     request(Request::Repair).map(drop)
+}
+
+#[cfg(feature = "desktop")]
+pub(super) fn health() -> io::Result<()> {
+    request(Request::Health).map(drop)
 }
 
 struct Events {
@@ -552,6 +560,7 @@ fn admit(pipe: &mut File) -> Option<Session> {
         let panel = client(pipe.as_raw_handle()).map_err(|_| ERROR_ACCESS_DENIED)?;
         let error = |e: io::Error| e.raw_os_error().unwrap_or(31) as u32;
         match command {
+            Request::Health => Ok(0),
             Request::Repair => cleanup().map(|_| 0).map_err(error),
             Request::Connect(id) => {
                 let active = Session::start(id, panel).map_err(error)?;

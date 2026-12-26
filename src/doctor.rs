@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Transient doctor state. Only enumerated outcomes may cross the clipboard boundary.
 use crate::routing;
+mod observation;
+pub use observation::{cancel_observation, observing};
+pub(crate) use observation::{observation_command, sample};
 use std::{
     collections::BTreeMap,
     io,
@@ -76,6 +79,7 @@ enum Status {
     #[default]
     Idle,
     Inspecting,
+    Observed,
     Healthy,
     #[cfg(feature = "desktop")]
     Profile,
@@ -95,6 +99,7 @@ impl Status {
         match self {
             Self::Idle => "idle",
             Self::Inspecting => "checking",
+            Self::Observed => "observation-ended",
             Self::Healthy => "ok",
             #[cfg(feature = "desktop")]
             Self::Profile => "profile",
@@ -126,10 +131,13 @@ impl Status {
 #[derive(Default)]
 struct State {
     connected: bool,
-    pending: Option<Option<(String, bool)>>,
+    pending: Option<Option<String>>,
+    site: Option<String>,
+    observation: Option<observation::AppCheck>,
+    stop: Option<u64>,
     status: Status,
     aaaa: Option<bool>,
-    failures: BTreeMap<(bool, String), (u8, Instant)>,
+    failures: BTreeMap<routing::Key, (u8, Instant)>,
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 static REV: AtomicU64 = AtomicU64::new(0);
@@ -149,6 +157,9 @@ pub(crate) fn session(active: bool) {
     s.connected = active;
     if !active {
         s.pending = None;
+        s.site = None;
+        s.stop_observation();
+        s.stop = None;
         s.failures.clear();
         if s.status == Status::Inspecting {
             s.status = Status::Cancelled;
@@ -158,12 +169,11 @@ pub(crate) fn session(active: bool) {
     changed();
 }
 /// The desktop can request only an existing rule or the connection check.
-pub fn request(target: Option<(&str, bool)>) -> io::Result<()> {
-    if let Some((name, app)) = target
-        && !routing::snapshot()
-            .routes
-            .iter()
-            .any(|r| r.name == name && r.app == app)
+pub fn request(target: Option<routing::Key>) -> io::Result<()> {
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    if let Some(key) = &target
+        && ((key.app && key.hash.is_none())
+            || !routing::snapshot().routes.iter().any(|r| r.key() == *key))
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -174,13 +184,24 @@ pub fn request(target: Option<(&str, bool)>) -> io::Result<()> {
     if s.status == Status::Inspecting {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    s.pending = Some(target.map(|(name, app)| (name.to_owned(), app)));
+    s.stop_observation();
+    s.site = None;
+    if let Some(key @ routing::Key { app: true, .. }) = target {
+        s.observation = Some(observation::AppCheck::new(
+            key,
+            NONCE.fetch_add(1, Ordering::Relaxed),
+            Instant::now(),
+        ));
+    } else {
+        s.site = target.map(|key| key.name);
+        s.pending = Some(s.site.clone());
+    }
     s.aaaa = None;
     s.status = Status::Inspecting;
     changed();
     Ok(())
 }
-pub(crate) fn next() -> Option<Option<(String, bool)>> {
+pub(crate) fn next() -> Option<Option<String>> {
     state().pending.take()
 }
 #[cfg(feature = "desktop")]
@@ -199,13 +220,10 @@ pub(crate) fn port_status(value: &'static str) {
     }
     changed();
 }
-pub fn warning(name: &str, app: bool) -> bool {
-    state()
-        .failures
-        .get(&(app, name.to_owned()))
-        .is_some_and(|(n, _)| *n >= 2)
+pub fn warning(key: &routing::Key) -> bool {
+    state().failures.get(key).is_some_and(|(n, _)| *n >= 2)
 }
-pub(crate) fn failure(name: &str, app: bool) {
+pub(crate) fn failure(key: routing::Key) {
     let mut s = state();
     if s.failures.len() >= 4096 {
         s.failures
@@ -214,10 +232,7 @@ pub(crate) fn failure(name: &str, app: bool) {
     if s.failures.len() >= 4096 {
         return;
     }
-    let (count, at) = s
-        .failures
-        .entry((app, name.to_owned()))
-        .or_insert((0, Instant::now()));
+    let (count, at) = s.failures.entry(key).or_insert((0, Instant::now()));
     if at.elapsed() > Duration::from_secs(60) {
         *count = 0;
     }
@@ -228,11 +243,16 @@ pub(crate) fn failure(name: &str, app: bool) {
     }
 }
 pub(crate) fn clear_warnings() {
-    state().failures.clear();
+    let mut s = state();
+    s.stop_observation();
+    s.pending = None;
+    s.site = None;
+    s.status = Status::Cancelled;
+    s.failures.clear();
     changed();
 }
 pub(crate) fn finish(
-    target: Option<&(String, bool)>,
+    target: Option<&str>,
     code: u16,
     proof: bool,
     aaaa: Option<bool>,
@@ -246,11 +266,15 @@ pub(crate) fn finish(
     let mut s = state();
     s.status = status;
     s.aaaa = aaaa;
-    if let Some((name, app)) = target {
-        let key = (*app, name.clone());
+    if let Some(name) = target {
+        let key = routing::Key {
+            name: name.to_owned(),
+            app: false,
+            hash: None,
+        };
         if status != Status::Healthy {
             s.failures.insert(key, (2, Instant::now()));
-        } else if !*app {
+        } else {
             s.failures.remove(&key);
         }
     }
@@ -363,10 +387,16 @@ pub fn summary() -> String {
     )
 }
 pub fn message(english: bool) -> String {
+    let ready = routing::internet() == "verified";
     let s = state();
+    if let Some(check) = &s.observation {
+        return check.text(english, ready);
+    }
     let tr = |tr, en| if english { en } else { tr };
     let text = match s.status {
-        Status::Idle => tr("Bağlantı denetimi hazır.", "Ready to check the connection."),
+        Status::Idle | Status::Observed => {
+            tr("Bağlantı denetimi hazır.", "Ready to check the connection.")
+        }
         Status::Inspecting => tr("Bağlantı denetleniyor…", "Checking connection…"),
         Status::Healthy => tr(
             "Tünel ve TLS doğrulandı. Açık uygulamalar için yeni bağlantı gerekebilir.",
@@ -410,8 +440,11 @@ pub fn message(english: bool) -> String {
         Status::Cancelled => tr("Denetim durduruldu.", "Check cancelled."),
     };
     let aaaa = s.aaaa;
+    let mut msg = s
+        .site
+        .as_ref()
+        .map_or_else(|| text.to_string(), |site| format!("{site}: {text}"));
     drop(s);
-    let mut msg = text.to_string();
     if let Some(ok) = aaaa {
         msg.push_str(if ok {
             tr(" AAAA boş.", " AAAA empty.")

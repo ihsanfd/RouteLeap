@@ -9,6 +9,10 @@ mod installation;
 use routeleap::{automatic, client_hello, tunnel};
 #[cfg(windows)]
 mod brand;
+#[cfg(windows)]
+mod first_launch;
+#[cfg(all(windows, routeleap_setup))]
+mod local_dns;
 #[cfg(all(windows, not(routeleap_setup)))]
 mod daily;
 #[cfg(all(windows, not(routeleap_setup)))]
@@ -46,6 +50,7 @@ fn main() -> std::io::Result<()> {
         None | Some("panel") => product::run(product::Launch::Panel),
         Some("first-connection") => product::run(product::Launch::Connect),
         Some("auto-login") if daily::startup(None)? => product::run(product::Launch::Login),
+        Some(value) if value.starts_with("--first-launch=") => product::run(product::Launch::Panel),
         _ => Err(std::io::ErrorKind::InvalidInput.into()),
     }
 }

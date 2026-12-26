@@ -9,7 +9,31 @@ pub(crate) const REQUEST_LEN: usize = 12 + MAX_NAME;
 const MASK_BYTES: usize = SLOTS / 8;
 const SIGNAL_START: usize = 2 * MASK_BYTES + 8;
 const LABEL_START: usize = SIGNAL_START + 21 + MAX_NAME;
-pub(crate) const FEEDBACK_LEN: usize = LABEL_START + MAX_NAME;
+const HASH_START: usize = LABEL_START + MAX_NAME;
+const OBS_START: usize = HASH_START + 65;
+pub(crate) const FEEDBACK_LEN: usize = OBS_START + 25;
+
+// A lookup accelerator only: admission requires the canonical SHA-256 digest,
+// PID, process creation time and authenticated logon. No path crosses the pipe.
+pub(crate) fn image_tag(name: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    name.hash(&mut h);
+    h.finish()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Observation {
+    pub nonce: u64,
+    pub running: bool,
+    pub uncertain: bool,
+    pub direct: bool,
+    pub tunnel: bool,
+    pub tcp_out: u32,
+    pub tcp_in: u32,
+    pub udp_out: u32,
+    pub udp_in: u32,
+}
 
 pub(crate) fn valid_application(name: &str) -> bool {
     name.len() <= MAX_NAME && name.trim() == name
@@ -100,6 +124,9 @@ pub(crate) struct Feedback {
     pub promoted: u32,
     pub signal: Option<Signal>,
     pub app_label: Option<String>,
+    pub app_hash: Option<[u8; 32]>,
+    pub app_root: Option<[u8; 32]>,
+    pub observation: Option<Observation>,
     pub conflict: bool,
 }
 impl std::fmt::Debug for Feedback {
@@ -140,6 +167,22 @@ impl Feedback {
                 buf[LABEL_START..LABEL_START + label.len()].copy_from_slice(label.as_bytes());
             }
         }
+        if let Some(hash) = self.app_hash {
+            buf[HASH_START] |= 1;
+            buf[HASH_START + 1..HASH_START + 33].copy_from_slice(&hash);
+        }
+        if let Some(root) = self.app_root {
+            buf[HASH_START] |= 2;
+            buf[HASH_START + 33..OBS_START].copy_from_slice(&root);
+        }
+        if let Some(o) = self.observation {
+            buf[OBS_START] = 1 | (u8::from(o.running) << 1) | (u8::from(o.uncertain) << 2)
+                | (u8::from(o.direct) << 3) | (u8::from(o.tunnel) << 4);
+            buf[OBS_START + 1..OBS_START + 9].copy_from_slice(&o.nonce.to_le_bytes());
+            for (i, count) in [o.tcp_out, o.tcp_in, o.udp_out, o.udp_in].iter().enumerate() {
+                buf[OBS_START + 9 + i * 4..OBS_START + 13 + i * 4].copy_from_slice(&count.to_le_bytes());
+            }
+        }
         Ok(())
     }
     pub(crate) fn decode(buf: &[u8]) -> io::Result<Self> {
@@ -159,13 +202,28 @@ impl Feedback {
             app_label: if buf[LABEL_START] == 0 {
                 None
             } else {
-                let label = std::str::from_utf8(&buf[LABEL_START..])
+                let label = std::str::from_utf8(&buf[LABEL_START..HASH_START])
                     .map_err(|_| io::ErrorKind::InvalidData)?.trim_end_matches('\0');
                 if !valid_application(label) {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 Some(label.to_owned())
             },
+            app_hash: (buf[HASH_START] & 1 != 0).then(|| buf[HASH_START + 1..HASH_START + 33].try_into().unwrap()),
+            app_root: (buf[HASH_START] & 2 != 0).then(|| buf[HASH_START + 33..OBS_START].try_into().unwrap()),
+            observation: (buf[OBS_START] & 1 != 0).then(|| {
+                let flags = buf[OBS_START];
+                let count = |i: usize| {
+                    let start = OBS_START + 9 + i * 4;
+                    u32::from_le_bytes(buf[start..start + 4].try_into().unwrap())
+                };
+                Observation {
+                    nonce: u64::from_le_bytes(buf[OBS_START + 1..OBS_START + 9].try_into().unwrap()),
+                    running: flags & 2 != 0, uncertain: flags & 4 != 0,
+                    direct: flags & 8 != 0, tunnel: flags & 16 != 0,
+                    tcp_out: count(0), tcp_in: count(1), udp_out: count(2), udp_in: count(3),
+                }
+            }),
             conflict: buf[SIGNAL_START] == 255,
             active: SlotMask::decode(&buf[..MASK_BYTES]),
             installed: SlotMask::decode(&buf[MASK_BYTES..2 * MASK_BYTES]),
@@ -216,6 +274,8 @@ pub(crate) enum Change {
     Exclude(u16),
     AppException(String, bool),
     ManualApp([u8; 32], bool),
+    ExactException([u8; 32], bool),
+    Observe(u64, Option<([u8; 32], u64)>),
     Repair(Option<u16>),
     Learning(bool),
 }
@@ -228,6 +288,17 @@ impl Change {
             Self::ManualApp(hash, enabled) => {
                 b[12..44].copy_from_slice(hash);
                 (11, u16::from(*enabled), 0)
+            }
+            Self::ExactException(hash, enabled) => {
+                b[12..44].copy_from_slice(hash);
+                (14, u16::from(*enabled), 0)
+            }
+            Self::Observe(nonce, target) => {
+                if let Some((hash, tag)) = target {
+                    b[12..44].copy_from_slice(hash);
+                    b[44..52].copy_from_slice(&tag.to_le_bytes());
+                }
+                (15, u16::from(target.is_some()), *nonce)
             }
             Self::Repair(slot) => (12, slot.unwrap_or(0), u64::from(slot.is_some())),
             Self::Learning(enabled) => (13, u16::from(*enabled), 0),
@@ -300,6 +371,12 @@ impl Change {
             0 => Ok(Self::Poll),
             11 if slot <= 1 && value == 0 && b[44..].iter().all(|&v| v == 0) =>
                 Ok(Self::ManualApp(b[12..44].try_into().unwrap(), slot == 1)),
+            14 if slot <= 1 && value == 0 && b[44..].iter().all(|&v| v == 0) =>
+                Ok(Self::ExactException(b[12..44].try_into().unwrap(), slot == 1)),
+            15 if value != 0 && slot <= 1 && b[52..].iter().all(|&v| v == 0)
+                && (slot == 1 || b[12..52].iter().all(|&v| v == 0)) =>
+                Ok(Self::Observe(value, (slot == 1).then(|| (b[12..44].try_into().unwrap(),
+                    u64::from_le_bytes(b[44..52].try_into().unwrap()))))),
             12 if value <= 1 && (value == 1 || slot == 0) && b[12..].iter().all(|&v| v == 0) =>
                 Ok(Self::Repair((value == 1).then_some(slot))),
             13 if slot <= 1 && value == 0 && b[12..].iter().all(|&v| v == 0) =>

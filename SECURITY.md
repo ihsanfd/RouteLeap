@@ -4,9 +4,9 @@
 
 **Güvenlik açıklarını herkese açık Issue veya Discussions üzerinden paylaşmayın.** GitHub’da **Security → Report a vulnerability** yolunu kullanın. Seçenek yoksa ayrıntıları yayımlamadan özel iletişim kanalı isteyin. Profil, anahtar ve ham günlük göndermeyin.
 
-## Desktop beta candidate
+## Windows desktop builds
 
-The 0.3.0-beta.2 candidate is unsigned. See [privacy](PRIVACY.md), [routing limits](README.md) and [antivirus guidance](ANTIVIRUS.md).
+The updater verifies the Ed25519 signature on `SHA256SUMS` and checks the installer against that manifest. Windows Authenticode is a separate publisher check. See [privacy](PRIVACY.md), [routing limits](README.md) and [antivirus guidance](ANTIVIRUS.md).
 
 Setup requires administrator approval and installs the automatically started RouteLeapService under LocalSystem. The panel runs unelevated as the signed-in user; connecting does not require a new elevation prompt. A session uses a constrained worker and guardian in Session 0. Setup stops the service and removes temporary routing during maintenance or removal. More specific enterprise DNS policies must remain effective; a conflicting root policy prevents startup. Do not bypass Windows security or certificate warnings. Hash pinning alone is not publisher authentication; use a trusted build and independently verify its provenance.
 
@@ -16,6 +16,6 @@ Imported profiles and optional custom DNS lists use user-scoped DPAPI in the pan
 
 Configured resolvers, the alternate resolver and tunnel provider may see hostnames or traffic appropriate to their roles. Connecting checks TLS to `www.cloudflare.com` over the tunnel. DNS filtering only applies to queries reaching RouteLeap; direct IP access and independent browser resolvers can bypass it. No threat feed is downloaded. Routing by IPv4 may include unrelated services sharing an address; IPv6, other interfaces and independent DNS may bypass selective routing. It is not a kill switch.
 
-Learned domain names and application filenames, reasons, timestamps and manual exclusions persist under user-scoped DPAPI. They may include background applications and do not expire. Revalidation can disclose names to resolvers and establish TLS connections without an application request. Saved names do not restore IP addresses or process permissions. Removing a rule excludes it from learning; reset clears learned entries only. Uninstall with data removal to delete both lists. These operations do not erase external DNS caches.
+Learned domain names, application identities, reasons, timestamps and manual exclusions persist under user-scoped DPAPI. They may include background applications and do not expire. Revalidation can disclose names to resolvers and establish TLS connections without an application request. Saved names do not restore IP addresses or process permissions. **Remove only this entry** allows learning again; **Always connect directly** creates an exclusion. Reset clears learned entries only. Uninstall with data removal to delete both lists. These operations do not erase external DNS caches.
 
 For source releases, review a separate history-free source tree. Removing files at the tip does not remove earlier blobs, messages or author metadata. Exclude private material, local references, toolchains, captures and generated artifacts.

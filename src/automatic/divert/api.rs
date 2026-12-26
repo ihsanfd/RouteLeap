@@ -82,32 +82,29 @@ fn pinned(mut file: &File, expected: &[u8; 32], limit: u64) -> io::Result<()> {
 
 // WTD_CHOICE_FILE verifies the embedded signature, not a catalog. URL retrieval
 // is cache-only; missing trust or revocation information is not fetched.
-fn signer_matches(state: HANDLE, expected: &[u8; 32]) -> bool {
+fn signer_digest(state: HANDLE) -> Option<[u8; 32]> {
     use windows_sys::Win32::Security::WinTrust::{
         WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
     };
     if state.is_null() {
-        return false;
+        return None;
     }
     // Inspect the actual trusted leaf, not an arbitrary certificate in the PE.
     // All pointers are owned by the provider until WTD_STATEACTION_CLOSE.
     unsafe {
         let data = WTHelperProvDataFromStateData(state);
         if data.is_null() {
-            return false;
+            return None;
         }
         let signer = WTHelperGetProvSignerFromChain(data, 0, 0, 0);
         if signer.is_null() {
-            return false;
+            return None;
         }
-        let Some(cert) = WTHelperGetProvCertFromChain(signer, 0)
+        let cert = WTHelperGetProvCertFromChain(signer, 0)
             .as_ref()
-            .and_then(|c| c.pCert.as_ref())
-        else {
-            return false;
-        };
+            .and_then(|c| c.pCert.as_ref())?;
         let mut digest = [0; 32];
-        BCryptHash(
+        (BCryptHash(
             BCRYPT_SHA256_ALG_HANDLE,
             null(),
             0,
@@ -115,12 +112,19 @@ fn signer_matches(state: HANDLE, expected: &[u8; 32]) -> bool {
             cert.cbCertEncoded,
             digest.as_mut_ptr(),
             32,
-        ) == 0
-            && &digest == expected
+        ) == 0).then_some(digest)
     }
 }
 
 fn signed(path: &Path, file: &File, signer: Option<&[u8; 32]>) -> io::Result<()> {
+    let actual = publisher(path, file)?;
+    if signer.is_some_and(|pin| actual.as_ref() != Some(pin)) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn publisher(path: &Path, file: &File) -> io::Result<Option<[u8; 32]>> {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -140,8 +144,8 @@ fn signed(path: &Path, file: &File, signer: Option<&[u8; 32]>) -> io::Result<()>
         ..Default::default()
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    let trusted = unsafe { WinVerifyTrustEx(INVALID_HANDLE_VALUE, &mut action, &mut data) } == 0
-        && signer.is_none_or(|pin| signer_matches(data.hWVTStateData, pin));
+    let trusted = unsafe { WinVerifyTrustEx(INVALID_HANDLE_VALUE, &mut action, &mut data) } == 0;
+    let leaf = if trusted { signer_digest(data.hWVTStateData) } else { None };
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     unsafe { WinVerifyTrustEx(INVALID_HANDLE_VALUE, &mut action, &mut data) };
     if !trusted {
@@ -150,7 +154,7 @@ fn signed(path: &Path, file: &File, signer: Option<&[u8; 32]>) -> io::Result<()>
             "Packet component signature not trusted offline",
         ));
     }
-    Ok(())
+    Ok(leaf)
 }
 
 // PSAPI is a read-only snapshot, not an attestation of kernel memory. A driver

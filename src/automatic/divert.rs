@@ -3,6 +3,8 @@
 //! Only failed endpoints receive higher priority, temporary diversion handles.
 mod api;
 #[cfg(feature = "dev-live")]
+pub(crate) use api::publisher;
+#[cfg(feature = "dev-live")]
 mod flows;
 #[cfg(feature = "dev-live")]
 mod tunnel;

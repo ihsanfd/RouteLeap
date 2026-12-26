@@ -334,6 +334,50 @@ pub fn active() -> io::Result<Option<u8>> {
     Locked::open()?.read().map(|s| s.active)
 }
 
+/// Validate every stored profile without creating a directory, lock file, or
+/// resolving an endpoint. Intended for the pre-commit first-launch check.
+pub fn readiness() -> io::Result<()> {
+    let base = folder(&FOLDERID_LocalAppData)?;
+    let _parents = lock_tree(&base)?;
+    let dir = base.join("RouteLeap");
+    let _dir = match crate::paths::lock_dir(&dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir.join("profiles.dat"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid());
+    }
+    let mut encrypted = Vec::new();
+    file.take((MAX_STORE + DPAPI_OVERHEAD + 1) as u64).read_to_end(&mut encrypted)?;
+    if encrypted.len() > MAX_STORE + DPAPI_OVERHEAD {
+        return Err(invalid());
+    }
+    let plain = unprotect(&encrypted, MAX_STORE)?;
+    validate_readiness(&plain.0)
+}
+
+fn validate_readiness(bytes: &[u8]) -> io::Result<()> {
+    let store = Store::decode(bytes)?;
+    for entry in store.entries.iter().flatten() {
+        let text = std::str::from_utf8(&entry.0).map_err(|_| invalid())?;
+        // The placeholder is used only to validate a syntactically valid
+        // hostname; it is never connected to or stored.
+        TunnelConfig::parse(text, |_| Ok(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))))?;
+    }
+    Ok(())
+}
+
 /// Read and decrypt the profile list only once per panel refresh.
 pub fn slots() -> io::Result<(Option<u8>, [bool; 8])> {
     if !folder(&FOLDERID_LocalAppData)?

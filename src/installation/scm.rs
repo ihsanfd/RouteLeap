@@ -78,6 +78,101 @@ impl Drop for Security {
     }
 }
 
+// Reject writable grants outside SYSTEM and Administrators. A protected parent
+// alone is insufficient: an individual executable may have a weaker DACL.
+pub(super) fn validate_acl(path: &Path) -> io::Result<()> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Security::{
+        ACL,
+        Authorization::{ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, OWNER_SECURITY_INFORMATION,
+    };
+
+    struct Local(*mut c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+    fn sid(text: *const u16) -> io::Result<Local> {
+        let mut value = null_mut();
+        check(unsafe { ConvertStringSidToSidW(text, &mut value) })?;
+        Ok(Local(value))
+    }
+    let system = sid(w!("S-1-5-18"))?;
+    let admins = sid(w!("S-1-5-32-544"))?;
+    let users = sid(w!("S-1-5-32-545"))?;
+    let mut owner = null_mut();
+    let mut acl: *mut ACL = null_mut();
+    let mut descriptor = null_mut();
+    let mut name = wide(path.as_os_str());
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _descriptor = Local(descriptor);
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if owner.is_null()
+        || acl.is_null()
+        || (unsafe { EqualSid(owner, system.0) } == 0 && unsafe { EqualSid(owner, admins.0) } == 0)
+    {
+        return Err(invalid(
+            "Kurulum izinleri güvenilir değil / Untrusted installation permissions",
+        ));
+    }
+    let mut seen = 0u8;
+    for index in 0..unsafe { (*acl).AceCount } as u32 {
+        let mut ace: *mut c_void = null_mut();
+        check(unsafe { GetAce(acl, index, &mut ace) })?;
+        let raw = ace.cast::<u8>();
+        // Only simple allow ACEs are needed for the installer-created ACL.
+        if unsafe { *raw } != 0 {
+            return Err(invalid(
+                "Kurulum izinleri güvenilir değil / Untrusted installation permissions",
+            ));
+        }
+        let mask = unsafe { std::ptr::read_unaligned(raw.add(4).cast::<u32>()) };
+        let principal = unsafe { raw.add(8).cast::<c_void>() };
+        if unsafe { EqualSid(principal, system.0) } != 0 {
+            seen |= 1;
+        } else if unsafe { EqualSid(principal, admins.0) } != 0 {
+            seen |= 2;
+        } else if unsafe { EqualSid(principal, users.0) } != 0 {
+            // Generic write/all, DELETE, WRITE_DAC/OWNER and file writes.
+            if mask & 0x500d_0156 != 0 {
+                return Err(invalid(
+                    "Kurulum izinleri güvenilir değil / Untrusted installation permissions",
+                ));
+            }
+            seen |= 4;
+        } else {
+            return Err(invalid(
+                "Kurulum izinleri güvenilir değil / Untrusted installation permissions",
+            ));
+        }
+    }
+    if seen != 7 {
+        return Err(invalid(
+            "Kurulum izinleri eksik / Installation permissions incomplete",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn create_stage(path: &Path) -> io::Result<()> {
     // Apply before the first file exists. The protected inheritable ACL travels
     // with the directory on the same-volume rename into the service image path.
@@ -136,7 +231,13 @@ fn close_panel(dir: &Path) -> io::Result<()> {
         }
         // WM_CLOSE minimizes to the tray; command 108 runs the panel's Quit path.
         check(unsafe { PostMessageW(window, WM_COMMAND, 108, 0) })?;
-        return wait_exit(panel);
+        return wait_exit(panel).map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                io::Error::new(error.kind(), "RouteLeap panelini kapatıp kurulumu yeniden başlatın / Quit the RouteLeap panel and run setup again")
+            } else {
+                error
+            }
+        });
     }
 }
 
@@ -315,6 +416,40 @@ impl Registration {
         })
     }
 
+    // Snapshot before disabling the service so an interrupted upgrade can
+    // reconstruct its previous start policy without executing unknown files.
+    pub(super) fn snapshot(&self) -> io::Result<[u8; 6]> {
+        let Some(service) = &self.service else {
+            return Ok([0; 6]);
+        };
+        let start = service.validate(&self.quoted)?;
+        let state = service.status()?;
+        if state.dwCurrentState == SERVICE_RUNNING {
+            process(state.dwProcessId, &self.image)?;
+        }
+        let mut bytes = [0; 6];
+        bytes[0] = 1;
+        bytes[1..5].copy_from_slice(&start.to_le_bytes());
+        bytes[5] = u8::from(matches!(
+            state.dwCurrentState,
+            SERVICE_RUNNING | SERVICE_START_PENDING
+        ));
+        Ok(bytes)
+    }
+
+    pub(super) fn recover(&mut self, dir: &Path, snapshot: [u8; 6]) -> io::Result<()> {
+        self.pause(dir)?;
+        self.previous = if snapshot[0] == 1 {
+            Some(Previous {
+                start_type: u32::from_le_bytes(snapshot[1..5].try_into().unwrap()),
+                running: snapshot[5] == 1,
+            })
+        } else {
+            None
+        };
+        Ok(())
+    }
+
     pub(super) fn pause(&mut self, dir: &Path) -> io::Result<()> {
         close_panel(dir)?;
         let Some(service) = &self.service else {
@@ -389,7 +524,7 @@ impl Registration {
         Ok(())
     }
 
-    pub(super) fn restore(&mut self, promoted: bool) -> io::Result<()> {
+    pub(super) fn restore(&mut self, promoted: bool, trusted_previous: bool) -> io::Result<()> {
         // Only activation can create a new registration. Restore the original
         // files first, so external SCM handles cannot strand them in backup.
         if promoted && self.previous.is_none() && self.service.is_some() {
@@ -397,6 +532,9 @@ impl Registration {
         }
         if let (Some(service), Some(old)) = (&self.service, &self.previous) {
             service.validate(&self.quoted)?;
+            if !trusted_previous {
+                return service.start_type(SERVICE_DISABLED);
+            }
             if old.running && old.start_type == SERVICE_DISABLED {
                 service.start_type(SERVICE_DEMAND_START)?;
                 let result = service.start(&self.image);
