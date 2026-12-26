@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 
@@ -86,17 +86,26 @@ def probe_apps(*, endpoint, address, direct, destination, port):
     def observe():
         initial = objects()
         routes.observe(scope.name)
+        started = time.monotonic()
         counters(False)
         check("outside", None, uid, False)
         check("sibling in routed slice", sibling, uid, True)
         counters(False)
-        check("selected", scope, uid, True)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            simultaneous = pool.submit(check, "sibling during observation", sibling, uid, True)
+            check("selected", scope, uid, True)
+            simultaneous.result()
         measured = counters(True)
-        # Advance only the observation module clock. All nft rules, cgroups,
-        # app sockets, packet counters and peer replies remain genuine.
-        future = time.monotonic() + 61
-        with patch.object(apps, "time", SimpleNamespace(monotonic=lambda: future)):
-            expired = routes.read_observation()
+        if measured["udp_tx"] != 1 or measured["udp_rx"] != 1:
+            raise AssertionError("Simultaneous app contaminated selected UDP counters")
+        # Leave the observer unpolled for a full minute. Check the kernel
+        # expiry independently before the helper gets a chance to clean up.
+        time.sleep(max(0, started + 61.5 - time.monotonic()))
+        frozen = apps._meter_counts(routes.table)
+        check("kernel expiry without polling", scope, uid, True)
+        if apps._meter_counts(routes.table) != frozen:
+            raise AssertionError("Kernel counters continued past the observation window")
+        expired = routes.read_observation()
         if not expired or expired["finished"] is not True or expired["remaining"] != 0:
             raise AssertionError("Observation did not expire")
         for field in ("tcp_tx", "tcp_rx", "udp_tx", "udp_rx"):
@@ -113,7 +122,7 @@ def probe_apps(*, endpoint, address, direct, destination, port):
         if routes.read_observation() is not None or objects() != initial:
             raise AssertionError("Cancellation did not clean up the observation")
         print("PASS: real TCP/UDP TX and RX, outside and sibling isolation, "
-              "simulated 60s expiry and cancellation", flush=True)
+              "real 60s kernel expiry without polling and cancellation", flush=True)
 
     baseline = objects()
     parent.mkdir()
