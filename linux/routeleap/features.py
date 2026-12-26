@@ -25,10 +25,30 @@ class Features:
         self.next_app = 0
         self.configured = False
         self.app_rules = validate_app_rules(options.get("app_rules", []))
-        self.apps_changed = False
         self.startup = options.get("check_tunnel") is True
         self.verified = None
         self.expires = 0
+        self.monitor = None
+
+    def poll_network(self):
+        if self.monitor is None:
+            from .monitor import Monitor
+            self.monitor = Monitor()
+        if not self.monitor.poll():
+            return
+        self.verified = None
+        self.cancel_check()
+        # Do not carry decisions or pending DNS answers across networks.
+        saved = list(self.discovery.known)
+        scopes = list(self.discovery.scopes)
+        rules = self.engine.rules
+        self.discovery.records.clear()
+        self.discovery.restore(saved)
+        self.begin(rules, scopes)
+        self.configure(rules, scopes, self.discovery.enabled)
+        if self.startup:
+            self.request("www.cloudflare.com", True)
+        self.send("info", message="Network changed or resumed. Rechecking routes.")
 
     def begin(self, rules, scopes, reset=False):
         # Install resolver policy before launching the first lookup for a new
@@ -150,6 +170,7 @@ class Features:
 
     def status(self):
         return dict(dns=self.dns.status() if self.dns else {}, held=self.discovery.held,
+                    ipv6=self.monitor.has_ipv6 if self.monitor else None,
                     learning=self.discovery.enabled, checking=bool(self.job),
                     verified=self.verified if time.monotonic() < self.expires else None,
                     applications=[dict(row, **rule) for row, rule in

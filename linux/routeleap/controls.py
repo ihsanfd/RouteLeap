@@ -3,7 +3,7 @@
 import html
 import os
 from PyQt5 import QtCore as C, QtWidgets as W
-from . import preferences, routes_ui
+from . import preferences, routes_ui, erase
 from .filters import Filters, protected
 from .discovery import safe_scope
 
@@ -28,8 +28,10 @@ class Controls:
         self.cancel_check = button(lambda: self.call(self.session.cancel_check))
         self.prove = button(lambda: self.call(self.session.check_tunnel))
         self.copy_report = button(self.copy_summary)
+        self.cleanup_task = None
+        self.cleanup = button(self.recover_session)
         row(diagnostics, (self.test_host, 1), self.repair, self.cancel_check)
-        row(diagnostics, self.prove, None, self.copy_report)
+        row(diagnostics, self.prove, self.cleanup, None, self.copy_report)
         row(sites, self.learn, self.scope, None)
         saved = self.page()
         self.learned_search = W.QLineEdit()
@@ -76,6 +78,7 @@ class Controls:
         row(settings, self.import_list, self.drop_list, (self.list_label, 1))
         settings.addWidget(self.notes)
         settings.addStretch()
+        erase.button(self, settings)
         self.apply_theme()
 
     def apply_theme(self):
@@ -98,6 +101,7 @@ class Controls:
 
     def labels(self):
         t = self.t
+        erase.labels(self)
         self.tabs.setTabText(3, t("Routes", "Yollar"))
         for i, pair in enumerate((("All routes", "Tüm yollar"), ("Active", "Etkin"),
                                   ("Exclusions", "İstisnalar"), ("Learned", "Öğrenilen"))):
@@ -111,6 +115,7 @@ class Controls:
             (self.cancel_check, "Cancel", "İptal"),
             (self.prove, "Check TLS via Cloudflare", "Cloudflare ile TLS dene"),
             (self.copy_report, "Copy summary", "Özeti kopyala"),
+            (self.cleanup, "Clean up session…", "Oturumu temizle…"),
             (self.learned_keep, "Keep in tunnel", "Tünelde tut"),
             (self.learned_direct, "Always direct", "Her zaman doğrudan"),
             (self.learned_remove, "Forget", "Unut"),
@@ -153,6 +158,7 @@ class Controls:
     def tray_tools(self, menu):
         self.tray_toggle = menu.addAction("", self.tray_connection)
         self.tray_stop = menu.addAction("", self.emergency_stop)
+        self.tray_cleanup = menu.addAction("", self.recover_session)
         self.tray_report = menu.addAction("", self.show_report)
         self.tray_start = menu.addAction("")
         self.tray_start.setCheckable(True)
@@ -174,6 +180,8 @@ class Controls:
         self.tray_toggle.setEnabled(state != "disconnecting" and not self.upgrading)
         self.tray_stop.setText(t("Emergency stop", "Acil durdur"))
         self.tray_stop.setEnabled(state in ("ready", "connecting"))
+        self.tray_cleanup.setText(self.cleanup.text())
+        self.tray_cleanup.setEnabled(state == "offline" and not self.cleanup_task and not self.upgrading)
         self.tray_report.setText(t("Session report", "Oturum raporu"))
         self.tray_start.setText(self.startup.text())
         self.tray_start.setChecked(self.startup.isChecked())
@@ -191,6 +199,40 @@ class Controls:
         if self.status["state"] in ("ready", "connecting"):
             self.toggle()
             self.show_report()
+
+    def recover_session(self):
+        if self.cleanup_task or self.status['state'] != 'offline' or self.upgrading:
+            return
+        t = self.t
+        self.show_report()
+        answer = W.QMessageBox.question(self, self.cleanup.text(), t(
+            'Check for an interrupted session and remove its verified RouteLeap network rules? Administrator approval is required.',
+            'Yarım kalan oturuma ait doğrulanmış RouteLeap ağ kuralları temizlensin mi? Yönetici onayı gerekir.'),
+            W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
+        if answer != W.QMessageBox.Yes or self.status['state'] != 'offline' or self.upgrading:
+            return
+        task = C.QProcess(self)
+        self.cleanup_task = task
+        self.tools_state()
+        def done(code, status=C.QProcess.NormalExit):
+            if self.cleanup_task is not task:
+                return
+            self.cleanup_task = None
+            task.deleteLater()
+            if status != C.QProcess.NormalExit:
+                code = -1
+            results = {
+                0: t("Removed the interrupted session.", "Yarım kalan oturum temizlendi."),
+                10: t("No previous session to clean up.", "Temizlenecek oturum bulunamadı."),
+                11: t("Another session is active.", "Başka bir oturum etkin."),
+                12: t("Could not verify ownership. No changes made.", "Sahiplik doğrulanamadı. Ayarlar değiştirilmedi."),
+                13: t("Cleanup incomplete. Review the network settings.", "Temizleme tamamlanamadı. Ağ ayarlarını kontrol edin.")}
+            self.log(results.get(code, t("Recovery unavailable or cancelled.", "Kurtarma başlatılamadı veya iptal edildi.")),
+                     code not in (0,10))
+            self.tools_state()
+        task.finished.connect(done)
+        task.errorOccurred.connect(lambda err: done(-1) if err == C.QProcess.FailedToStart else None)
+        task.start("/usr/bin/pkexec", ["--disable-internal-agent", "/usr/lib/routeleap/recover"])
 
     def show_report(self):
         self.restore()
@@ -315,6 +357,8 @@ class Controls:
 
     def tools_state(self):
         t = self.t
+        erase.state(self)
+        self.cleanup.setEnabled(self.status["state"] == "offline" and self.cleanup_task is None and not self.upgrading)
         offline = self.status['state'] == 'offline'
         ready = self.status['state'] == 'ready'
         self.tray_state()
@@ -388,7 +432,17 @@ class Controls:
 
     def copy_summary(self):
         status = self.status
-        text = "RouteLeap Linux · " + status["state"] + " · " + str(status.get("routes",0)) + " IPv4 · " + getattr(self, "last_report", "")
+        from . import __version__
+        def flag(value):
+            return "yes" if value is True else "no" if value is False else "unknown"
+        dns = status.get("dns", {})
+        text = "\n".join((
+            f"RouteLeap Linux {__version__} · {status['state']}",
+            f"IPv4 routes {status.get('routes', 0)} · IPv6 global {flag(status.get('ipv6'))}",
+            f"DNS observer {flag(dns.get('active', False))} · blocked {dns.get('blocked', 0)}",
+            f"WireGuard handshake {flag(status.get('handshake'))} · TLS {flag(status.get('verified'))}",
+            f"Apps {flag(status.get('apps'))} · learned {status.get('learned', 0)}",
+            getattr(self, "last_report", ""))).strip()
         W.QApplication.clipboard().setText(text)
         self.log(self.t("Summary copied without destinations or keys.", "Özet adres ve anahtar içermeden kopyalandı."))
 

@@ -402,6 +402,8 @@ class Panel(Controls, W.QWidget):
             self.tray.setContextMenu(menu)
             self.tray.activated.connect(self.activate)
             self.tray.show()
+        self.emergency_key = W.QShortcut(G.QKeySequence("Ctrl+Alt+F10"), self)
+        self.emergency_key.activated.connect(self.emergency_stop)
         self.translate()
         self.hint()
         self.timer = C.QTimer(self)
@@ -767,9 +769,10 @@ class Panel(Controls, W.QWidget):
 
     def reset_learning(self):
         value = max(int(self.status.get('learned', 0)), len(self.config['cached']))
+        preserved = len(self.config["rules"]) + len(self.config["apps"]) + len(self.config["scopes"])
         answer = W.QMessageBox.question(self, self.reset.text(), self.t(
-            f'Clear {value} learned routes? All saved rules and apps will stay.',
-            f'Öğrenilen {value} rota temizlensin mi? Kayıtlı kurallar ve uygulamalar korunur.'),
+            f'Clear {value} learned routes? {preserved} site, application and subdomain entries will stay. Filters are preserved.',
+            f'Öğrenilen {value} yol temizlensin mi? {preserved} site, uygulama ve alt alan kaydı ile filtreler korunur.'),
             W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
         if answer == W.QMessageBox.Yes and self.status['state'] in ('ready','offline'):
             if self.config['cached'] and not self.save(cached=[]):
@@ -886,7 +889,10 @@ class Panel(Controls, W.QWidget):
             elif event.get('event') == 'report':
                 self.report(event)
             elif event.get('event') in ('error', 'info'):
-                self.log(event.get('message', ''), event['event'] == 'error')
+                message = event.get('message', '')
+                if message == 'Network changed or resumed. Rechecking routes.':
+                    message = self.t(message, 'Ağ değişti veya sistem uyandı. Yollar yeniden denetleniyor.')
+                self.log(message, event['event'] == 'error')
 
     def restore(self):
         self.showNormal()

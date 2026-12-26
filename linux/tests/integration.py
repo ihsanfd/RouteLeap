@@ -211,6 +211,7 @@ def peer():
     instruction = json.loads(sys.stdin.buffer.readline())
     ip("link", "set", "lo", "up")
     ip("addr", "add", SERVER_ADDR + "/30", "dev", SERVER_IF)
+    ip("addr", "add", "192.168.45.2/30", "dev", SERVER_IF)
     ip("link", "set", SERVER_IF, "up")
     for addr in TARGETS:
         ip("addr", "add", addr + "/32", "dev", "lo")
@@ -502,6 +503,91 @@ def game_check(profile):
         worker.stdout.close()
 
 
+def gateway_change(profile, user, before):
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=dict(os.environ, PKEXEC_UID=str(user)))
+    try:
+        reader = Events(worker.stdout)
+        require(reader.read(time.monotonic()+10)["event"] == "authorized", "missing authorization")
+        send(worker.stdin, {"op":"connect", "profile":profile, "apps":False,
+                            "rules":rules(DOMAIN, HEALTHY)})
+        expected = {DOMAIN:"tunnel", HEALTHY:"direct"}
+        expect_ready(reader, None, expected=expected)
+        # Only the isolated client namespace, with both gateways on the same test peer.
+        ip("route", "replace", "default", "via", "192.168.45.2", "dev", CLIENT_IF)
+        end = time.monotonic() + 12
+        while True:
+            event = reader.read(end)
+            require(event["event"] != "error", "session stopped on gateway change")
+            if event.get("message", "").startswith("Network changed"):
+                break
+        expect_ready(reader, None, expected=expected)
+        actual = json.loads(ip("-j", "-4", "route", "get", FIRST, "uid", str(user)))[0]
+        require(actual["dev"] == WG_IF, "site route lost after gateway change")
+        send(worker.stdin, {"op":"disconnect"})
+        require(worker.wait(timeout=10) == 0, "gateway disconnect failed")
+    finally:
+        ip("route", "replace", "default", "via", SERVER_ADDR, "dev", CLIENT_IF)
+        terminate(worker)
+        worker.stdin.close()
+        worker.stdout.close()
+    require(snapshot() == before, "uplink test left network state behind")
+    print("PASS: changed IPv4 gateway triggered fresh route checks and retained policy", flush=True)
+
+
+def dual_failure(profile, user, query, before):
+    import signal
+    def recover(uid):
+        return subprocess.run(["/usr/lib/routeleap/recover"], env=dict(os.environ, PKEXEC_UID=str(uid)),
+                              timeout=10, stdin=subprocess.DEVNULL).returncode
+
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=dict(os.environ, PKEXEC_UID=str(user)))
+    try:
+        reader = Events(worker.stdout)
+        require(reader.read(time.monotonic()+10)["event"] == "authorized", "missing authorization")
+        send(worker.stdin, {"op":"connect", "profile":profile, "apps":True,
+                            "rules":rules(FIRST, SECOND), "options":{"ads":True}})
+        expect_ready(reader, FIRST)
+        require(recover(user) == 11, "live session cleanup must be denied")
+        require(query("doubleclick.net") == "NXDOMAIN", "live tables changed")
+        worker.send_signal(signal.SIGSTOP)
+        children = Path(f"/proc/{worker.pid}/task/{worker.pid}/children").read_text().split()
+        selected = []
+        for pid in children:
+            try:
+                if b"from routeleap.guardian import child" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                    selected.append(int(pid))
+            except FileNotFoundError:
+                pass
+        require(len(selected) == 1, "expected a single child watcher")
+        pid = selected[0]
+        fd = os.pidfd_open(pid)
+        try:
+            require(os.path.samefile(f"/proc/{pid}/ns/net", "/proc/self/ns/net") and
+                    str(pid) in Path(f"/proc/{worker.pid}/task/{worker.pid}/children").read_text().split() and
+                    b"from routeleap.guardian import child" in Path(f"/proc/{pid}/cmdline").read_bytes(),
+                    "unexpected watcher identity")
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        finally:
+            os.close(fd)
+        worker.kill()
+        require(worker.wait(timeout=5) == -9, "helper not stopped")
+        snapshot_after = snapshot()
+        require(WG_IF in snapshot_after["links"], "missing orphan fixture")
+        require(recover(user+1) == 12 and snapshot() == snapshot_after, "foreign user allowed")
+        require(recover(user) == 0, "receipt cleanup failed")
+        require(recover(user) == 10, "repeat cleanup was not empty")
+        require(snapshot() == before and query("doubleclick.net") == CONTROL, "recovery incomplete")
+        print("PASS: helper and watcher crash, ownership checks, offline cleanup and idempotency", flush=True)
+    finally:
+        if worker.poll() is None:
+            worker.send_signal(signal.SIGCONT)
+        terminate(worker)
+        worker.stdin.close()
+        worker.stdout.close()
+
+
 def interrupted_session(profile):
     """Use a real systemd slice, temporary DNS stub and WireGuard in the private VM."""
     user = int(os.environ["SUDO_UID"])
@@ -541,6 +627,8 @@ def interrupted_session(profile):
                     "DNS not back on its original path")
             paths("post-crash cleanup")
             print("PASS: SIGKILL removed WireGuard, app, DNS and site rules, unrelated table preserved", flush=True)
+            dual_failure(profile, user, query, before)
+            gateway_change(profile, user, before)
         finally:
             terminate(worker)
             worker.stdin.close()
@@ -798,6 +886,7 @@ def main(domains, auto):
         send(remote.stdin, {"public": pub, "tls": auto})
         peer_public = reader.read(time.monotonic() + 15)["public"]
         ip("addr", "add", CLIENT_ADDR + "/30", "dev", CLIENT_IF)
+        ip("addr", "add", "192.168.45.1/30", "dev", CLIENT_IF)
         ip("link", "set", CLIENT_IF, "up")
         ip("route", "add", "default", "via", SERVER_ADDR, "dev", CLIENT_IF)
         run("nft", "add", "table", "inet", "keep_this_table")

@@ -36,6 +36,42 @@ class TestControls(unittest.TestCase):
         self.window.save(profile="/demo/app.conf", language="en")
         self.window.translate()
 
+    def test_routes_join_search_and_filter_live_rules_without_positional_keys(self):
+        w = self.window
+        w.save(rules=[dict(target="demo.org", mode="direct")], apps=["/opt/Game"],
+               custom="direct other", cached=["new.org"])
+        w.status = dict(state="ready", apps=True,
+                        applications=[dict(path="/opt/Game", mode="tunnel", match="path", state="matched", count=1)],
+                        items=[dict(target="new.org", source="learned", result="tunnel")])
+        w.render()
+        w.route_filter.setCurrentIndex(1)
+        self.assertEqual(set(w.showing), {"new.org", "/opt/Game"})
+        w.route_filter.setCurrentIndex(2)
+        self.assertEqual(set(w.showing), {"demo.org", "other"})
+        w.learned_search.setText("Other")
+        self.assertEqual(w.showing, ["other"])
+        w.learned_view.selectRow(0)
+        self.assertFalse(w.learned_remove.isEnabled())
+        w.learned_search.clear()
+        w.route_filter.setCurrentIndex(3)
+        self.assertEqual(w.showing, ["new.org"])
+        w.learned_view.selectRow(0)
+        w.learned_direct.click()
+        self.assertIn(dict(target="new.org", mode="direct"), w.config["rules"])
+        self.assertEqual(w.config["cached"], [])
+
+    def test_change_and_forget_exact_app_in_combined_list(self):
+        w = self.window
+        w.save(apps=["/one/Game", "/two/Game"])
+        w.learned_search.setText("/two/")
+        w.learned_view.selectRow(0)
+        w.learned_direct.click()
+        self.assertEqual(w.config["app_choices"], {"/two/Game":dict(mode="direct", match="path")})
+        w.learned_view.selectRow(0)
+        w.learned_remove.click()
+        self.assertEqual(w.config["apps"], ["/one/Game"])
+        self.assertEqual(w.config["app_choices"], {})
+
     def test_tray_stops_only_active_session(self):
         w = self.window
         w.tray_tools(W.QMenu(w))

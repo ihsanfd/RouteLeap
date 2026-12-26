@@ -1,47 +1,70 @@
-# RouteLeap for Linux · Desktop Preview
+# RouteLeap for Linux · Preview 2
 
-Choose which sites and applications use WireGuard. This is the Linux preview for **Ubuntu 24.04 x86-64**, separate from the Windows release. It shares Rust host and IPv4 checks with the Windows source, uses a Rust route policy engine, and controls Linux WireGuard with a Python helper and a PyQt5 panel. English and Turkish are available.
+Choose the sites and applications that use WireGuard. Everything else follows the connection you already have. Built for **Ubuntu Desktop 24.04 x86-64**. English and Türkçe.
 
-## Install
+[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.2/routeleap_0.1.0-preview.2_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.1.0-preview.2) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
 
-Download the Debian package from the [Linux pre-release](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.1.0-preview.1). In the download directory run
+![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.2/RouteLeap-Linux-en.png)
+
+## Install or upgrade from Preview 1
+
+Disconnect and quit any previous instance. From the directory containing the downloaded package, run
 
 ```sh
-sudo apt install ./routeleap_0.1.0-preview.1_amd64.deb
+sudo apt install ./routeleap_0.1.0-preview.2_amd64.deb
 routeleap
 ```
 
-Run the panel as your desktop user. A graphical Polkit authentication agent must be available. Choose an existing single-peer WireGuard .conf you are authorized to use. Your own user must be able to read the file. Keep it private (mode 600). The file stays in place. RouteLeap stores paths and rules as local JSON readable by your user, without an additional encryption layer. It does not copy the private key to preferences. To check syntax without opening the panel, run `routeleap --check-profile /path/to/client.conf`.
+Open the panel as your regular desktop user. You need a graphical Polkit agent. A Secret Service keyring such as GNOME Keyring is required for saved profiles and encrypted preferences. Application matching uses a systemd user session, cgroup v2 and nftables. DNS features require the systemd-resolved IPv4 stub over both UDP and TCP.
 
-Add a public IPv4 address or an exact site name, then select **Connect**. Approve the session helper. The first routed connection can initiate the handshake. “Interface ready” means the local interface is configured. The handshake and byte counters show separate evidence of communication with the peer.
+1. Choose a single-peer WireGuard configuration you are authorized to use. **Choose profile** references an external file. Keep it private and readable by your user. **Profiles · WARP** can import a copy into one of eight encrypted slots. Check syntax offline with `routeleap --check-profile /path/to/client.conf`.
+2. For a site, add its domain and choose **Tunnel**, **Direct** or **Smart**. You can also add a public IPv4 address with a fixed route. For apps, enable app routing before connecting and choose an executable. Your peer must allow 0.0.0.0/0 for app routing.
+3. Select **Connect** and approve the session helper. **Interface ready** describes local configuration. The handshake indicates peer contact. **Tunnel verified** requires a separate successful TLS/HTTP check to www.cloudflare.com. The check is optional.
+4. Open **Routes** to search sites, apps, exclusions and learned names. **Connection Doctor** can compare a public site directly and through WireGuard. Application observation shows up to 60 seconds of IPv4 TCP and UDP counters. A web check or packet count cannot certify a voice call, a login or a game.
 
-- **Tunnel** adds IPv4 routes for the selected addresses, subject to the peer's AllowedIPs.
-- **Direct** excludes matching addresses from RouteLeap. Existing routing policies on your machine still apply.
-- **Smart** compares verified TLS connections on port 443 for the names you enter. It routes a site if the direct attempts fail and each resolved address succeeds over WireGuard. Clearing learned routes keeps your manual rules. Smart can learn again on the next check.
-- **Applications** requires a systemd user session, cgroup v2, kernel socket matching, nftables, and a peer allowing 0.0.0.0/0. Enable before connecting. Launch an executable from this panel. Existing instances and programs that leave the selected scope may stay on their original path.
-- **Observe an app** counts IPv4 TCP and UDP packets for a running launch for up to 60 seconds. The counters refer to its systemd scope and can include child processes. Linux socket matching can miss traffic, including some incoming UDP packets. These counts cannot establish call quality or a successful login.
-- **Game mode** routes only TCP port 443 for selected IPv4 addresses. All UDP, including voice and QUIC, follows existing routes. This can leave voice chat or a website unreachable. This mode turns off whole-app routing.
-- **Check for updates** requests public release metadata from GitHub only on click. The panel recognizes Linux releases and asks before opening a new version's GitHub page. Download and install packages manually. GitHub receives normal connection metadata.
-- **Disconnect** removes the session rules. Use **Quit** from the tray to exit. Disconnect and quit before removing with `sudo apt remove routeleap`. Preferences in ~/.config/routeleap/panel.json (or XDG_CONFIG_HOME) are kept.
+## Choose the scope
 
-## Scope
+- **Smart** checks the direct TLS path first. A route requires verified tunnel success on every observed address when direct checks fail. The optional background discovery feature observes eligible DNS answers and checks sites asynchronously. The first connection can take the original path. Retry the site after verification.
+- **Pause** by turning off automatic discovery. Previously saved names can be rechecked. **Forget** lets a site be learned again. **Always direct** adds an exclusion. **Clear learned routes** keeps manual rules, scopes, apps and filters. Only a limited set of recently saved names is checked immediately at startup.
+- **Applications** matches dedicated application groups in the current user session. A launcher, interpreter, shared group, sandbox or an app that hands off to another process may evade matching. Launch through RouteLeap for an initial dedicated scope. Name-based matching requires separate confirmation and can cover unrelated installations with the same basename.
+- **Game mode** sends only TCP/443 on selected addresses into the tunnel. UDP including QUIC and voice uses the existing path. This turns off whole-app routing. No latency or compatibility guarantee.
+- **Ad and tracker controls** use small built-in domain lists. Optional UTF-8 .txt lists support up to 4 MiB and 100,000 entries. Examples include `block ads.shop.org`, `*.ads.shop.org`, `allow billing.shop.org` and `direct Game`. Direct app names are case-sensitive and count toward the 32-app limit. Edit filters while disconnected. A shared hostname cannot reliably distinguish a video from its ads.
+- **DNS over HTTPS** is off by default. When enabled, selected public Smart and Tunnel domains and permitted subdomains can send IPv4 queries to Cloudflare. A failure falls back to the system resolver, which may be unencrypted. Browser DNS, non-stub resolvers, caches, IPv6 and applications using direct IP addresses can bypass DNS features. Synthesized replies do not provide DNSSEC validation.
 
-Only IPv4 is routed. No kill switch. This preview uses system DNS, rechecks selected names about once a minute, and doesn't replace your resolver. DNS lookups, IPv6, browser DNS and cached or shared addresses can take another path. Host routes work at IP level and can affect unrelated sites at the same address. A known direct exception wins over overlapping tunnel routes. One active session per machine. Keep the profile's DNS and IPv6 needs in mind as these settings are ignored. Profile hooks are rejected. No WARP enrollment, system-wide discovery of new sites, or automatic update installation. The user chooses which names to check. Only configured Smart sites receive automatic connectivity probes.
+## Privacy, recovery and updates
 
-## Differences from Windows 0.3.0
+Profiles, saved names and rules are personal data. The desktop uses encrypted settings in `~/.config/routeleap/panel.json` or the corresponding XDG location. Preview 1 settings migrate on a successful save. An unlocked keyring protects the encryption key. Temporary mode does not overwrite an unreadable file. External profiles remain separate.
 
-You need your own profile. Smart works on a list of up to 64 rules for exact sites and IP addresses. It cannot discover all destinations from system traffic and the app launcher does not intercept already running processes. There is no separate per-executable direct rule, wildcard scope editor, DNS ad/tracker filter, custom filter list, or equivalent of the Windows site repair tool. Connection Doctor shows peer contact and traffic. Updates are manual with no background service, signed update manifest or integrated rollback. The SHA256SUMS file lets you check a download against the published files.
+Experimental WARP registration requires accepting Cloudflare's terms and explicitly registering. Cloudflare sees the connection, generated public key and device registration fields. The private key remains local. The integration is unofficial and the provider may refuse it. Removing a local profile does not cancel a provider registration. No VPN server or account is included.
+
+Discovery and diagnostics can make DNS, TLS and HTTPS requests. The optional startup probe contacts www.cloudflare.com. GitHub receives release requests when you check manually or enable a 12-hour check while the panel runs. Installation is separate and needs confirmation, a modern system GitHub CLI with attestation support, Polkit and both attested packages. The updater checks the repository, source branch, workflow and package identity. A failed startup check triggers an attempt to restore the old package. Preview 1 users must upgrade manually.
+
+Only IPv4 is routed. There is no kill switch. A shared address can affect more than one site. One RouteLeap session per network namespace. Disconnect or use the tray's emergency stop to restore the session's routing. A separate cleanup process watches the helper. It cannot cover every crash, a simultaneous loss of both processes, or external changes to network objects. If cleanup is uncertain, stop using the tunnel and inspect the session before reconnecting. A reboot clears ordinary temporary kernel state.
+
+**Quit** ends a hidden session. To uninstall, disconnect, turn off login startup and quit, then run `sudo apt remove routeleap`. To remove encrypted data as well, use **Erase local data and quit** while disconnected before uninstalling. This leaves external profile files untouched.
 
 ## Türkçe
 
-Ubuntu 24.04 x64 için Linux ön sürümü. Yukarıdaki komutlarla paketi kurun ve paneli normal kullanıcı olarak açın. Türkçe düğmesiyle dili değiştirebilirsiniz. Kendi WireGuard profilinizi seçin. Site veya genel IPv4 adresini ekleyip **Bağlan**’ı seçin. Yetki isteyen yardımcı yalnızca bağlantı boyunca çalışır.
+Ubuntu 24.04 x64 için yukarıdaki paketi indirin. Önceki sürüm açıksa bağlantıyı kesip uygulamadan çıkın. Kurulum komutlarını indirme klasöründe çalıştırın. Paneli normal kullanıcı olarak açın. Yetki için Polkit, kayıtlı profiller için açık bir masaüstü anahtarlığı gerekir.
 
-**Akıllı** mod eklediğiniz siteleri TLS üzerinden karşılaştırır. **Doğrudan** seçimi bilinen çakışmalarda önceliklidir. **Uygulamalar** bölümünden yeni başlattığınız programlar desteklenir. Sistem DNS'i değişmez. Ortak IP adresleri diğer siteleri de etkileyebilir. **Oyun modu** seçtiğiniz adreslerde yalnız TCP 443 trafiğini yönlendirir. UDP, ses ve QUIC trafiği olağan yolu izler. Bu modda uygulamanın tamamını yönlendirme seçeneği kapanır. **Uygulama gözlemi** panelden açtığınız uygulamanın işlem grubunda IPv4 TCP ve UDP paketlerini 60 saniyeye kadar sayar. Bazı paketler eşleşmeyebilir. Bu veriler ses kalitesini ölçmez.
+**Profil seç** harici WireGuard dosyanızı yerinde kullanır. **Profiller · WARP** sekiz şifreli kayıt alanı sunar. WARP kaydı deneyseldir. Cloudflare koşullarını kabul edip ayrıca onay verdiğinizde kayıt isteği gönderilir. Sağlayıcı kaydı reddedebilir. Yerel kaydı silmek Cloudflare kaydını iptal etmez.
 
-**Güncellemeleri denetle** seçeneğine basınca GitHub'daki Linux sürümleri kontrol edilir. Kurulum elle yapılır. Windows 0.3.0 ile karşılaştırıldığında deneysel WARP kaydı, tüm yeni hedefleri otomatik keşfetme, alt alan kapsamları, zaten çalışan uygulamaları yakalama, uygulamaya özel doğrudan bağlantı istisnası, gelişmiş DNS filtreleri, site onarımı ve otomatik sürüm geri alma bulunmuyor. Kurallar ve dosya yolları kullanıcıya özel bir dosyada saklanır. Ek şifreleme uygulanmaz. Özel anahtar tercih dosyasına kopyalanmaz. IPv6 yönlendirilmez. Tünel kesildiğinde trafiği engellemez. Kaldırmadan önce bağlantıyı kesin ve panelden çıkın.
+**Siteler** bölümünde hedefi ve yolu seçin. **Akıllı** mod önce doğrudan TLS bağlantısını sınar. Otomatik keşif açıkken uygun DNS yanıtlarından yeni siteler öğrenilebilir. İlk bağlantıyı tekrar denemeniz gerekebilir. **Yollar** sekmesinde uygulamaları, siteleri ve istisnaları birlikte arayabilirsiniz. Öğrenilenleri temizlemek elle eklenen kuralları ve istisnaları korur.
 
-## Build
+Uygulamaları bağlanmadan önce etkinleştirin. Ayrı bir systemd grubunda çalışan uygulamalar tanınabilir. Paylaşılan işlem grupları, ilk paketler ve farklı bir sürece aktarılan bağlantılar kapsam dışında kalabilir. Oyun modunda seçili IPv4 adresleri için yalnızca TCP 443 tünele gider. Ses ve QUIC dahil UDP normal yolda kalır. Ses kalitesi ve ping garantisi yoktur.
 
-From the Linux branch, use Ubuntu 24.04, a recent stable rustc, python3, python3-pyqt5 and dpkg. Run `cd linux && sh packaging/build.sh`. The generated package is in linux/dist. The source depends on the public src/client_hello.rs at the same revision. See tests/integration.py for the isolated Linux test. Run privileged integration tests only inside a throwaway Ubuntu VM.
+DNS özellikleri systemd-resolved yerel IPv4 çözücüsünü gerektirir. Tarayıcının kendi DNS’i bunları atlayabilir. İsteğe bağlı HTTPS DNS seçilen sitelerin IPv4 sorgularını Cloudflare’a gönderir. Hata halinde sistem DNS’ine dönülür ve sorgular şifresiz gidebilir. Reklam filtresi yalnızca ayrı alan adlarını ayırabilir. IPv6 yönlendirilmez. Tünel durduğunda trafik engellenmez.
 
-[AGPL-3.0-only](../LICENSE)
+Tepsiden **Acil durdur** etkin bağlantıyı keser. Panel kapatıldığında tepsi kullanılabiliyorsa çalışmaya devam eder. Kaldırmak için bağlantıyı kesin, oturum açılışını devre dışı bırakıp uygulamadan çıkın ve `sudo apt remove routeleap` çalıştırın. İsteğe bağlı veri temizliğini paketi kaldırmadan önce yapın. Harici .conf dosyaları korunur.
+
+## Build and verification
+
+The Linux panel and networking helpers use Python and PyQt5. The routing policy is Rust. Build from the matching source archive or branch with a recent stable rustc and dpkg on Ubuntu 24.04. The build reads the shared files `src/client_hello.rs` and `src/public-suffixes.txt` from the repository root.
+
+```sh
+cd linux
+sh packaging/build.sh
+QT_QPA_PLATFORM=offscreen /usr/bin/python3 -B -m unittest discover -s tests
+```
+
+The privileged integration suite installs and removes packages. Use only a disposable Ubuntu test VM. [License](../LICENSE)

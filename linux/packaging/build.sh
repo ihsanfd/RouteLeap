@@ -13,6 +13,7 @@ mkdir -p "$app/routeleap" "$dest/DEBIAN" dist
 rustc --edition=2021 -C opt-level=2 -C strip=symbols engine/policy.rs -o "$app/policy"
 install -m644 routeleap/*.py "$app/routeleap/"
 install -m644 ../src/public-suffixes.txt "$app/routeleap/"
+install -Dm755 packaging/recover "$app/recover"
 install -Dm755 packaging/upgrade "$app/upgrade"
 install -Dm644 packaging/routeleapdirect.slice "$dest/usr/lib/systemd/user/routeleapdirect.slice"
 install -Dm755 packaging/helper "$app/helper"

@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -18,6 +20,14 @@ APP = 'ip rla_1000'
 
 class GuardianTests(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.receipt = Path(temp.name) / 'record.json'
+        paths = patch.object(g, '_receipt', return_value=self.receipt)
+        paths.start()
+        self.addCleanup(paths.stop)
+        self.lock = tempfile.TemporaryFile()
+        self.addCleanup(self.lock.close)
         self.link = dict(ifname='rlwg0', ifalias=ALIAS, ifindex=23, linkinfo=dict(info_kind='wireguard'))
         self.rows = [dict(priority=int(row[1]), src='all', other=list(row[2:])) for row in g.policy(1000, True)]
         self.tables = {APP[3:]: 605, DNS[3:]: 309}
@@ -31,6 +41,9 @@ class GuardianTests(unittest.TestCase):
             self.deletes.append(args)
 
         def nft(*args):
+            if args == (g.NFT, '-j', 'list', 'tables', 'ip'):
+                return json.dumps(dict(nftables=[dict(table=dict(name=name, family='ip'))
+                                                 for name in self.tables]))
             if args[:6] == (g.NFT, '-j', '-a', 'list', 'table', 'ip'):
                 return json.dumps(dict(nftables=[dict(table=dict(
                     name=args[6], family='ip', handle=self.tables[args[6]]))]))
@@ -98,13 +111,72 @@ class GuardianTests(unittest.TestCase):
         stdin = SimpleNamespace(buffer=io.BytesIO(data))
         with patch.object(g.sys, 'stdin', stdin), patch.object(g.os, 'geteuid', return_value=0), patch.object(
                 g.os, 'set_inheritable'), contextlib.redirect_stdout(io.StringIO()):
-            return g.child(8)
+            return g.child(self.lock.fileno())
+
+    def snapshot(self):
+        session = g.Session(self.lock.fileno(), *ARM)
+        session.track('apps', APP)
+        session.track('dns', DNS)
+        g._record(session)
+        return json.loads(self.receipt.read_text())
+
+    def test_atomic_private_metadata_and_link_refusal(self):
+        data = self.snapshot()
+        self.assertEqual(self.receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(set(data), {'version', 'namespace', 'lock', 'uid', 'index', 'alias',
+                                     'game', 'rules', 'tables'})
+        with patch.object(g.os, 'replace', side_effect=OSError()), self.assertRaises(OSError):
+            self.snapshot()
+        self.assertEqual(json.loads(self.receipt.read_text()), data)
+        self.assertEqual(list(self.receipt.parent.iterdir()), [self.receipt])
+        symlink = self.receipt.with_name('link')
+        symlink.symlink_to(self.receipt)
+        with self.assertRaises(OSError):
+            g._read(symlink)
+        self.receipt.chmod(0o644)
+        with self.assertRaises(ValueError):
+            g._read(self.receipt)
+
+    def test_manual_recovery_preflight_mismatch_refuses_every_mutation(self):
+        data = self.snapshot()
+        for change in (dict(namespace=0), dict(index=55), dict(alias='routeleap-' + 'a' * 32),
+                       dict(uid=1002), dict(lock=[0, 2]), dict(rules=[]),
+                       dict(tables={'apps': ['rla_1000', 9]}), dict(tables={'dns': ['other', 309]})):
+            with self.assertRaises((ValueError, g.NetworkError)):
+                g.Session.restore(self.lock.fileno(), 1000, dict(data, **change))
+        self.rows[-1]['extra'] = 'added by administrator'
+        with self.assertRaises(ValueError):
+            g.Session.restore(self.lock.fileno(), 1000, data)
+        self.assertFalse(self.deletes)
+
+    def test_manual_recovery_busy_then_partial_then_idempotent(self):
+        data = self.snapshot()
+        self.rows.pop(1)
+        del self.tables[DNS[3:]]
+        self.tables['unrelated'] = 1
+        def read(path):
+            if not path.exists():
+                raise FileNotFoundError()
+            return data
+        with patch.object(g.os, 'open', side_effect=lambda *a: os.dup(self.lock.fileno())), patch.object(
+                g, '_read', side_effect=read):
+            with patch.object(g, '_lock', side_effect=BlockingIOError()):
+                self.assertEqual(g._recover(1000), g.BUSY)
+            self.assertFalse(self.deletes)
+            self.assertEqual(g._recover(1000), 0)
+            self.assertFalse(self.receipt.exists())
+            self.assertEqual(g._recover(1000), g.EMPTY)
+        self.assertEqual(self.deletes, [(g.NFT, 'delete', 'table', 'ip', 'handle', '605'),
+                                        ('rule', 'del', *g.policy(1000, True)[2]),
+                                        ('rule', 'del', *g.policy(1000, True)[0]),
+                                        ('link', 'del', 'dev', 'rlwg0')])
 
     def test_private_eof_only_triggers_crash_recovery(self):
         self.assertEqual(self.watch(['apps', APP, 605], ['dns', DNS, 309], 'done'), 0)
         self.assertFalse(self.deletes)
         self.assertEqual(self.watch(['apps', APP, 605], ['dns', DNS, 309]), 0)
         self.assertEqual(len(self.deletes), 6)
+        self.assertFalse(self.receipt.exists())
 
     def test_race_before_acknowledgement_rejects_new_owner(self):
         self.assertEqual(self.watch(['apps', APP, 604]), 1)

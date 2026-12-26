@@ -22,6 +22,20 @@ assert b"vault-only.org" not in path.read_bytes()
 assert (path.stat().st_mode & 0o777) == 0o600
 vault._existing.cache_clear()
 assert gui.read_config(path) == w.config
-w.close()
 print("PASS: desktop Secret Service encryption and settings reopened after key cache clear")
+from unittest.mock import patch
+from routeleap import preferences
+slot = w.config["_vault"]
+preferences.startup(True)
+assert preferences.startup_state()
+assert w.erase_data.isEnabled()
+with patch.object(gui.W.QMessageBox, "warning", return_value=gui.W.QMessageBox.Yes):
+    w.erase_data.click()
+assert w.closed and not path.exists() and not preferences.startup_state()
+try:
+    vault._existing(slot)
+except vault.Locked:
+    print("PASS: opted-in erasure of temporary settings, login entry and matching desktop key")
+else:
+    raise RuntimeError("Desktop key still present")
 PY

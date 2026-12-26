@@ -165,6 +165,7 @@ def main():
             if stopped or engine is None:
                 continue
             now = time.monotonic()
+            features.poll_network()
             changed = features.tick()
             if engine.finish():
                 features.tick()

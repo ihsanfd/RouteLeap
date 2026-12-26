@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: AGPL-3.0-only
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/routeleap")
+from routeleap.guardian import recover
+raise SystemExit(recover())

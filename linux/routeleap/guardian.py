@@ -8,10 +8,13 @@ import select
 import stat
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 from .network import IFACE, NetworkError, ip, policy, run
 
 NFT = '/usr/sbin/nft'
+EMPTY, BUSY, REFUSED, INCOMPLETE = 10, 11, 12, 13
 _CHILD = """import sys
 sys.path.insert(0, '/usr/lib/routeleap')
 from routeleap.guardian import child
@@ -47,15 +50,58 @@ def _handle(name):
     raise NetworkError('Cannot establish RouteLeap table ownership.')
 
 
+def _namespace():
+    return os.stat('/proc/self/ns/net').st_ino
+
+
+def _receipt():
+    return Path(f'/run/routeleap-{_namespace()}.json')
+
+
+def _record(session):
+    # Under the shared session lock, before acknowledging any configuration.
+    _lock(session.lock)
+    meta = os.fstat(session.lock)
+    data = dict(version=1, namespace=_namespace(), lock=[meta.st_dev, meta.st_ino],
+                uid=session.uid, index=session.index, alias=session.alias, game=session.game,
+                rules=list(session.rows.values()), tables=session.tables)
+    path = _receipt()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.routeleap-')
+    try:
+        with os.fdopen(fd, 'w', encoding='ascii') as out:
+            json.dump(data, out, separators=(',', ':'), ensure_ascii=True)
+            if out.tell() > 16384:
+                raise ValueError()
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _read(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_nlink != 1 or
+                stat.S_IMODE(meta.st_mode) != 0o600 or not 0 < meta.st_size <= 16384):
+            raise ValueError()
+        return json.loads(stream.read(16385))
+
+
 class Session:
-    def __init__(self, lock, index, alias, uid, game):
+    def _identity(self, lock, index, alias, uid, game):
         if (type(index) is not int or index < 1 or type(uid) is not int or
                 not 0 <= uid < 4294967295 or type(game) is not bool or
                 not re.fullmatch(r'routeleap-[0-9a-f]{32}', alias)):
             raise ValueError()
         self.lock, self.index, self.alias, self.uid = lock, index, alias, uid
+        self.game = game
         self.tables = {}
         self.identify()
+
+    def __init__(self, lock, index, alias, uid, game):
+        self._identity(lock, index, alias, uid, game)
         now = _rules()
         self.rows = {}
         for args in policy(uid, game):
@@ -66,6 +112,38 @@ class Session:
             # selectors must not be deleted even if the original args match.
             self.rows[args] = rows[0]
 
+    @classmethod
+    def restore(cls, lock, uid, receipt):
+        """Preflight the entire saved state before touching a single object."""
+        info = os.fstat(lock)
+        if (not isinstance(receipt, dict) or set(receipt) != {
+                'version', 'namespace', 'lock', 'index', 'alias', 'uid', 'game', 'tables', 'rules'}
+                or receipt['version'] != 1 or receipt['namespace'] != _namespace()
+                or receipt['lock'] != [info.st_dev, info.st_ino] or receipt['uid'] != uid):
+            raise ValueError()
+        session = cls.__new__(cls)
+        session._identity(lock, receipt['index'], receipt['alias'], uid, receipt['game'])
+        now = _rules()
+        session.rows = {}
+        for args, saved in zip(policy(uid, session.game), receipt['rules'], strict=True):
+            priority = int(args[1])
+            current = now.get(priority, [])
+            if saved.get('priority') != priority or (current and current != [saved]):
+                raise ValueError()
+            if current:
+                session.rows[args] = saved
+        if receipt['tables']:
+            rows = json.loads(run(NFT, '-j', 'list', 'tables', 'ip'))['nftables']
+            existing = {row['table']['name'] for row in rows if 'table' in row
+                        and row['table']['family'] == 'ip'}
+            for kind, (name, handle) in receipt['tables'].items():
+                session.validate_name(kind, 'ip ' + name)
+                if type(handle) is not int or handle <= 0:
+                    raise ValueError()
+                if name in existing and session.track(kind, 'ip ' + name) != handle:
+                    raise ValueError()
+        return session
+
     def identify(self):
         _lock(self.lock)
         records = json.loads(ip('-j', '-d', 'link', 'show', 'dev', IFACE))
@@ -74,14 +152,17 @@ class Session:
                 records[0].get('linkinfo', {}).get('info_kind') != 'wireguard'):
             raise NetworkError('RouteLeap link identity changed.')
 
+    def validate_name(self, kind, table):
+        if kind == 'dns' and re.fullmatch(f'ip rldns_{self.uid}_[0-9a-f]{{12}}', table):
+            return
+        if kind != 'apps' or table != f'ip rla_{self.uid}':
+            raise ValueError()
+
     def track(self, kind, table):
         if kind == 'dns' and table is None:
             self.tables.pop(kind, None)
             return None
-        if kind == 'dns' and re.fullmatch(f'ip rldns_{self.uid}_[0-9a-f]{{12}}', table):
-            pass
-        elif kind != 'apps' or table != f'ip rla_{self.uid}':
-            raise ValueError()
+        self.validate_name(kind, table)
         name = table[3:]
         handle = _handle(name)
         self.tables[kind] = name, handle
@@ -139,6 +220,7 @@ def child(lock):
     try:
         session = Session(lock, *_receive())
         armed = True
+        _record(session)
         print('ready', flush=True)
         while True:
             update = _receive()
@@ -153,12 +235,14 @@ def child(lock):
                 # claim a replacement table, even on subsequent helper death.
                 session.tables.pop(kind, None)
                 return 1
+            _record(session)
             print('ok', flush=True)
     except Exception:
         return 1
     finally:
         if armed:
             session.cleanup()
+            _receipt().unlink(missing_ok=True)
     return 0
 
 
@@ -206,6 +290,50 @@ class Guardian:
     def close(self):
         try:
             self.session.cleanup()
+            _receipt().unlink(missing_ok=True)
             self.send('done', None)
         finally:
             self.finish()
+
+
+def _recover(uid):
+    path = _receipt()
+    try:
+        lock = os.open(f'/run/routeleap-{_namespace()}.lock',
+                       os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return REFUSED if os.path.lexists(path) else EMPTY
+    try:
+        try:
+            _lock(lock)
+        except BlockingIOError:
+            return BUSY
+        try:
+            receipt = _read(path)
+        except FileNotFoundError:
+            return EMPTY
+        session = Session.restore(lock, uid, receipt)
+        try:
+            session.cleanup()
+            path.unlink()
+        except Exception:
+            return INCOMPLETE
+        return 0
+    finally:
+        os.close(lock)
+
+
+def recover():
+    if os.geteuid() != 0 or len(sys.argv) != 1:
+        return REFUSED
+    try:
+        raw = os.environ.get('PKEXEC_UID', '')
+        if not re.fullmatch('[1-9][0-9]{0,9}', raw) or int(raw) >= 4294967295:
+            return REFUSED
+        os.chdir('/')
+        os.umask(0o077)
+        os.environ.clear()
+        os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+        return _recover(int(raw))
+    except Exception:
+        return REFUSED
