@@ -37,7 +37,7 @@ def enabled(config):
 
 
 def promotions(settings, mapping, observations):
-    """Use a single snapshot. Never pool stale, shared or cross-session matches."""
+    """Require two live leases. Never pool stale, shared or cross-session matches."""
     if not enabled(settings) or len(mapping) > 256 or len(observations) > 512:
         return []
     from .association import eligible
@@ -95,14 +95,42 @@ if len(result) <= 65536:
 """
 
 
+class Recent:
+    """Short-lived associations only. No IP history on disk or in the keyring."""
+    def __init__(self):
+        self.samples = {}
+
+    def join(self, current, found, now):
+        # Both names must still have the same current, independently verified
+        # addresses. Replacing the executable invalidates its previous sample.
+        paths = {}
+        for path, addr in found:
+            if addr not in current:
+                continue
+            try:
+                st = os.stat(path, follow_symlinks=False)
+            except OSError:
+                continue
+            paths[path] = (st.st_dev, st.st_ino, st.st_ctime_ns)
+        self.samples = {key: item for key, item in self.samples.items()
+                        if item[0] > now and current.get(key[1]) == item[1]
+                        and (key[0] not in paths or paths[key[0]] == item[2])}
+        for path, addr in found:
+            if path in paths and addr in current and len(self.samples) < 512:
+                self.samples[path, addr] = (now + 20, current[addr], paths[path])
+        return [pair for pair in self.samples if pair[0] in paths]
+
+
 class Learner:
     def __init__(self, panel):
         self.panel = panel
         self.job = None
         self.until = 0
         self.blocked = set()
+        self.recent = Recent()
 
     def clear(self, removed=()):
+        self.recent.samples.clear()
         self.blocked.update(removed)
         if self.job is not None:
             proc, self.job = self.job, None
@@ -121,7 +149,8 @@ class Learner:
         if self.job is not None or now < self.until:
             return
         mapping = _current(panel)
-        if len(set(mapping.values())) < 2:
+        if not mapping:
+            self.recent.samples.clear()
             return
         self.until = now + 5
         proc = self.job = C.QProcess(panel)
@@ -146,7 +175,8 @@ class Learner:
                 current = _current(panel)
                 valid = {ip: host for ip, host in mapping.items() if current.get(ip) == host}
                 data = json.loads(bytes(proc.readAllStandardOutput()))
-                fresh = [p for p in promotions(panel.config, valid, data) if p not in self.blocked]
+                observations = self.recent.join(valid, data, lease_time())
+                fresh = [p for p in promotions(panel.config, valid, observations) if p not in self.blocked]
             except (OSError, TypeError, ValueError, KeyError):
                 return
             if fresh and panel.save(learned_apps=panel.config["learned_apps"] + fresh):

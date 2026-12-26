@@ -70,10 +70,14 @@ with subprocess.Popen([app,a,b,unrelated], stdin=subprocess.PIPE, stdout=subproc
         panel = gui.Panel(session, enable_tray=False)
         panel.timer.stop()
         panel.readonly = True
-        panel.config.update(settings, cached=list(mapping))
-        panel.status = dict(state="ready", handshake=True, apps=True, revision=3,
-                            app_evidence=[[ip, host, lease_time()+10] for ip, host in mapping.items()])
-        panel.app_learner.tick()
+        panel.config.update(settings)
+        session.poll.return_value = [dict(event="status", state="ready", handshake=True, apps=True, revision=3,
+            items=[dict(target=h, source="learned", result="tunnel") for h in mapping.values()],
+            app_evidence=[[ip, host, lease_time()+10] for ip, host in mapping.items()])]
+        panel.poll()
+        panel.timer.stop()
+        if set(panel.config["cached"]) != set(mapping.values()) or panel.app_learner.job is None:
+            raise AssertionError("live status did not start a worker with the two verified names")
         stop = time.monotonic() + 4
         while panel.app_learner.job is not None and time.monotonic() < stop:
             ui.processEvents()

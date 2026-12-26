@@ -56,6 +56,19 @@ class LearnTest(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertFalse(a.promotions(dict(d, **changes), H, OBS))
 
+    @patch("routeleap.autolearn.os.stat")
+    def test_sequential_active_leases_expiry_change_and_replacement(self, lookup):
+        lookup.return_value = SimpleNamespace(st_dev=4, st_ino=30, st_ctime_ns=100)
+        buffer = a.Recent()
+        self.assertEqual(buffer.join(H, OBS[:1], 0), OBS[:1])
+        self.assertEqual(buffer.join(H, OBS[1:], 19), OBS)
+        self.assertEqual(buffer.join(H, OBS[1:], 20), OBS[1:])
+        lookup.return_value.st_ino = 31
+        self.assertEqual(buffer.join(H, OBS[:1], 21), OBS[:1])
+        self.assertEqual(buffer.join({"9.9.9.9": "service-two.org"}, OBS[1:], 22), OBS[1:])
+        buffer.join({}, [], 24)
+        self.assertFalse(buffer.samples)
+
     def test_reject_stale_helper_status_and_expired_evidence(self):
         panel = SimpleNamespace(closed=False, session=SimpleNamespace(revision=5),
             status=dict(state="ready", apps=True, handshake=True, revision=5,

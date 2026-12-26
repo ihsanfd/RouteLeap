@@ -331,13 +331,13 @@ class Controls:
         if value:
             prompt = self.t(
                 "RouteLeap will use /proc to match your processes to established TCP connections on port 443 "
-                "in this network namespace. It checks for two verified tunnel sites with separate IPv4 addresses. "
+                "in this network namespace. It checks for two verified tunnel sites on separate IPv4 addresses within 20 seconds. "
                 "Shared servers can cause false matches. No message contents are read.\n\n"
                 "It saves up to 16 executable paths locally in encrypted settings, without IP history. "
                 "New TCP and UDP connections for these applications will use the tunnel, including traffic to other sites. "
                 "Manual rules and exclusions take priority. Pausing keeps learned routes. Enable app learning?",
                 "RouteLeap bu ağ ad alanında /proc üzerinden size ait işlemleri 443 numaralı bağlantı noktasındaki "
-                "kurulu TCP bağlantılarıyla eşleştirir. Ayrı IPv4 adresleri olan iki doğrulanmış tünel sitesi arar. "
+                "kurulu TCP bağlantılarıyla eşleştirir. 20 saniye içinde farklı IPv4 adreslerindeki iki doğrulanmış tünel sitesine bağlantı arar. "
                 "Paylaşılan sunucular hatalı eşleşmeye yol açabilir. Mesaj içerikleri okunmaz.\n\n"
                 "En fazla 16 uygulamanın dosya yolu yerel şifreli ayarlara kaydedilir. IP geçmişi tutulmaz. "
                 "Bu uygulamaların başka siteler dahil yeni TCP ve UDP bağlantıları tüneli kullanır. "

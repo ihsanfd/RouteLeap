@@ -914,6 +914,7 @@ class Panel(Controls, W.QWidget):
             elif event.get('event') in ('error', 'info'):
                 message = event.get('message', '')
                 if message == 'Network changed or resumed. Rechecking routes.':
+                    self.app_learner.clear()
                     message = self.t(message, 'Ağ değişti veya sistem uyandı. Yollar yeniden denetleniyor.')
                 elif message == 'Trying another IPv4 address for the same WireGuard peer.':
                     message = self.t(message, 'Aynı WireGuard sunucusunun başka bir IPv4 adresi deneniyor.')
