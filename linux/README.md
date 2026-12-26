@@ -39,7 +39,9 @@ Experimental WARP registration requires accepting Cloudflare's terms and explici
 
 Discovery and diagnostics can make DNS, TLS and HTTPS requests. The optional startup probe contacts www.cloudflare.com. GitHub receives release requests when you check manually or enable a 12-hour check while the panel runs. Installation is separate and needs confirmation, a modern system GitHub CLI with attestation support, Polkit and both attested packages. The updater checks the repository, source branch, workflow and package identity. A failed startup check triggers an attempt to restore the old package. Preview 1 users must upgrade manually.
 
-Only IPv4 is routed. There is no kill switch. A shared address can affect more than one site. One RouteLeap session per network namespace. Disconnect or use the tray's emergency stop to restore the session's routing. A separate cleanup process watches the helper. It cannot cover every crash, a simultaneous loss of both processes, or external changes to network objects. If cleanup is uncertain, stop using the tunnel and inspect the session before reconnecting. A reboot clears ordinary temporary kernel state.
+Only IPv4 is routed. There is no kill switch. A shared address can affect more than one site. One RouteLeap session per network namespace. Disconnect or use the tray's emergency stop to restore the session's routing. A separate cleanup process watches the helper. If both processes terminate, reopen the panel, choose **Connection Doctor → Clean up session** while disconnected and approve the request. Recovery verifies the session record under /run, user, lock, interface identity, rules and table handles. Early startup failures, a missing record or external changes can prevent cleanup. Stop and check the machine before reconnecting if cleanup is incomplete. An ordinary reboot clears these temporary kernel objects.
+
+A change in the default network or a return from suspend triggers new route checks. This does not guarantee that an existing TCP connection survives the change. **Ctrl+Alt+F10** invokes emergency stop while the panel has keyboard focus.
 
 **Quit** ends a hidden session. To uninstall, disconnect, turn off login startup and quit, then run `sudo apt remove routeleap`. To remove encrypted data as well, use **Erase local data and quit** while disconnected before uninstalling. This leaves external profile files untouched.
 
@@ -55,7 +57,7 @@ Uygulamaları bağlanmadan önce etkinleştirin. Ayrı bir systemd grubunda çal
 
 DNS özellikleri systemd-resolved yerel IPv4 çözücüsünü gerektirir. Tarayıcının kendi DNS’i bunları atlayabilir. İsteğe bağlı HTTPS DNS seçilen sitelerin IPv4 sorgularını Cloudflare’a gönderir. Hata halinde sistem DNS’ine dönülür ve sorgular şifresiz gidebilir. Reklam filtresi yalnızca ayrı alan adlarını ayırabilir. IPv6 yönlendirilmez. Tünel durduğunda trafik engellenmez.
 
-Tepsiden **Acil durdur** etkin bağlantıyı keser. Panel kapatıldığında tepsi kullanılabiliyorsa çalışmaya devam eder. Kaldırmak için bağlantıyı kesin, oturum açılışını devre dışı bırakıp uygulamadan çıkın ve `sudo apt remove routeleap` çalıştırın. İsteğe bağlı veri temizliğini paketi kaldırmadan önce yapın. Harici .conf dosyaları korunur.
+Tepsiden **Acil durdur** etkin bağlantıyı keser. Ağ yardımcısı kapanırsa ayrı bir süreç geçici kuralları temizlemeyi dener. İki süreç de kapanırsa paneli yeniden açın ve bağlantı kapalıyken **Bağlantı Doktoru → Oturumu temizle** seçeneğini kullanın. Kurtarma için internet gerekmez. Sahipliği doğrulanamayan kurallar temizlenmez. Panel kapatıldığında tepsi kullanılabiliyorsa çalışmaya devam eder. Kaldırmak için bağlantıyı kesin, oturum açılışını devre dışı bırakıp uygulamadan çıkın ve `sudo apt remove routeleap` çalıştırın. İsteğe bağlı veri temizliğini paketi kaldırmadan önce yapın. Harici .conf dosyaları korunur.
 
 ## Build and verification
 
@@ -66,5 +68,7 @@ cd linux
 sh packaging/build.sh
 QT_QPA_PLATFORM=offscreen /usr/bin/python3 -B -m unittest discover -s tests
 ```
+
+The shared Public Suffix List extract retains its [MPL 2.0](https://mozilla.org/MPL/2.0/) notice.
 
 The privileged integration suite installs and removes packages. Use only a disposable Ubuntu test VM. [License](../LICENSE)

@@ -118,6 +118,8 @@ class Session:
         info = os.fstat(lock)
         if (not isinstance(receipt, dict) or set(receipt) != {
                 'version', 'namespace', 'lock', 'index', 'alias', 'uid', 'game', 'tables', 'rules'}
+                or any(type(receipt[k]) is not int for k in ('version', 'namespace', 'uid'))
+                or not isinstance(receipt['tables'], dict) or not isinstance(receipt['rules'], list)
                 or receipt['version'] != 1 or receipt['namespace'] != _namespace()
                 or receipt['lock'] != [info.st_dev, info.st_ino] or receipt['uid'] != uid):
             raise ValueError()
@@ -168,7 +170,7 @@ class Session:
         self.tables[kind] = name, handle
         return handle
 
-    def cleanup(self):
+    def cleanup(self, *, manual=False):
         self.identify()
         failed = False
         for name, handle in self.tables.values():
@@ -178,10 +180,14 @@ class Session:
                 # Deleting by handle also protects against a same-name race.
                 run(NFT, 'delete', 'table', 'ip', 'handle', str(handle))
             except Exception:
+                if manual:
+                    raise
                 failed = True
         try:
             now = _rules()
         except Exception:
+            if manual:
+                raise
             now = {}
             failed = True
         for args, saved in reversed(self.rows.items()):
@@ -189,11 +195,15 @@ class Session:
             if not rows:
                 continue
             if rows != [saved]:
+                if manual:
+                    raise NetworkError('Policy changed during recovery.')
                 failed = True
                 continue
             try:
                 ip('rule', 'del', *args)
             except NetworkError:
+                if manual:
+                    raise
                 failed = True
         self.identify()
         # Only link-bound routes disappear. Never flush a policy table.
@@ -314,7 +324,7 @@ def _recover(uid):
             return EMPTY
         session = Session.restore(lock, uid, receipt)
         try:
-            session.cleanup()
+            session.cleanup(manual=True)
             path.unlink()
         except Exception:
             return INCOMPLETE

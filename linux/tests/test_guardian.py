@@ -171,6 +171,26 @@ class GuardianTests(unittest.TestCase):
                                         ('rule', 'del', *g.policy(1000, True)[0]),
                                         ('link', 'del', 'dev', 'rlwg0')])
 
+    def test_manual_failure_keeps_link_and_receipt_for_retry(self):
+        data = self.snapshot()
+        current = g.run.side_effect
+        def fail_on_delete(*args):
+            if args[1] == 'delete':
+                raise g.NetworkError('Simulated failure')
+            return current(*args)
+        with patch.object(g.os, 'open', side_effect=lambda *a: os.dup(self.lock.fileno())), patch.object(
+                g, '_read', return_value=data), patch.object(g, 'run', side_effect=fail_on_delete):
+            self.assertEqual(g._recover(1000), g.INCOMPLETE)
+        self.assertTrue(self.receipt.exists())
+        self.assertFalse(self.deletes)
+
+    def test_pkexec_invocation_rejects_arguments_and_missing_owner(self):
+        with patch.object(g, '_recover') as activate, patch.object(g.os, 'geteuid', return_value=0):
+            for uid, argv in [('', ['recover']), ('0', ['recover']), ('1000', ['recover', '/other'])]:
+                with patch.dict(os.environ, PKEXEC_UID=uid), patch.object(g.sys, 'argv', argv):
+                    self.assertEqual(g.recover(), g.REFUSED)
+            activate.assert_not_called()
+
     def test_private_eof_only_triggers_crash_recovery(self):
         self.assertEqual(self.watch(['apps', APP, 605], ['dns', DNS, 309], 'done'), 0)
         self.assertFalse(self.deletes)

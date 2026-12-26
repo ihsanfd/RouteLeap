@@ -23,6 +23,7 @@ install -Dm644 packaging/routeleap.svg "$dest/usr/share/icons/hicolor/scalable/a
 install -Dm644 packaging/routeleap.slice "$dest/usr/lib/systemd/user/routeleap.slice"
 install -Dm644 ../LICENSE "$dest/usr/share/doc/routeleap/copyright"
 install -Dm644 README.md "$dest/usr/share/doc/routeleap/README.md"
+install -Dm644 docs/parity.md "$dest/usr/share/doc/routeleap/docs/parity.md"
 cat >"$dest/DEBIAN/control" <<'EOF'
 Package: routeleap
 Version: 0.1.0~preview.2
