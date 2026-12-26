@@ -241,3 +241,34 @@ class PreferIPv4Tests(unittest.TestCase):
                 kept = self.ask(HOST, typ, prefix + hints)
                 self.assertIn(6, kept.answer[0][0].params)
         self.post.assert_not_called()
+
+
+class RecoveryControlTests(unittest.TestCase):
+    def test_enabling_requires_affirmative_consent(self):
+        from unittest.mock import Mock
+        from routeleap import controls, preferences
+        self.assertFalse(preferences.defaults()["recover"])
+        self.assertFalse(preferences.defaults()["prefer_ipv4"])
+        panel = Mock()
+        dialog = controls.W.QMessageBox
+        with patch.object(dialog, "question", return_value=dialog.Cancel) as prompt:
+            controls.Controls.preference(panel, panel.recover_dns, "recover", True)
+            self.assertEqual(prompt.call_args.args[-1], dialog.Cancel)
+            panel.save.assert_not_called()
+            panel.recover_dns.setChecked.assert_called_once_with(False)
+            prompt.return_value = dialog.Yes
+            controls.Controls.preference(panel, panel.recover_dns, "recover", True)
+            panel.save.assert_called_once_with(recover=True)
+
+    def test_getent_missing_and_block_page_recovery(self):
+        self.addCleanup(resolver.configure, False, [], [])
+        resolver.configure(False, RULES, [], recover=True)
+        with patch.object(engine.subprocess, "run") as getent, patch.object(resolver, "_post") as post:
+            post.side_effect = lambda ip, wire, deadline: (reply(wire, "1.2.3.4"), 0)
+            getent.return_value.returncode = 2
+            self.assertEqual(engine.addresses(HOST), ["1.2.3.4"])
+            self.assertEqual(engine.addresses("untouched.org"), [])
+            getent.return_value.returncode = 0
+            getent.return_value.stdout = resolver.BLOCK_PAGE + " STREAM\n"
+            self.assertEqual(engine.addresses("smart.org"), ["1.2.3.4"])
+            self.assertEqual(post.call_count, 2)

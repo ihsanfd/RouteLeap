@@ -173,7 +173,7 @@ class Discovery:
         cancel = threading.Event()
         deadline = min(until, now + 12)
         task = self.pool.submit(engine.observe, dict(target=host, mode=mode),
-                                net.profile, net.endpoint, cancel, expected=expected, deadline=deadline)
+                                net.profile, self.decisions.endpoints, cancel, expected=expected, deadline=deadline)
         self.pending[host] = Probe(mode, expected, until, deadline, cancel, task)
 
     def _warm(self, now):

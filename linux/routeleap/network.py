@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Own one ephemeral WireGuard link and private IPv4 policy tables."""
+import base64
 import fcntl
 import ipaddress
 import json
@@ -49,8 +50,12 @@ def policy(uid, game):
 
 
 class Network:
-    def __init__(self, uid, profile, endpoint):
+    def __init__(self, uid, profile, endpoint, alternatives=()):
         self.uid, self.profile, self.endpoint = uid, profile, endpoint
+        self._alternates = list(alternatives[:3])
+        self.endpoints = frozenset([endpoint, *self._alternates])
+        self._first_tx = None
+        self._baseline = 0
         self.lock = self.index = self.apps = None
         self.guard = None
         self.app_started = False
@@ -122,7 +127,10 @@ class Network:
     def apply(self, wanted, exceptions):
         if not self.index or self.index != self.link_index():
             raise NetworkError("The WireGuard link changed. Session stopped.")
+        if self.endpoints.intersection(wanted):
+            raise NetworkError("A selected route conflicts with the WireGuard peer.")
         if self.apps:
+            exceptions = self.endpoints.union(exceptions)
             if self.app_started:
                 self.apps.exclude(exceptions)
             else:
@@ -148,12 +156,49 @@ class Network:
             if not route or route[0].get("dev") != IFACE:
                 raise NetworkError("A higher-priority network policy conflicts with a selected route.")
 
+    def _initial_retry(self, handshake, tx):
+        """Only during startup. Kernel WireGuard owns roaming after authentication."""
+        if handshake:
+            self._alternates.clear()
+        if not self._alternates or tx <= self._baseline:
+            return
+        now = time.monotonic()
+        if self._first_tx is None:
+            self._first_tx = now
+            return
+        if now - self._first_tx < 10:
+            return
+        key = base64.b64encode(self.profile._public).decode("ascii")
+        port = self.profile.endpoint_port
+        while self._alternates:
+            address = self._alternates.pop(0)
+            try:
+                route = json.loads(ip("-j", "route", "get", address))
+            except (ValueError, NetworkError):
+                continue
+            if (not route or route[0].get("dev") in (None, "lo", IFACE)
+                    or route[0].get("type", "unicast") != "unicast"):
+                continue
+            # Check both peer identity and current destination immediately
+            # before the update. Never reset keys, counters, MTU or keepalive.
+            current = run(WG, "show", IFACE, "endpoints").split()
+            latest = run(WG, "show", IFACE, "latest-handshakes").split()
+            if (current != [key, f"{self.endpoint}:{port}"] or latest != [key, "0"]
+                    or self.link_index() != self.index):
+                self._alternates.clear()
+                return
+            run(WG, "set", IFACE, "peer", key, "endpoint", f"{address}:{port}")
+            self.endpoint = address
+            self._first_tx, self._baseline = None, tx
+            return
+
     def counters(self):
         self.guard.check()
         if self.index != self.link_index() or not self.index:
             raise NetworkError("RouteLeap interface no longer available.")
         handshake = int(run(WG, "show", IFACE, "latest-handshakes").split()[-1])
         rx, tx = map(int, run(WG, "show", IFACE, "transfer").split()[-2:])
+        self._initial_retry(handshake, tx)
         return dict(handshake=bool(handshake and 0 <= time.time() - handshake < 180), rx=rx, tx=tx)
 
     def close(self):

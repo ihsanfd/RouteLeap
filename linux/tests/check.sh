@@ -46,6 +46,11 @@ PY
 dbus-run-session -- bash tests/keyring.sh
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   bash tests/desktop_live.sh
+  # Third-party availability is an observation outside the isolated network.
+  /usr/bin/python3 -IB tests/service_smoke.py --public-get || {
+    [[ $? == 1 ]] || exit 1
+    echo "::warning::At least one public service could not be confirmed from this runner"
+  }
 fi
 sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/dns_integration.py
 crash=()

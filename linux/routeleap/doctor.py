@@ -54,7 +54,7 @@ def check(host, net, tunnel_only=False):
         raise ValueError("Choose an eligible public site.")
     ips = engine.addresses(host)
     if not ips or any(not ipaddress.IPv4Address(a).is_global or ipaddress.IPv4Address(a).is_multicast
-                      or a in (net.endpoint, net.profile.address) for a in ips):
+                      or a in net.endpoints or a == net.profile.address for a in ips):
         return dict(direct="dns", tunnel="dns", proof=False)
     end = time.monotonic() + 12
     def path(mark):
