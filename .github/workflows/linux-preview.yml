@@ -1,0 +1,20 @@
+name: Check public RouteLeap release for Linux
+on:
+  push:
+    branches: [linux/preview-0.1.0]
+    paths: ['.github/workflows/linux-preview.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'ihsanfd/RouteLeap' && github.event.before == 'a5f2a53c855bf9836adafe279b57c4dc846fb508'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read public release, tags and branch tips without modifying releases
+        run: |
+          set -euo pipefail
+          repo="https://api.github.com/repos/$GITHUB_REPOSITORY"
+          curl -fsSL "$repo/releases/latest" | jq -c '{tag_name,immutable,id,published_at,assets:[.assets[].name]}' | sed 's/^/LIVE_RELEASE /'
+          curl -fsSL "$repo/releases?per_page=20" | jq -c '[.[]|{id,tag_name,published_at}]' | sed 's/^/LIVE_TAGS /'
+          git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" 'refs/heads/main' 'refs/tags/v*' | sed 's/^/LIVE_REF /'
