@@ -22,6 +22,7 @@ fn dns_name(value: &str) -> Option<String> {
 
 pub(crate) struct Answer {
     pub(crate) addresses: Vec<IpAddr>,
+    ttl: u32,
 }
 
 fn parse_answer(body: &[u8], name: &str, query_type: u16) -> io::Result<Answer> {
@@ -61,6 +62,7 @@ fn parse_answer(body: &[u8], name: &str, query_type: u16) -> io::Result<Answer> 
 
     let mut current = name.to_owned();
     let mut visited = vec![current.clone()];
+    let mut ttl = 60;
     loop {
         let mut target: Option<String> = None;
         let mut addresses = Vec::new();
@@ -77,13 +79,17 @@ fn parse_answer(body: &[u8], name: &str, query_type: u16) -> io::Result<Answer> 
                 .get("type")
                 .and_then(|v| v.as_u64())
                 .ok_or_else(invalid)?;
+            if kind == 5 || kind == u64::from(query_type) {
+                let seconds = answer.get("TTL").and_then(|v| v.as_u64()).ok_or_else(invalid)?;
+                ttl = ttl.min(seconds.min(60) as u32);
+            }
             if kind == 5 {
                 let next = answer
                     .get("data")
                     .and_then(|v| v.as_str())
                     .and_then(dns_name)
                     .ok_or_else(invalid)?;
-                if target.as_ref().is_some_and(|existing| existing != &next) {
+                if target.is_some() {
                     return Err(invalid());
                 }
                 target = Some(next);
@@ -110,7 +116,7 @@ fn parse_answer(body: &[u8], name: &str, query_type: u16) -> io::Result<Answer> 
             }
         }
         match target {
-            None => return Ok(Answer { addresses }),
+            None => return Ok(Answer { addresses, ttl }),
             Some(next) => {
                 if !addresses.is_empty() || visited.contains(&next) || visited.len() >= MAX_ANSWERS
                 {
@@ -516,11 +522,11 @@ mod transport {
                 write!(stream, "POST {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", wire.len())?;
                 stream.write_all(&wire)?;
                 let body = http_body(&mut BufReader::new(stream), "application/dns-message")?;
-                let addresses = crate::tunnel::doh_ipv4(&body, &wire).ok_or_else(invalid)?;
+                let (addresses, ttl) = crate::tunnel::doh_ipv4(&body, &wire).ok_or_else(invalid)?;
                 if addresses.len() > MAX_ADDRESSES {
                     return Err(invalid());
                 }
-                Ok(Answer { addresses })
+                Ok(Answer { addresses, ttl })
             })();
             if result.is_ok() {
                 return result;
@@ -562,9 +568,21 @@ mod transport {
         resolve(name, Instant::now() + Duration::from_secs(5))
     }
 
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn fallback(name: &str, deadline: Instant) -> io::Result<Vec<(std::net::Ipv4Addr, u32)>> {
+        let answer = resolve(name, deadline)?;
+        Ok(answer.addresses.into_iter().filter_map(|ip| match ip {
+            IpAddr::V4(ip) if !crate::automatic::known_block_page(ip.into()) => Some((ip, answer.ttl)),
+            _ => None,
+        }).collect())
+    }
+
 }
 #[cfg(all(windows, feature = "dev-live"))]
 pub(crate) use transport::lookup_v4;
+#[cfg(all(windows, feature = "dev-live"))]
+#[cfg_attr(test, allow(unused_imports))]
+pub(crate) use transport::fallback;
 #[cfg(all(windows, feature = "dev-live"))]
 #[cfg_attr(test, allow(unused_imports))]
 pub(crate) use transport::prewarm;

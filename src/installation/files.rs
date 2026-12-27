@@ -53,25 +53,22 @@ const OWNER: &[u8] = b"RouteLeap:desktop:1\n";
 const LINK: &str = "RouteLeap.lnk";
 
 #[cfg(not(routeleap_install_fixture))]
-static RECOVERED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static RECOVERED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 #[cfg(not(routeleap_install_fixture))]
 fn record_recovered(dir: &Path) -> io::Result<()> {
     inspect(dir)?;
     let marker = fs::read(dir.join(MARKER))?;
     let record = marker.strip_prefix(OWNER).ok_or_else(|| invalid("Kurulum kaydı geçersiz"))?;
-    let kind = if record.len() > 32 && inventory::trusted(&record[32..]) { 1 } else { 2 };
-    RECOVERED.store(kind, std::sync::atomic::Ordering::Release);
+    let payload = record.get(32..).ok_or_else(|| invalid("Kurulum kaydı eksik"))?;
+    let version = inventory::previous(payload).unwrap_or(env!("CARGO_PKG_VERSION"));
+    let _ = RECOVERED.set(version);
     Ok(())
 }
 
 #[cfg(not(routeleap_install_fixture))]
 pub(super) fn recovered_version() -> Option<&'static str> {
-    match RECOVERED.load(std::sync::atomic::Ordering::Acquire) {
-        1 => Some("0.3.0-beta.2"),
-        2 => Some(env!("CARGO_PKG_VERSION")),
-        _ => None,
-    }
+    RECOVERED.get().copied()
 }
 
 fn hash(bytes: &[u8]) -> io::Result<[u8; 32]> {
@@ -236,7 +233,7 @@ fn inspect_install(dir: &Path, preserve_v1: bool) -> io::Result<[u8; 32]> {
         return Err(invalid("Kurulum kaydı değişti"));
     }
     if !preserve_v1 && record.len() > 32
-        && !inventory::trusted(&record[32..])
+        && inventory::previous(&record[32..]).is_none()
         && !FILES.iter().enumerate().all(|(index, member)| {
             &record[32 + index * 32..32 + (index + 1) * 32] == member.2
         })

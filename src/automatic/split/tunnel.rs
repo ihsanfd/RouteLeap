@@ -14,6 +14,10 @@ use std::sync::{Arc, RwLock};
 mod learning;
 #[path = "probe.rs"]
 mod probe;
+#[path = "race.rs"]
+mod race;
+#[path = "decision.rs"]
+mod decision;
 
 type Resolve = fn(&str) -> io::Result<Ipv4Addr>;
 type ResolveAll = fn(&str) -> io::Result<Vec<std::net::IpAddr>>;
@@ -46,6 +50,11 @@ pub(super) fn report(c: Counts) {
     println!(
         "flows={} tcp_out={} tcp_in={} udp_out={} udp_in={} mss_syn={} mss_synack={} oversize_out={} drops={} unmatched_in={} ipc_in={} ipc_in_max_us={} ipc_out_overflow={}",
         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12]
+    );
+    let d = &c[crate::automatic::bridge::DELIVERY..];
+    println!(
+        "rejected vacant_out={} vacant_in={} unknown_out={} unknown_in={} replaced_out={} replaced_in={} no_tcp_in={} no_udp_in={} invalid_in={} quic_veto={} udp_resumed={}",
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10]
     );
     println!(
         "peak_flows={} oversize_tcp={} oversize_udp={} app_tcp={} app_udp={} ipc_in_p50_us={} ipc_in_p95_us={} ipc_in_p99_us={} ipc_in_gt10ms={} ipc_in_backlog_slow={} ipc_in_read_slow={} app_udp_out={} app_udp_in={}",
@@ -161,6 +170,8 @@ fn measure(
 enum Request {
     Address(Ipv4Addr, u32, mpsc::SyncSender<()>),
     Check(DnsCheck),
+    Family(dns::DnsCheck6),
+    PreflightReady,
     Control(bool),
     Sample,
     Quit,
@@ -169,6 +180,7 @@ enum Request {
 struct Panel<'a> {
     filters: crate::tunnel::filters::Rules,
     peer_addresses: fn(&str) -> io::Result<Vec<std::net::IpAddr>>,
+    fallback: dns::Fallback,
     prewarm: fn(),
     stop: &'a AtomicBool,
     resumes: &'a AtomicU64,
@@ -180,12 +192,13 @@ struct Resolvers {
     local: dns::Listener,
     upstream: UdpSocket,
     servers: Arc<[(u32, Ipv4Addr)]>,
+    v6: bool,
 }
 
 fn selective_session(
     worker: &mut Worker,
     counters: &Counters,
-    Resolvers { local, upstream, servers }: Resolvers,
+    Resolvers { local, upstream, servers, v6 }: Resolvers,
     end: u64,
     pump: &thread::ScopedJoinHandle<'_, io::Result<()>>,
     automatic: Option<AutoOptions>,
@@ -216,12 +229,25 @@ fn selective_session(
             worker.policy(crate::automatic::bridge::Change::Routing(options.clone()))?;
         }
     }
+    let network = crate::routing::Scope::sample(panel.is_some())?;
+    network.install();
     let controls = automatic.as_ref().is_some_and(|o| o.controls);
     let mut learning =
         automatic.map(|o| learning::Learning::new(o.resolve, o.interval, servers.clone(), panel.map(|p| p.peer_addresses)));
     let routes = RwLock::new(learning::Routes::default());
     let dynamic = learning.is_some();
     let (send, requests) = mpsc::sync_channel(64);
+    let send = Arc::new(send);
+    if let Some(policy) = &mut learning {
+        // The controller must not keep its own request channel alive.
+        let wake = Arc::downgrade(&send);
+        policy.on_preflight(move || {
+            if let Some(send) = wake.upgrade() {
+                // A full queue already wakes the controller. Never block a worker.
+                let _ = send.try_send(Request::PreflightReady);
+            }
+        });
+    }
     if panel.is_none() {
         let input = send.clone();
         thread::Builder::new().spawn(move || {
@@ -251,19 +277,30 @@ fn selective_session(
     thread::scope(|scope| {
         let cancel = &stop;
         let table = &routes;
+        let resolver_servers = servers.clone();
         let resolver = scope.spawn(move || {
+            let servers = resolver_servers;
             if dynamic {
                 let empty = crate::tunnel::filters::Rules::default();
                 return dns::forward(
-                    local,
-                    upstream,
+                    (local, upstream),
                     cancel,
                     &servers,
-                    panel.map_or(&empty, |p| &p.filters),
-                    |name, ip| table.read().is_ok_and(|r| r.contains(name, ip))
-                        || (panel.is_some()
-                            && (crate::routing::saved(name) || crate::routing::forced(name))),
+                    (panel.map_or(&empty, |p| &p.filters), panel.map(|p| p.fallback)),
+                    |name| {
+                        let policy = decision::Policy {
+                            managed: !crate::routing::external_allowed(name) && !crate::routing::forced(name),
+                            excluded: crate::routing::direct(name),
+                            // Saved automatic rules start as hints on a new network.
+                            required: panel.is_some() && (crate::routing::forced(name)
+                                || (!crate::routing::learning() && crate::routing::saved(name))),
+                            available: true,
+                            learning: crate::routing::learning(),
+                        };
+                        policy.path(table.read().is_ok_and(|r| r.contains(name))) == decision::Path::Tunnel
+                    },
                     |check| send.try_send(Request::Check(check)).is_ok(),
+                    (v6, |check| send.try_send(Request::Family(check)).is_ok()),
                 );
             }
             dns::run(local, upstream, cancel, |ip, ttl| {
@@ -284,10 +321,12 @@ fn selective_session(
             let mut seen_verified = false;
             let mut next_publish = 0;
             let mut publish_interval = 0;
-            println!(
-                "selective_ready=true dns=127.0.0.1:53 remaining_ms={} S=stats Q=exit",
-                end.saturating_sub(now())
-            );
+            if panel.is_none() {
+                println!(
+                    "selective_ready=true dns=127.0.0.1:53 remaining_ms={} S=stats Q=exit",
+                    end.saturating_sub(now())
+                );
+            }
             while now() < end {
                 if panel.is_some_and(|p| p.stop.load(Ordering::Acquire)) {
                     break;
@@ -351,6 +390,11 @@ fn selective_session(
                 }
                 if now() >= check {
                     require_wiresock_closed()?;
+                    if dynamic && (crate::routing::Scope::sample(panel.is_some())? != network
+                        || probe::servers().as_slice() != servers.as_ref()) {
+                        crate::routing::network_changed();
+                        return Err(io::Error::other(bridge::NetworkChanged));
+                    }
                     check = now() + 2000;
                 }
                 if let Some(policy) = &mut learning {
@@ -366,9 +410,15 @@ fn selective_session(
                         worker.allow(ip, ttl)?;
                         ack.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
                     }
+                    Ok(Request::PreflightReady) => (),
                     Ok(Request::Check(check)) => {
                         if let Some(policy) = &mut learning {
                             policy.dns(worker, check)?;
+                        }
+                    }
+                    Ok(Request::Family(check)) => {
+                        if let Some(policy) = &mut learning {
+                            policy.dns6(worker, check)?;
                         }
                     }
                     Ok(Request::Control(recovery)) => {
@@ -511,6 +561,7 @@ fn is_port_error<T: std::error::Error + 'static>(error: &io::Error) -> bool {
 pub fn run_desktop(
     resolve: fn(&str) -> io::Result<Ipv4Addr>,
     peer_addresses: fn(&str) -> io::Result<Vec<std::net::IpAddr>>,
+    fallback: dns::Fallback,
     prewarm: fn(),
     stop: &AtomicBool,
     resumes: &AtomicU64,
@@ -523,6 +574,7 @@ pub fn run_desktop(
         resumes,
         resume_at_start: resumes.load(Ordering::Acquire),
         peer_addresses,
+        fallback,
         prewarm,
         publish,
     };
@@ -642,12 +694,17 @@ fn run(
         other => other?,
     };
     spec.automatic = automatic.is_some();
-    println!(
-        "UDP/{} handshake={:?} keepalive={}s; Ctrl+C / Ctrl+Alt+F10",
-        profile.endpoint().port(),
-        start.elapsed(),
-        profile.keepalive_secs().unwrap_or(25)
-    );
+    if panel.is_some() {
+        crate::doctor::ipv6_support(spec.tunnel6.is_some());
+    }
+    if panel.is_none() {
+        println!(
+            "UDP/{} handshake={:?} keepalive={}s; Ctrl+C / Ctrl+Alt+F10",
+            profile.endpoint().port(),
+            start.elapsed(),
+            profile.keepalive_secs().unwrap_or(25)
+        );
+    }
     let mut trial = Trial::new(60, 15, true)?;
     trial.bridge = Some(spec);
     trial.temporary = true;
@@ -702,7 +759,7 @@ fn run(
                 selective_session(
                     worker,
                     &counters,
-                    Resolvers { local, upstream: dns, servers },
+                    Resolvers { local, upstream: dns, servers, v6: spec.tunnel6.is_some() },
                     trial.deadline - 2000,
                     &pump,
                     automatic,
@@ -723,11 +780,13 @@ fn run(
             pump_result?;
             probes
         });
-        let [received, max_us, overflow] = pipe.metrics();
-        let [p50, p95, p99, slow, backlog, read] = pipe.latency_report();
-        println!(
-            "ipc_out={received} ipc_out_max_us={max_us} ipc_in_overflow={overflow} ipc_out_p50_us={p50} ipc_out_p95_us={p95} ipc_out_p99_us={p99} ipc_out_gt10ms={slow} ipc_out_backlog_slow={backlog} ipc_out_read_slow={read}"
-        );
+        if panel.is_none() {
+            let [received, max_us, overflow] = pipe.metrics();
+            let [p50, p95, p99, slow, backlog, read] = pipe.latency_report();
+            println!(
+                "ipc_out={received} ipc_out_max_us={max_us} ipc_in_overflow={overflow} ipc_out_p50_us={p50} ipc_out_p95_us={p95} ipc_out_p99_us={p99} ipc_out_gt10ms={slow} ipc_out_backlog_slow={backlog} ipc_out_read_slow={read}"
+            );
+        }
         // Keep the channel alive until FINISH has reached the worker.
         worker.data = Some(pipe);
         result
@@ -735,7 +794,9 @@ fn run(
     if selective {
         wait_policy_release()?;
     }
-    counters.report();
+    if panel.is_none() {
+        counters.report();
+    }
     if let Some(panel) = panel
         && result.as_ref().is_err_and(bridge::NetworkChanged::matches)
     {

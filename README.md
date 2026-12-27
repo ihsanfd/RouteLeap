@@ -2,13 +2,13 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.3.0
+# RouteLeap 0.3.6
 
 **Choose which apps and sites use WireGuard. Keep the rest on your usual connection.**
 
 Built in Rust for Windows x64 · No analytics · [Türkçe](README.tr.md) · [AGPL-3.0](LICENSE)
 
-**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.0/RouteLeap-0.3.0-Setup.exe)** · 5.58 MB · [v0.3.0](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.0) · [Verify your download](#verify-your-download)
+**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.6/RouteLeap-0.3.6-Setup.exe)** · 5.89 MB · [v0.3.6](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.6) · [Verify your download](#verify-your-download)
 
 Suppose a site needs the tunnel while you're playing a game. Add the site in RouteLeap and keep the game on your direct connection. You can change either rule without disconnecting everything else.
 
@@ -40,13 +40,13 @@ The service starts with Windows. While disconnected, it stays idle without tempo
 
 ## Routing limits
 
-Selective routing covers IPv4. RouteLeap has no kill switch. Browser DNS settings, encrypted server names and shared IP addresses can affect which route a connection takes. You may need to refresh a newly learned site.
+Selective IPv6 routing also needs a compatible profile and network. RouteLeap has no kill switch. Browser DNS settings, encrypted server names and shared IP addresses can affect which route a connection takes. You may need to refresh a newly learned site.
 
 Profiles and saved rules are encrypted locally with Windows DPAPI. RouteLeap collects no analytics and is provided as is, without warranty. [Privacy](PRIVACY.md) · [Security](SECURITY.md)
 
 ## Verify your download
 
-Compare the installer hash with [SHA256SUMS for 0.3.0](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.0/SHA256SUMS). For older versions, use the manifest attached to that release.
+Compare the installer hash with [SHA256SUMS for 0.3.6](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.6/SHA256SUMS). For older versions, use the manifest attached to that release.
 
 Setup and RouteLeapService have no Windows publisher signature. SmartScreen may warn you, and managed devices may block installation. See [Windows download guidance](ANTIVIRUS.md).
 
@@ -54,7 +54,7 @@ Setup and RouteLeapService have no Windows publisher signature. SmartScreen may 
 <summary>PowerShell command and update checks</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.3.0-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.3.6-Setup.exe -Algorithm SHA256
 ```
 
 The panel checks GitHub for releases every 12 hours or on request. Enable beta releases in Settings to see pre-releases. Downloads begin when you click **Update**. Before asking for administrator approval, RouteLeap verifies the Ed25519 signature on `SHA256SUMS` and the installer hash. These checks cover the update files and do not establish the Windows publisher's identity.

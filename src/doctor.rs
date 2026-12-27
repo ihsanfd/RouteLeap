@@ -74,6 +74,24 @@ pub(crate) fn scope_safe(name: &str) -> bool {
     })
 }
 
+/// Bounded, content-free result of an explicitly requested HTTPS inspection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Inspection {
+    pub(crate) tls: bool,
+    pub(crate) code: Option<u16>,
+    pub(crate) challenge: bool,
+    pub(crate) body: bool,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) elapsed: Duration,
+    pub(crate) first_byte: Option<Duration>,
+    pub(crate) subcode: Option<u16>,
+}
+impl Inspection {
+    pub(crate) fn tls_ok(&self) -> bool {
+        self.tls
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Status {
     #[default]
@@ -88,6 +106,12 @@ enum Status {
     Transport,
     Tls,
     Denied,
+    Challenge,
+    RateLimited,
+    OriginError,
+    HttpError,
+    Redirect,
+    BodyMissing,
     Busy,
     NoHttp,
     Resolution,
@@ -108,6 +132,12 @@ impl Status {
             Self::Transport => "no-return",
             Self::Tls => "tls",
             Self::Denied => "http-denied",
+            Self::Challenge => "challenge",
+            Self::RateLimited => "rate-limited",
+            Self::OriginError => "origin-error",
+            Self::HttpError => "http-error",
+            Self::Redirect => "redirect",
+            Self::BodyMissing => "body-unavailable",
             Self::Busy => "unavailable",
             Self::NoHttp => "no-http",
             Self::Resolution => "dns",
@@ -115,16 +145,27 @@ impl Status {
             Self::Cancelled => "cancelled",
         }
     }
-    fn from_http(code: u16, proof: bool) -> Self {
+    fn from_http(result: Inspection, proof: bool) -> Self {
         if !proof {
             return Self::Transport;
         }
-        match code {
-            0 => Self::Tls,
-            1 => Self::NoHttp,
-            403 | 429 | 451 => Self::Denied,
-            500..=599 => Self::Busy,
-            _ => Self::Healthy,
+        if !result.tls_ok() {
+            return Self::Tls;
+        }
+        if result.challenge {
+            return Self::Challenge;
+        }
+        match result.code {
+            None => Self::NoHttp,
+            Some(429) => Self::RateLimited,
+            Some(403 | 451) => Self::Denied,
+            Some(530) => Self::OriginError,
+            Some(500..=599) => Self::Busy,
+            Some(300..=399) => Self::Redirect,
+            Some(400..=499) => Self::HttpError,
+            Some(200..=299) if result.body => Self::Healthy,
+            Some(200..=299) => Self::BodyMissing,
+            _ => Self::NoHttp,
         }
     }
 }
@@ -137,6 +178,9 @@ struct State {
     stop: Option<u64>,
     status: Status,
     aaaa: Option<bool>,
+    tunnel6: Option<bool>,
+    cooldown: Option<Instant>,
+    inspection: Option<Inspection>,
     failures: BTreeMap<routing::Key, (u8, Instant)>,
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
@@ -160,6 +204,9 @@ pub(crate) fn session(active: bool) {
         s.site = None;
         s.stop_observation();
         s.stop = None;
+        s.aaaa = None;
+        s.tunnel6 = None;
+        s.inspection = None;
         s.failures.clear();
         if s.status == Status::Inspecting {
             s.status = Status::Cancelled;
@@ -168,6 +215,11 @@ pub(crate) fn session(active: bool) {
     RETRY.store(false, Ordering::Release);
     changed();
 }
+pub(crate) fn ipv6_support(supported: bool) {
+    state().tunnel6 = Some(supported);
+    changed();
+}
+
 /// The desktop can request only an existing rule or the connection check.
 pub fn request(target: Option<routing::Key>) -> io::Result<()> {
     static NONCE: AtomicU64 = AtomicU64::new(1);
@@ -181,9 +233,10 @@ pub fn request(target: Option<routing::Key>) -> io::Result<()> {
     if !s.connected {
         return Err(io::ErrorKind::NotConnected.into());
     }
-    if s.status == Status::Inspecting {
+    if s.status == Status::Inspecting || s.cooldown.is_some_and(|until| Instant::now() < until) {
         return Err(io::ErrorKind::WouldBlock.into());
     }
+    s.cooldown = None;
     s.stop_observation();
     s.site = None;
     if let Some(key @ routing::Key { app: true, .. }) = target {
@@ -197,6 +250,7 @@ pub fn request(target: Option<routing::Key>) -> io::Result<()> {
         s.pending = Some(s.site.clone());
     }
     s.aaaa = None;
+    s.inspection = None;
     s.status = Status::Inspecting;
     changed();
     Ok(())
@@ -221,7 +275,10 @@ pub(crate) fn port_status(value: &'static str) {
     changed();
 }
 pub fn warning(key: &routing::Key) -> bool {
-    state().failures.get(key).is_some_and(|(n, _)| *n >= 2)
+    state()
+        .failures
+        .get(key)
+        .is_some_and(|(n, at)| *n >= 2 && at.elapsed() < Duration::from_secs(300))
 }
 pub(crate) fn failure(key: routing::Key) {
     let mut s = state();
@@ -248,12 +305,14 @@ pub(crate) fn clear_warnings() {
     s.pending = None;
     s.site = None;
     s.status = Status::Cancelled;
+    s.aaaa = None;
+    s.inspection = None;
     s.failures.clear();
     changed();
 }
 pub(crate) fn finish(
     target: Option<&str>,
-    code: u16,
+    inspection: Inspection,
     proof: bool,
     aaaa: Option<bool>,
     conflict: bool,
@@ -261,11 +320,20 @@ pub(crate) fn finish(
     let status = if conflict {
         Status::Conflict
     } else {
-        Status::from_http(code, proof)
+        Status::from_http(inspection, proof)
     };
     let mut s = state();
+    if inspection.code == Some(429) || inspection.retry_after.is_some() {
+        let now = Instant::now();
+        let delay = inspection.retry_after.unwrap_or(Duration::from_secs(60));
+        s.cooldown = Some(
+            now.checked_add(delay)
+                .unwrap_or(now + Duration::from_secs(31_536_000)),
+        );
+    }
     s.status = status;
     s.aaaa = aaaa;
+    s.inspection = Some(inspection);
     if let Some(name) = target {
         let key = routing::Key {
             name: name.to_owned(),
@@ -379,8 +447,9 @@ pub fn summary() -> String {
         }
     };
     format!(
-        "RouteLeap {version}\r\nWindows build: {build}\r\nDNS: {}\r\nIPv6 global: {v6}\r\nAAAA NODATA: {}\r\nWireGuard: {}\r\nTLS: {tls}\r\nDoctor: {}",
+        "RouteLeap {version}\r\nWindows build: {build}\r\nDNS: {}\r\nIPv6 global: {v6}\r\nIPv6 tunnel support: {}\r\nAAAA NODATA: {}\r\nWireGuard: {}\r\nTLS: {tls}\r\nDoctor: {}",
         if s.connected { "local" } else { "system" },
+        flag(s.tunnel6),
         flag(s.aaaa),
         if s.connected { "up" } else { "down" },
         s.status.label()
@@ -399,8 +468,8 @@ pub fn message(english: bool) -> String {
         }
         Status::Inspecting => tr("Bağlantı denetleniyor…", "Checking connection…"),
         Status::Healthy => tr(
-            "Tünel ve TLS doğrulandı. Açık uygulamalar için yeni bağlantı gerekebilir.",
-            "Tunnel and TLS verified. Open apps may need a new connection.",
+            "TLS doğrulandı ve HTTP içeriğinin ilk baytı alındı; sayfanın görüntülendiği doğrulanmadı.",
+            "TLS verified and the first HTTP body byte arrived; page rendering was not verified.",
         ),
         #[cfg(feature = "desktop")]
         Status::Profile => tr(
@@ -421,6 +490,30 @@ pub fn message(english: bool) -> String {
             "TLS geçerli. Site bu çıkış IP’sini engelliyor olabilir. Doğrudan deneyin veya farklı bir WireGuard profili seçin.",
             "TLS valid. This exit may be blocked. Try direct access or another WireGuard profile.",
         ),
+        Status::Challenge => tr(
+            "Site bir güvenlik doğrulaması istedi; doğrulama aşılmadı.",
+            "The site requested a security challenge; it was not bypassed.",
+        ),
+        Status::RateLimited => tr(
+            "Site istekleri sınırladı. Yeniden denemeden önce bekleyin.",
+            "The site rate-limited the request. Wait before retrying.",
+        ),
+        Status::OriginError => tr(
+            "Site HTTP 530 döndürdü; kaynak sunucu veya ağ yapılandırmasını kontrol edin.",
+            "The site returned HTTP 530; check the origin server or network configuration.",
+        ),
+        Status::HttpError => tr(
+            "Site bir HTTP istemci hatası döndürdü.",
+            "The site returned an HTTP client error.",
+        ),
+        Status::Redirect => tr(
+            "Site yönlendirme döndürdü; yönlendirme izlenmedi.",
+            "The site returned a redirect; it was not followed.",
+        ),
+        Status::BodyMissing => tr(
+            "TLS ve HTTP başlıkları alındı ancak içerik baytı alınamadı.",
+            "TLS and HTTP headers arrived, but no body byte arrived.",
+        ),
         Status::Busy => tr(
             "TLS geçerli ancak sunucu geçici olarak hizmet veremiyor.",
             "TLS valid, server temporarily unavailable.",
@@ -440,17 +533,48 @@ pub fn message(english: bool) -> String {
         Status::Cancelled => tr("Denetim durduruldu.", "Check cancelled."),
     };
     let aaaa = s.aaaa;
+    let tunnel6 = s.tunnel6;
+    let inspection = s.inspection;
     let mut msg = s
         .site
         .as_ref()
         .map_or_else(|| text.to_string(), |site| format!("{site}: {text}"));
     drop(s);
-    if let Some(ok) = aaaa {
+    if let Some(check) = inspection {
+        if let Some(code) = check.code {
+            msg.push_str(&format!(" HTTP {code}"));
+            if let Some(value) = check.subcode {
+                msg.push_str(&format!("/{value}"));
+            }
+            msg.push('.');
+        }
+        if let Some(first) = check.first_byte {
+            msg.push_str(&format!(
+                " {} {} ms.",
+                tr("İlk bayt:", "First byte:"),
+                first.as_millis()
+            ));
+        }
+        msg.push_str(&format!(
+            " {} {} ms.",
+            tr("Süre:", "Elapsed:"),
+            check.elapsed.as_millis()
+        ));
+    }
+    if let Some(ok) = aaaa
+        && tunnel6 != Some(true)
+    {
         msg.push_str(if ok {
             tr(" AAAA boş.", " AAAA empty.")
         } else {
             tr(" AAAA güvencesi yok.", " AAAA unverified.")
         });
+    }
+    if tunnel6 == Some(false) {
+        msg.push_str(tr(
+            " Bu tünel IPv6'yı desteklemiyor; IPv6 trafiği tünelden geçmez.",
+            " This tunnel does not support IPv6; IPv6 traffic does not pass through it.",
+        ));
     }
     if global_v6() == Some(true) {
         msg.push_str(tr(

@@ -121,7 +121,7 @@ fn color(rgb: u32) -> u32 {
     rgb.swap_bytes() >> 8
 }
 fn card(id: usize) -> bool {
-    !matches!(id, TITLE | SETTINGS | STATS | HEALTH | QUIT)
+    !matches!(id, TITLE | VERSION | SETTINGS | STATS | HEALTH | QUIT)
 }
 
 pub(super) unsafe fn colors(app: &App, dc: HDC, child: HWND) -> LRESULT {
@@ -133,7 +133,7 @@ pub(super) unsafe fn colors(app: &App, dc: HDC, child: HWND) -> LRESULT {
         SetBkColor(dc, bg);
         SetTextColor(
             dc,
-            color(if matches!(id, HINT | DETAILS | STATS) {
+            color(if matches!(id, VERSION | HINT | DETAILS | STATS) {
                 p.muted
             } else {
                 p.ink

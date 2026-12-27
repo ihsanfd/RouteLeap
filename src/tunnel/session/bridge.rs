@@ -6,7 +6,7 @@ use boringtun::noise::{TunnResult, errors::WireGuardError};
 use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle};
 use std::{
     io,
-    net::{Ipv4Addr, UdpSocket},
+    net::{Ipv4Addr, Ipv6Addr, UdpSocket},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -14,11 +14,99 @@ use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2},
     Networking::WinSock::{
-        FD_READ, IP_MTU, IPPROTO_IP, WSAEMSGSIZE, WSAEnumNetworkEvents, WSAEventSelect,
-        WSAGetLastError, WSANETWORKEVENTS, getsockopt, AF_INET, SOCKADDR_INET,
+        AF_INET, FD_READ, IP_MTU, IPPROTO_IP, SO_RCVBUF, SOCKADDR_INET, SOL_SOCKET, WSAEMSGSIZE,
+        WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError, WSANETWORKEVENTS, getsockopt,
+        setsockopt,
     },
     System::Threading::{CreateEventW, WaitForMultipleObjects, WaitForSingleObject},
 };
+
+// Size for the whole scheduling gap, not just the tail after IPC fills:
+// Winsock can discard datagrams before the controller gets its first turn.
+fn prepare_return_socket(socket: &UdpSocket, target: i32) -> bool {
+    const FALLBACK: i32 = 4 * 1024 * 1024;
+    let raw = socket.as_raw_socket() as _;
+    let capacity = || {
+        let mut current = 0i32;
+        let mut len = size_of::<i32>() as i32;
+        // SAFETY: SO_RCVBUF reads one Winsock int on the borrowed socket.
+        let status = unsafe {
+            getsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&raw mut current).cast(),
+                &mut len,
+            )
+        };
+        (status == 0 && len == size_of::<i32>() as i32).then_some(current)
+    };
+    let Some(mut current) = capacity() else {
+        return false;
+    };
+    for size in [target, FALLBACK] {
+        if current >= size {
+            break;
+        }
+        // SAFETY: size is an initialized Winsock int, live for this call.
+        let status = unsafe {
+            setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&raw const size).cast(),
+                size_of::<i32>() as i32,
+            )
+        };
+        if status == 0 {
+            // A provider may clamp a successful request. Never shrink an
+            // existing larger window, or report unverified capacity.
+            let Some(actual) = capacity() else {
+                return false;
+            };
+            current = actual;
+        }
+    }
+    current >= target
+}
+
+struct ReturnWindow<'a> {
+    socket: &'a UdpSocket,
+    expandable: bool,
+}
+
+impl<'a> ReturnWindow<'a> {
+    // One 100 ms scheduling gap at 1 Gbit/s. Allow a second gap only
+    // when both the pipe and the bounded plaintext reserve actually fill.
+    const WINDOW: i32 = 1_000_000_000 / 8 / 10;
+
+    fn new(socket: &'a UdpSocket) -> Self {
+        let expandable = prepare_return_socket(socket, Self::WINDOW);
+        if !expandable {
+            eprintln!("wire_receive_window=limited");
+        }
+        Self { socket, expandable }
+    }
+
+    fn receive(&mut self, pipe: &Pipe, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        if !pipe.return_credit() {
+            // At most one change under pressure per socket. Never shrink
+            // a live receive queue, spin on a failed resize, or decrypt
+            // another datagram without room for its return frame.
+            if std::mem::take(&mut self.expandable)
+                && !prepare_return_socket(self.socket, Self::WINDOW * 2)
+            {
+                eprintln!("wire_receive_burst=limited");
+            }
+            return Ok(None);
+        }
+        match self.socket.recv(buf) {
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
 
 // WSAPoll's short timeouts can round up to an entire Windows timer tick.
 // Wait for actual WireGuard reads or IPC writes, not periodic packet polls.
@@ -50,7 +138,14 @@ impl SocketEvent {
             .saturating_duration_since(Instant::now())
             .as_millis()
             .min(250) as u32;
-        match unsafe { WaitForMultipleObjects(count, events.as_ptr(), 0, ms.max(1)) } {
+        // A readable UDP socket must not spin the loop while the reader is
+        // stalled. Keep the pipe's space/upload event, stop event and timers.
+        let skip = usize::from(!pipe.return_credit());
+        let handles = &events[skip..count];
+        let result =
+            unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, ms.max(1)) };
+        match result {
+            0 if skip != 0 => (),
             0 => {
                 let mut info = WSANETWORKEVENTS::default();
                 if unsafe { WSAEnumNetworkEvents(self.0, events[0] as _, &mut info) } != 0 {
@@ -198,6 +293,17 @@ impl Counters {
     }
 }
 
+// Binding does not send traffic. A successful bind means this inner address is
+// already assigned locally and must not be used by the virtual tunnel.
+fn check_ipv6_conflict(address: Option<Ipv6Addr>) -> io::Result<()> {
+    let Some(address) = address else { return Ok(()) };
+    match UdpSocket::bind((address, 0)) {
+        Ok(_) => Err(io::Error::new(io::ErrorKind::AddrInUse, "inner IPv6 address is assigned locally")),
+        Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn prepare<'a>(
     config: &'a TunnelConfig,
     targets: [Ipv4Addr; 4],
@@ -218,6 +324,8 @@ pub(crate) fn prepare<'a>(
             config.probe_source(target)?;
         }
     }
+    let tunnel6 = if selective { config.tunnel_v6() } else { None };
+    check_ipv6_conflict(tunnel6)?;
     require_wiresock_closed()?;
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.connect((dns, 53))?;
@@ -233,6 +341,7 @@ pub(crate) fn prepare<'a>(
         targets,
         mtu: effective_mtu(&session.socket, config.mtu())?,
         tunnel,
+        tunnel6,
         outer: session.local_port()?,
         dns: dns_port,
         selective,
@@ -253,7 +362,42 @@ fn send_wire(socket: &UdpSocket, packet: &[u8], counters: &Counters) -> io::Resu
     }
 }
 
+fn ipv6_valid(packet: &[u8], spec: Spec, outbound: bool) -> bool {
+    let Some(tunnel) = spec.tunnel6 else { return false };
+    if !spec.selective || packet.len() < 40 || packet.len() > usize::from(spec.mtu)
+        || packet[0] >> 4 != 6
+        || 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]])) != packet.len()
+    {
+        return false;
+    }
+    let src = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
+    let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
+    let remote = if outbound {
+        if src != tunnel { return false; }
+        dst
+    } else {
+        if dst != tunnel { return false; }
+        src
+    };
+    if !crate::client_hello::public(remote.into()) || crate::automatic::known_block_page(remote.into()) {
+        return false;
+    }
+    let payload = &packet[40..];
+    match packet[6] {
+        6 if payload.len() >= 20 => {
+            let header = usize::from(payload[12] >> 4) * 4;
+            (20..=payload.len()).contains(&header)
+        }
+        17 if payload.len() >= 8 =>
+            usize::from(u16::from_be_bytes([payload[4], payload[5]])) == payload.len(),
+        _ => false,
+    }
+}
+
 fn inbound_valid(packet: &[u8], spec: Spec) -> bool {
+    if packet.first().is_some_and(|v| v >> 4 == 6) {
+        return ipv6_valid(packet, spec, false);
+    }
     if packet.len() < 20 || packet.len() > usize::from(spec.mtu) || packet[0] >> 4 != 4 {
         return false;
     }
@@ -515,7 +659,17 @@ pub(crate) fn run(
 ) -> io::Result<()> {
     let baseline = Some(route(peer_address(session.config, session.peer_index)).ok_or(io::ErrorKind::NetworkUnreachable)?);
     loop {
-        match run_connected(session, pipe, spec, stop, counters, baseline, &mut resumes) {
+        let result = run_connected(session, pipe, spec, stop, counters, baseline, &mut resumes);
+        // A deferred download is bound to this peer session, never its successor.
+        let canceled = pipe.cancel_deferred();
+        if result.is_ok() {
+            counters
+                .shutdown_aborted
+                .fetch_add(canceled, Ordering::Relaxed);
+        } else {
+            counters.drops.fetch_add(canceled, Ordering::Relaxed);
+        }
+        match result {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::Interrupted || recoverable(&e) => {
                 if stopping(stop, pipe)? {
@@ -546,6 +700,7 @@ fn run_connected(
     let mut envelope = [0u8; crate::automatic::bridge::ENVELOPE];
     let mut wire = [0u8; BUFFER];
     let mut output = [0u8; BUFFER];
+    let mut returns = ReturnWindow::new(&session.socket);
     let ready = SocketEvent::new(&session.socket)?;
     let (_, initial_tx, initial_rx, _, _) = session.tunnel.stats();
     let [base_tx, base_rx] = counters.bytes();
@@ -574,7 +729,14 @@ fn run_connected(
             next_mtu_check = now + Duration::from_secs(5);
         }
         last_iteration = now;
-        let mut active = false;
+        let mut active = match pipe.flush_deferred() {
+            Ok(progress) => progress,
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe && stopping(stop, pipe)? => break,
+            Err(e) => {
+                counters.ipc_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::other(e));
+            }
+        };
         for _ in 0..32 {
             if stopping(stop, pipe)? {
                 break;
@@ -610,7 +772,12 @@ fn run_connected(
                 break;
             }
             active = true;
-            if spec.selective {
+            if packet[0] >> 4 == 6 {
+                if session.config.tunnel_v6() != spec.tunnel6 || !ipv6_valid(packet, spec, true) {
+                    counters.drops.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            } else if spec.selective {
                 let dst = Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).unwrap());
                 if !crate::client_hello::public(dst.into())
                     || session.config.probe_source(dst)? != spec.tunnel
@@ -641,9 +808,9 @@ fn run_connected(
             if stopping(stop, pipe)? {
                 break;
             }
-            let size = match session.socket.recv(&mut wire) {
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            let size = match returns.receive(pipe, &mut wire) {
+                Ok(Some(n)) => n,
+                Ok(None) => break,
                 Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => {
                     counters.drops.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -666,7 +833,7 @@ fn run_connected(
                         send_wire(&session.socket, data, counters)?;
                         input = &[];
                     }
-                    TunnResult::WriteToTunnelV4(data, _) => {
+                    TunnResult::WriteToTunnelV4(data, _) | TunnResult::WriteToTunnelV6(data, _) => {
                         if stopping(stop, pipe)? {
                             counters.shutdown_aborted.fetch_add(1, Ordering::Relaxed);
                             break;

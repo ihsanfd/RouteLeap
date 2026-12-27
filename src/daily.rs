@@ -101,7 +101,7 @@ impl Connection {
     }
 
     fn run(&self) -> io::Result<()> {
-        automatic::split::run_desktop(resolve, peer_addresses, doh::prewarm, &self.stop, &RESUMES, &|session| {
+        automatic::split::run_desktop(resolve, peer_addresses, doh::fallback, doh::prewarm, &self.stop, &RESUMES, &|session| {
             let mut view = self.stats();
             if !self.stop.load(Ordering::Acquire) {
                 *view = Snapshot {

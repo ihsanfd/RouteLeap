@@ -2,13 +2,13 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.3.0
+# RouteLeap 0.3.6
 
 **Hangi uygulama ve sitelerin WireGuard kullanacağını seçin. Diğer bağlantılarınız kendi hattınızdan devam etsin.**
 
 Windows x64 için Rust ile geliştirildi · Kullanım istatistiği toplamaz · [English](README.md) · [AGPL-3.0](LICENSE)
 
-**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.0/RouteLeap-0.3.0-Setup.exe)** · 5,58 MB · [v0.3.0](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.0) · [İndirmeyi doğrula](#dogrulama)
+**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.6/RouteLeap-0.3.6-Setup.exe)** · 5,89 MB · [v0.3.6](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.6) · [İndirmeyi doğrula](#dogrulama)
 
 Oyun oynarken yalnızca bir site için tünele ihtiyaç duyduğunuzu düşünün. RouteLeap’te siteyi tünele yönlendirip oyunu doğrudan bağlantıda tutabilirsiniz. Bu iki tercihi birbirinden bağımsız değiştirebilirsiniz.
 
@@ -40,7 +40,7 @@ Hizmet Windows ile başlar. Bağlantı kesildiğinde paket sürücüsü ve geçi
 
 ## Yönlendirme sınırları
 
-Seçici yönlendirme IPv4 trafiğini kapsar. Tünel kesilirse RouteLeap trafiği durdurmaz. Tarayıcının kendi DNS ayarları, şifrelenmiş sunucu adları ve paylaşılan IP adresleri yönlendirmeyi etkileyebilir. Yeni öğrenilen bir siteyi yenilemeniz gerekebilir.
+Seçici IPv6 yönlendirmesi için uyumlu bir profil ve ağ gerekir. Tünel kesilirse RouteLeap trafiği durdurmaz. Tarayıcının kendi DNS ayarları, şifrelenmiş sunucu adları ve paylaşılan IP adresleri yönlendirmeyi etkileyebilir. Yeni öğrenilen bir siteyi yenilemeniz gerekebilir.
 
 Profiller ve kayıtlı kurallar Windows DPAPI ile yerel olarak şifrelenir. RouteLeap kullanım istatistiği toplamaz ve garanti verilmeksizin olduğu gibi sunulur. [Gizlilik](PRIVACY.md) · [Güvenlik](SECURITY.md)
 
@@ -48,7 +48,7 @@ Profiller ve kayıtlı kurallar Windows DPAPI ile yerel olarak şifrelenir. Rout
 
 ## İndirmeyi doğrulama
 
-Kurucunun dosya özetini [0.3.0 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.0/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
+Kurucunun dosya özetini [0.3.6 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.6/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
 
 Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen uyarı verebilir, kuruluşunuzun politikaları kurulumu engelleyebilir. [Windows indirme rehberi](ANTIVIRUS.md)
 
@@ -56,7 +56,7 @@ Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen 
 <summary>PowerShell komutu ve güncelleme kontrolleri</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.3.0-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.3.6-Setup.exe -Algorithm SHA256
 ```
 
 Panel 12 saatte bir veya isteğiniz üzerine GitHub’daki sürümleri kontrol eder. Ön sürümleri görmek için Ayarlar’da beta sürümlerini etkinleştirin. İndirme yalnızca **Güncelle**’ye bastığınızda başlar. RouteLeap yönetici onayı istemeden önce `SHA256SUMS` dosyasının Ed25519 imzasını ve kurucunun özetini doğrular. Bu kontroller Windows yayıncısının kimliğini kanıtlamaz.

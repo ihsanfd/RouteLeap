@@ -10,6 +10,9 @@ use std::{
 
 #[path = "routing/apps.rs"]
 mod apps;
+#[path = "routing/context.rs"]
+mod context;
+pub(crate) use context::{Scope, external_allowed};
 use apps::{Binding, Kind};
 pub use apps::{Digest, Install, Key, add_app, all_matches, app_identity, app_installation, change_row, exclude_all, needs_original, rebind};
 pub(crate) use apps::remember_app;
@@ -80,7 +83,35 @@ pub struct Route {
 pub struct Snapshot {
     pub verified: bool,
     pub routes: Vec<Route>,
-    pub saved_count: usize,
+}
+
+impl Snapshot {
+    /// Group only the display of an existing pair. Neither DNS leases nor
+    /// probe results, exclusions or manual grants cross host boundaries.
+    pub fn rows(&self) -> impl Iterator<Item = (&Route, Option<&Route>)> {
+        let mut pairs = BTreeMap::new();
+        for route in &self.routes {
+            if !route.app && let Some(base) = route.name.strip_prefix("www.")
+                && base.contains('.') && !base.starts_with("www.")
+            {
+                // Snapshot order is Key (name, app, digest), so a site always
+                // precedes any executables of the same name.
+                let i = self.routes.partition_point(|r| r.name.as_str() < base);
+                if self.routes.get(i).is_some_and(|r| !r.app && r.name == base) {
+                    pairs.insert(base, route);
+                }
+            }
+        }
+        self.routes.iter().filter_map(move |route| {
+            if route.app {
+                return Some((route, None));
+            }
+            if route.name.strip_prefix("www.").is_some_and(|base| pairs.contains_key(base)) {
+                return None;
+            }
+            Some((route, pairs.get(route.name.as_str()).copied()))
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -151,7 +182,6 @@ pub fn snapshot() -> Snapshot {
         && !r.hash.is_some_and(|id| state.apps.get(&id).is_some_and(|a| a.kind == Kind::Direct))).collect();
     Snapshot {
         verified: view.0.is_some_and(|t| t.elapsed() < Duration::from_secs(300)),
-        saved_count: routes.len(),
         routes,
     }
 }
@@ -327,6 +357,9 @@ impl State {
                 self.manual_sites.insert(root.clone());
             }
         }
+        // Older stores could hold the same site both as learned and as manual.
+        // A manual choice (including a scope root) survives a learning reset.
+        self.learned.retain(|(app, name), _| *app || !self.manual_sites.contains(name));
         self.sites = self.learned.keys().filter(|(app, _)| !app).map(|(_, name)| name.clone()).collect();
         self.direct_sites = self.excluded.iter().filter(|(app, _)| !app).map(|(_, name)| name.clone()).collect();
         self.direct_apps = self.excluded.iter().filter(|(app, _)| *app).map(|(_, name)| name.clone()).collect();
@@ -404,9 +437,9 @@ fn transaction(preferences: bool, invalidate: bool, f: impl FnOnce(&mut State) -
     check(&state)?;
     let mut next = state.clone();
     if !f(&mut next)? { return Ok(()); }
+    next.reindex();
     let store = Locked::open()?;
     save(&store, &next)?;
-    next.reindex();
     *state = next;
     if invalidate {
         RESET.fetch_add(1, Ordering::AcqRel);
@@ -453,13 +486,20 @@ pub fn set_learning(enabled: bool) -> io::Result<()> {
     })
 }
 
+impl State {
+    fn add_site(&mut self, name: &str) -> io::Result<bool> {
+        let name = canonical(name, false)?;
+        if name.parse::<std::net::IpAddr>().is_ok() { return Err(io::ErrorKind::InvalidInput.into()); }
+        if is_direct(self, &name, false) { return Err(io::ErrorKind::PermissionDenied.into()); }
+        if self.sites.contains(&name) || !self.manual_sites.insert(name) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(true)
+    }
+}
+
 pub fn add_site(name: &str) -> io::Result<()> {
-    let name = canonical(name, false)?;
-    if name.parse::<std::net::IpAddr>().is_ok() { return Err(io::ErrorKind::InvalidInput.into()); }
-    mutate(true, |state| {
-        if is_direct(state, &name, false) { return Err(io::ErrorKind::PermissionDenied.into()); }
-        Ok(state.manual_sites.insert(name))
-    })
+    mutate(true, |state| state.add_site(name))
 }
 
 pub fn manual_sites() -> Vec<String> {
@@ -505,12 +545,21 @@ pub fn covered(name: &str) -> bool {
     STATE.read().unwrap_or_else(|e| e.into_inner()).scopes.contains(&name)
 }
 
+fn forced_in(state: &State, name: &str) -> bool {
+    if is_direct(state, name, false) { return false; }
+    if state.manual_sites.contains(name) { return true; }
+    let mut part = name;
+    loop {
+        if state.scopes.contains(part) { return true; }
+        let Some((_, rest)) = part.split_once('.') else { return false };
+        part = rest;
+    }
+}
+
 pub fn forced(name: &str) -> bool {
     let Ok(name) = canonical(name, false) else { return false };
     let state = STATE.read().unwrap_or_else(|e| e.into_inner());
-    if is_direct(&state, &name, false) { return false; }
-    state.manual_sites.contains(&name) || state.scopes.iter().any(|scope|
-        name == *scope || name.strip_suffix(scope).is_some_and(|prefix| prefix.ends_with('.')))
+    forced_in(&state, &name)
 }
 
 pub fn exclude_site(name: &str) -> io::Result<()> {
@@ -603,13 +652,16 @@ pub(crate) fn remember_verified(name: &str, reason: &'static str, reset_revision
         check(&state)?;
         if reset_revision != RESET.load(Ordering::Acquire) { return Ok(()); }
         if is_direct(&state, &name, app) { return Err(io::ErrorKind::PermissionDenied.into()); }
+        if state.manual_sites.contains(&name) { return Ok(()); }
         if state.learned.get(&(app, name.clone())).is_some_and(|r|
             r.last_seen == timestamp && (reason == "cached" || r.reason == reason)) {
             return Ok(());
         }
     }
     mutate(false, |state| {
-        if reset_revision != RESET.load(Ordering::Acquire) || !state.learning { return Ok(false); }
+        if reset_revision != RESET.load(Ordering::Acquire) || !state.learning || state.manual_sites.contains(&name) {
+            return Ok(false);
+        }
         if is_direct(state, &name, app) { return Err(io::ErrorKind::PermissionDenied.into()); }
         let key = (app, name.clone());
         let previous = state.learned.get(&key);

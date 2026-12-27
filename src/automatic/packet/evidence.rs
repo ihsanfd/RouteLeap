@@ -41,6 +41,8 @@ struct Attempt {
     name: String,
     app: u64,
     end: u32,
+    server_next: u32,
+    prefix: crate::automatic::HttpPrefix,
     at: u64,
     last: u64,
     reported: bool,
@@ -147,24 +149,29 @@ impl Evidence {
     }
 
     fn emit(&mut self, now: u64, name: &str, app: u64, ip: Ipv4Addr, reason: u8) {
-        if !crate::automatic::bridge::exact(name)
-            || self
-                .seen
-                .iter()
-                .any(|s| s.name == name && s.app == app && s.ip == ip && s.reason == reason)
+        // Collapse duplicate notifications still in the pipe, not distinct
+        // browser attempts. The controller owns the per-name retry clock.
+        if !crate::automatic::bridge::exact(name) || self.signals.len() >= LIMIT
+            || self.signals.iter().any(|s| {
+                s.name == name && s.app == app && s.ip == ip && s.reason == reason
+            })
         {
             return;
         }
-        if self.seen.len() >= LIMIT || self.signals.len() >= LIMIT {
-            return;
+        if matches!(reason, 9..=11) || (reason == 4 && app != 0) {
+            if self.seen.len() >= LIMIT || self.seen.iter().any(|s| {
+                s.name == name && s.app == app && s.ip == ip && s.reason == reason
+            }) {
+                return;
+            }
+            self.seen.push(Seen {
+                name: name.to_owned(),
+                app,
+                ip,
+                reason,
+                until: now.saturating_add(LIFE),
+            });
         }
-        self.seen.push(Seen {
-            name: name.to_owned(),
-            app,
-            ip,
-            reason,
-            until: now.saturating_add(LIFE),
-        });
         self.signals.push_back(Signal {
             name: name.to_owned(),
             app,
@@ -272,13 +279,15 @@ impl Evidence {
         let rule = self.rules.iter().flatten().any(|rule| rule == &name);
         if !rule && !owner::manual_selected(app) { return; }
         self.expire(now);
-        if rule && learning { self.emit(now, &name, app, addr, 4); }
+        // Already mapped browser traffic needs neither association nor a DoH refresh.
+        if rule && learning && app != 0 { self.emit(now, &name, app, addr, 4); }
         if !self.attempts.iter().any(|a| a.tuple == tuple && a.interface == interface)
             && self.attempts.len() < LIMIT
         {
             self.attempts.push(Attempt {
                 tuple, interface, name, app,
                 end: number(&tcp[4..8]).wrapping_add((tcp.len() - header) as u32),
+                server_next: number(&tcp[8..12]), prefix: Default::default(),
                 at: now, last: now, reported: false, mapped: true,
             });
         }
@@ -541,6 +550,8 @@ impl Evidence {
                     name,
                     app,
                     end: start.wrapping_add(payload.len() as u32),
+                    server_next: number(&tcp[8..12]),
+                    prefix: Default::default(),
                     at: now,
                     last: now,
                     reported: false,
@@ -548,7 +559,22 @@ impl Evidence {
                 });
             }
         } else if let Some(i) = index {
-            if matches!(&tcp[header..], [21, 3, 0..=3, 0, 2, 2, _]) {
+            let a = &mut self.attempts[i];
+            let payload = &tcp[header..];
+            // Some networks reply to TLS with plaintext HTTP instead of a
+            // reset. Require contiguous bytes and the exact ClientHello ACK.
+            let http = if !a.reported && !payload.is_empty() && flags & 0x16 == 0x10
+                && number(&tcp[8..12]) == a.end && number(&tcp[4..8]) == a.server_next
+            {
+                a.server_next = a.server_next.wrapping_add(payload.len() as u32);
+                match a.prefix.feed(payload) {
+                    Some(found) => found,
+                    None => return,
+                }
+            } else {
+                false
+            };
+            if http || matches!(payload, [21, 3, 0..=3, 0, 2, 2, _]) {
                 let a = self.attempts.swap_remove(i);
                 self.emit(now, &a.name, a.app, addr, 7);
             } else if flags & 0x01 != 0 && flags & 0x04 == 0 {

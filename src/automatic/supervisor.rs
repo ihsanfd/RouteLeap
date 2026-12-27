@@ -59,6 +59,37 @@ pub(super) fn now() -> u64 {
     unsafe { GetTickCount64() }
 }
 
+// A cooperative drain and the external guardian share one kernel event.
+// Remember who requested it so that a normal drain cannot turn a later
+// transport error into a successful emergency stop.
+#[cfg(feature = "dev-live")]
+struct BridgeStop {
+    event: OwnedHandle,
+    local: bool,
+}
+
+#[cfg(feature = "dev-live")]
+impl BridgeStop {
+    fn external(&self) -> bool {
+        !self.local
+            && unsafe {
+                WaitForSingleObject(self.event.as_raw_handle(), 0)
+                    == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+            }
+    }
+
+    fn drain(&mut self) -> io::Result<()> {
+        if !self.local && !self.external() {
+            if unsafe { SetEvent(self.event.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.local = true;
+        }
+        Ok(())
+    }
+}
+
+
 pub(super) struct Worker {
     #[cfg(feature = "dev-live")]
     pub(super) data: Option<super::bridge::Pipe>,
@@ -67,6 +98,9 @@ pub(super) struct Worker {
     replies: mpsc::Receiver<io::Result<(Stats, bool)>>,
     terminal: Option<Report>,
     _install: divert::Installation,
+    #[cfg(feature = "dev-live")]
+    stop: BridgeStop,
+    #[cfg(not(feature = "dev-live"))]
     _stop: OwnedHandle,
 }
 
@@ -133,6 +167,9 @@ impl Worker {
             replies,
             terminal: None,
             _install: install,
+            #[cfg(feature = "dev-live")]
+            stop: BridgeStop { event: stop, local: false },
+            #[cfg(not(feature = "dev-live"))]
             _stop: stop,
         };
         thread::Builder::new().spawn(move || {
@@ -258,9 +295,7 @@ impl Worker {
         // Signal guardian, capture loop and controller pump together. Keep both
         // pipe handles alive until the verified terminal reply has arrived.
         if self.terminal.is_none() {
-            if unsafe { SetEvent(self._stop.as_raw_handle()) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
+            self.stop.drain()?;
             let report = self.receive(Ok(()), Duration::from_secs(5))?;
             if !report.finished {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -272,10 +307,7 @@ impl Worker {
 
     #[cfg(feature = "dev-live")]
     pub(super) fn emergency_requested(&self) -> bool {
-        unsafe {
-            WaitForSingleObject(self._stop.as_raw_handle(), 0)
-                == windows_sys::Win32::Foundation::WAIT_OBJECT_0
-        }
+        self.stop.external()
     }
 
     #[cfg(feature = "dev-live")]

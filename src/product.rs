@@ -94,6 +94,7 @@ const UPDATE: usize = 144;
 const BETA: usize = 145;
 const UPDATE_BADGE: usize = 146;
 const DOCTOR_CANCEL: usize = 147;
+const VERSION: usize = 148;
 const WIDTH: i32 = 452;
 const HEIGHT: i32 = 526;
 
@@ -131,7 +132,8 @@ struct App {
     reset_wait: Cell<Option<(u64, std::time::Instant)>>,
     stats_view: Cell<u64>,
     saved_count: Cell<usize>,
-    route_rows: RefCell<Vec<(routeleap::routing::Key, bool)>>,
+    active_count: Cell<usize>,
+    route_rows: RefCell<Vec<RouteRow>>,
     scale: Cell<i32>,
     history: RefCell<history::History>,
     dark: Cell<bool>,
@@ -323,7 +325,7 @@ unsafe fn layout(hwnd: HWND, app: &App) {
                     TITLE => 1,
                     STATUS => 2,
                     PROFILES | PREFERENCES | TOGGLE => 3,
-                    STATS | DETAILS | HINT | HEALTH | ROUTES | DOCTOR | COVER | LEARNING | LEARNING_SUMMARY => 4,
+                    VERSION | STATS | DETAILS | HINT | HEALTH | ROUTES | DOCTOR | COVER | LEARNING | LEARNING_SUMMARY => 4,
                     _ => 0,
                 }] as usize,
                 0,
@@ -356,7 +358,7 @@ unsafe fn page(hwnd: HWND, app: &App, settings: bool) {
         app.exceptions_page.set(false);
         for &(child, ..) in &app.controls {
             let visible = match GetDlgCtrlID(child) as usize {
-                TITLE | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR => true,
+                TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR => true,
                 UPDATE_BADGE => !settings && app.updater.borrow().available().is_some(),
                 STATUS | DETAILS | TOGGLE | STATS | CURRENT | LEARNING | LEARNING_SUMMARY => !settings,
                 ROUTE_LIST | ROUTE_INPUT | ROUTE_ADD | ROUTE_REMOVE | ROUTE_RESET | ROUTE_LABEL | ROUTE_REFRESH | ROUTE_SEARCH | ROUTE_ACTIVE | ROUTE_EXCEPTIONS | ADD_APP | DIAGNOSE | COVER | DOCTOR_TEXT | DOCTOR_COPY | DOCTOR_CANCEL => false,
@@ -392,7 +394,7 @@ unsafe fn route_page(hwnd: HWND, app: &App) {
         let exceptions = app.exceptions_page.get();
         for &(child, ..) in &app.controls {
             let id = GetDlgCtrlID(child) as usize;
-            let visible = matches!(id, TITLE | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | ROUTE_LIST |
+            let visible = matches!(id, TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | ROUTE_LIST |
                 ROUTE_REMOVE | ROUTE_LABEL | ROUTE_REFRESH | ROUTE_SEARCH | ROUTE_ACTIVE | ROUTE_EXCEPTIONS | ROUTE_INPUT | ROUTE_ADD)
                 || id == ADD_APP || (!exceptions && matches!(id, ROUTE_RESET | DIAGNOSE | COVER));
             ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
@@ -414,6 +416,44 @@ unsafe fn route_page(hwnd: HWND, app: &App) {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RouteRow {
+    key: routeleap::routing::Key,
+    www: Option<routeleap::routing::Key>,
+    protected: bool,
+}
+
+impl RouteRow {
+    fn contains(&self, key: &routeleap::routing::Key) -> bool {
+        &self.key == key || self.www.as_ref() == Some(key)
+    }
+
+    // The two authorities can have different policies. Never guess which
+    // one to diagnose, remove or exclude when the user selected a group.
+    unsafe fn target(&self, hwnd: HWND, app: &App, button: usize) -> Option<routeleap::routing::Key> {
+        let Some(www) = &self.www else { return Some(self.key.clone()) };
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() { return None; }
+            AppendMenuW(menu, MF_STRING, 1, wide(&self.key.name).as_ptr());
+            AppendMenuW(menu, MF_STRING, 2, wide(&www.name).as_ptr());
+            let mut rect = RECT::default();
+            GetWindowRect(GetDlgItem(hwnd, button as _), &mut rect);
+            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, rect.left, rect.bottom, 0, hwnd, null());
+            DestroyMenu(menu);
+            let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
+            if index < 0 || app.route_rows.borrow().get(index as usize) != Some(self) {
+                return None;
+            }
+            match picked {
+                1 => Some(self.key.clone()),
+                2 => Some(www.clone()),
+                _ => None,
+            }
+        }
+    }
+}
+
 unsafe fn update_routes(hwnd: HWND, app: &App) {
     unsafe {
         let list = GetDlgItem(hwnd, ROUTE_LIST as _);
@@ -430,7 +470,8 @@ unsafe fn update_routes(hwnd: HWND, app: &App) {
         if !app.exceptions_page.get() {
         let snapshot = routeleap::routing::snapshot();
         SendMessageW(list, LB_SETHORIZONTALEXTENT, (1200 * app.scale.get() / 96) as usize, 0);
-        for route in snapshot.routes {
+        for (base, www) in snapshot.rows() {
+            let route = www.filter(|w| w.active && !base.active).unwrap_or(base);
             let reason = match route.reason {
                 "dns" => tr("DNS engeli algılandı", "DNS blocking detected"),
                 "rst" => tr("TLS sıfırlama algılandı", "TLS reset detected"),
@@ -467,12 +508,15 @@ unsafe fn update_routes(hwnd: HWND, app: &App) {
             } else {
                 tr("Kayıtlı", "Saved")
             };
-            let key = route.key();
+            let key = base.key();
             let state = if route.app && key.hash.is_none() { tr("Eski kayıt · kimlik doğrulanmadı", "Legacy · identity unverified") } else { state };
-            let label = format!("{}{} · {} · {} · {} · {}: {}", if routeleap::doctor::warning(&key) { "⚠ " } else { "" }, if route.app { tr("Uygulama", "App") } else { tr("Alan adı", "Domain") }, key.label(), state, reason, tr("Son görülme", "Last seen"), seen);
-            if !label.to_lowercase().contains(&query) { continue; }
+            let alias = www.map(|r| r.key());
+            let warning = routeleap::doctor::warning(&key) || alias.as_ref().is_some_and(routeleap::doctor::warning);
+            let label = format!("{}{} · {}{} · {} · {} · {}: {}", if warning { "⚠ " } else { "" }, if route.app { tr("Uygulama", "App") } else { tr("Alan adı", "Domain") }, key.label(), if www.is_some() { " (+ www)" } else { "" }, state, reason, tr("Son görülme", "Last seen"), seen);
+            if !query.is_empty() && !label.to_lowercase().contains(&query)
+                && !www.is_some_and(|w| w.name.contains(&query)) { continue; }
             SendMessageW(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
-            rows.push((key, false));
+            rows.push(RouteRow { key, www: alias, protected: false });
         }
         } else {
             SendMessageW(list, LB_SETHORIZONTALEXTENT, (800 * app.scale.get() / 96) as usize, 0);
@@ -484,7 +528,7 @@ unsafe fn update_routes(hwnd: HWND, app: &App) {
                         else { tr("Doğrudan istisna", "Direct exclusion") });
                     if !label.to_lowercase().contains(&query) { continue; }
                     SendMessageW(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
-                    rows.push((key, protected));
+                    rows.push(RouteRow { key, www: None, protected });
                 },
                 Err(e) => error(hwnd, e),
             }
@@ -600,7 +644,11 @@ unsafe fn refresh(hwnd: HWND, app: &App) {
         let revision = routeleap::routing::view_id();
         let routes_changed = app.stats_view.get() != revision;
         if routes_changed {
-            app.saved_count.set(routeleap::routing::snapshot().saved_count);
+            let (saved, active) = routeleap::routing::snapshot().rows().fold(
+                (0, 0), |(n, active), (r, www)| (n + 1, active + usize::from(r.active || www.is_some_and(|w| w.active)))
+            );
+            app.saved_count.set(saved);
+            app.active_count.set(active);
             app.stats_view.set(revision);
         }
         let previous = app.last.replace(Some(snapshot));
@@ -617,7 +665,7 @@ unsafe fn refresh(hwnd: HWND, app: &App) {
         let learning = routeleap::routing::learning();
         SendMessageW(GetDlgItem(hwnd, LEARNING as _), BM_SETCHECK, if learning { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
         text(GetDlgItem(hwnd, LEARNING as _), if learning { tr("Akıllı öğrenme: Açık", "Smart learning: On") } else { tr("Akıllı öğrenme: Kapalı", "Smart learning: Off") });
-        text(GetDlgItem(hwnd, LEARNING_SUMMARY as _), &format!("{} · {} {}", if learning { tr("Açık", "On") } else { tr("Kapalı", "Off") }, app.saved_count.get(), tr("kayıt", "saved")));
+        text(GetDlgItem(hwnd, LEARNING_SUMMARY as _), &format!("{} · {} {}", if learning { tr("Açık Yol", "Open route") } else { tr("Kapalı", "Off") }, app.saved_count.get(), tr("kayıt", "saved")));
         let internet = routeleap::routing::internet();
         let health = match internet {
             "verified" => tr("Tünel hazır · İnternet doğrulandı", "Tunnel ready · Internet verified"),
@@ -712,7 +760,7 @@ unsafe fn refresh(hwnd: HWND, app: &App) {
                 "{} {} · {} {} · {} ↑ · {} ↓",
                 app.saved_count.get(),
                 tr("kayıtlı", "saved"),
-                s.rules,
+                app.active_count.get(),
                 tr("kullanımda", "in use"),
                 history::bytes(s.tx),
                 history::bytes(s.rx)
@@ -790,7 +838,7 @@ unsafe fn doctor_page(hwnd: HWND, app: &App) {
         app.doctor_page.set(true);
         for &(child, ..) in &app.controls {
             let id = GetDlgCtrlID(child) as usize;
-            let visible = matches!(id, TITLE | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | DOCTOR_TEXT | DOCTOR_COPY)
+            let visible = matches!(id, TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | DOCTOR_TEXT | DOCTOR_COPY)
                 || (id == DOCTOR_CANCEL && routeleap::doctor::observing());
             ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
         }
@@ -808,6 +856,7 @@ unsafe fn finish_doctor(hwnd: HWND, app: &App) {
             let job = app.doctor_job.borrow_mut().take().unwrap();
             match job.join() {
                 Ok(Ok(())) => {}
+                Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => { message(hwnd, tr("Denetim sürüyor veya site bekleme süresi istedi. Daha sonra yeniden deneyin.", "A check is running or the site requested a cooldown. Try again later."), MB_OK | MB_ICONWARNING); }
                 Ok(Err(_)) | Err(_) => { message(hwnd, tr("Tanılama tamamlanamadı. Yeniden dene.", "Diagnostics could not finish. Try again."), MB_OK | MB_ICONWARNING); }
             }
             if app.doctor_page.get() { text(GetDlgItem(hwnd, DOCTOR_TEXT as _), &doctor_detail()); }
@@ -830,7 +879,12 @@ unsafe fn start_doctor(hwnd: HWND, app: &App, target: Option<routeleap::routing:
             let prompt = format!("{}\n{}", key.label(), tr("Uygulamayı 60 saniye gözlemle? Yalnızca geçici trafik sayaçları tutulur. İçerik kaydedilmez.", "Observe this application for 60 seconds? Only temporary traffic counters are kept. No content is recorded."));
             if message(hwnd, &prompt, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES { return; }
             let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
-            if index < 0 || !app.route_rows.borrow().get(index as usize).is_some_and(|(row, _)| row == key) { return; }
+            if index < 0 || !app.route_rows.borrow().get(index as usize).is_some_and(|row| row.contains(key)) { return; }
+        } else if message(hwnd, tr(
+            "Tanılama için HTTPS GET isteği gönderilsin mi? Yönlendirmeler izlenmez; içerik kaydedilmez.",
+            "Send an HTTPS GET request for diagnostics? Redirects are not followed and content is not recorded."
+        ), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES {
+            return;
         }
         *app.doctor_job.borrow_mut() = Some(std::thread::spawn(move || routeleap::doctor::request(target)));
         doctor_page(hwnd, app);
@@ -1355,7 +1409,7 @@ unsafe fn row_actions(hwnd: HWND, app: &App, key: &routeleap::routing::Key) -> i
         let selected = || {
             let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
             index >= 0 && app.exceptions_page.get() == exception
-                && app.route_rows.borrow().get(index as usize).is_some_and(|(row, _)| row == key)
+                && app.route_rows.borrow().get(index as usize).is_some_and(|row| row.contains(key))
         };
         if !selected() { return Ok(()); }
         match action {
@@ -1416,7 +1470,7 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
             }
             ROUTE_LIST => {
                 let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
-                let is_app = index >= 0 && app.route_rows.borrow().get(index as usize).is_some_and(|(row, _)| row.app);
+                let is_app = index >= 0 && app.route_rows.borrow().get(index as usize).is_some_and(|row| row.key.app);
                 text(GetDlgItem(hwnd, DIAGNOSE as _), if is_app {
                     tr("Uygulamayı gözlemle", "Observe application")
                 } else { tr("Tanıla ve Onar", "Diagnose and repair") });
@@ -1442,7 +1496,8 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
             DIAGNOSE | COVER => {
                 let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
                 let selected = if index >= 0 { app.route_rows.borrow().get(index as usize).cloned() } else { None };
-                if let Some((key, _)) = selected {
+                if let Some(row) = selected {
+                    let Some(key) = row.target(hwnd, app, id) else { return false };
                     let name = &key.name;
                     if id == DIAGNOSE {
                         start_doctor(hwnd, app, Some(key));
@@ -1495,6 +1550,15 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 };
                 match result {
                     Ok(()) => { text(input, ""); update_routes(hwnd, app); }
+                    Err(e) if !app.exceptions_page.get() && e.kind() == io::ErrorKind::AlreadyExists => {
+                        text(input, "");
+                        text(GetDlgItem(hwnd, ROUTE_SEARCH as _), name.trim_end_matches('.'));
+                        update_routes(hwnd, app);
+                        text(GetDlgItem(hwnd, ROUTE_LABEL as _), tr(
+                            "Bu site zaten kayıtlı. Yeniden eklemen gerekmiyor.",
+                            "This site is already saved. No need to add it again.",
+                        ));
+                    }
                     Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData) => {
                         message(hwnd, if app.exceptions_page.get() { tr("Geçerli bir alan adı veya yol içermeyen uygulama.exe gir.", "Enter a valid domain or application.exe basename.") } else { tr("Geçerli bir alan adı gir.", "Enter a valid domain.") }, MB_OK | MB_ICONWARNING);
                     }
@@ -1505,8 +1569,9 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
             ROUTE_REMOVE => {
                 let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
                 let selected = if index >= 0 { app.route_rows.borrow().get(index as usize).cloned() } else { None };
-                if let Some((key, protected)) = selected {
-                    if protected {
+                if let Some(row) = selected {
+                    let Some(key) = row.target(hwnd, app, id) else { return false };
+                    if row.protected {
                         message(hwnd, tr("Bu varsayılan istisna korumalıdır.", "This default exclusion is protected."), MB_OK | MB_ICONINFORMATION);
                     } else if let Err(e) = row_actions(hwnd, app, &key) {
                         if e.kind() == io::ErrorKind::PermissionDenied {
@@ -1922,6 +1987,7 @@ unsafe fn run_window(launch: Launch) -> io::Result<()> {
             reset_wait: Cell::new(None),
             stats_view: Cell::new(u64::MAX),
             saved_count: Cell::new(0),
+            active_count: Cell::new(0),
             route_rows: RefCell::default(),
             scale: Cell::new(96),
             history: RefCell::default(),
@@ -1936,7 +2002,8 @@ unsafe fn run_window(launch: Launch) -> io::Result<()> {
         let label = w!("STATIC");
         let tab = WS_TABSTOP;
         let center = 1; // SS_CENTER
-        control(hwnd, &mut app, label, "RouteLeap", 0, TITLE, [65, 19, 120, 32]);
+        control(hwnd, &mut app, label, "RouteLeap", 0, TITLE, [65, 9, 120, 27]);
+        control(hwnd, &mut app, label, concat!("v", env!("CARGO_PKG_VERSION")), 0, VERSION, [66, 36, 118, 20]);
         control(hwnd, &mut app, button, "", tab, UPDATE_BADGE, [185, 14, 130, 36]);
         app.status = control(hwnd, &mut app, label, "", center, STATUS, [22, 208, 408, 38]);
         control(hwnd, &mut app, label, "", center, DETAILS, [26, 250, 400, 36]);

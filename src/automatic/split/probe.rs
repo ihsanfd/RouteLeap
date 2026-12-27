@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bounded, payload-free TLS probes and direct physical-adapter DNS rechecks.
+use crate::{automatic::HttpPrefix, tunnel::dns::DirectFailure};
+use super::race::{Race, Verdict};
+use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}, mpsc};
 use std::{
     cell::Cell,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     os::windows::io::AsRawSocket,
-    rc::Rc,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -28,12 +30,15 @@ fn valid_name(name: &str) -> bool {
     crate::client_hello::valid_name(name.as_bytes()) && crate::automatic::bridge::exact(name)
 }
 
-struct Deadline {
+struct Deadline<'a> {
     stream: TcpStream,
     end: Instant,
-    failure: Rc<Cell<Option<io::ErrorKind>>>,
+    failure: &'a Cell<Option<Tls>>,
+    first_byte_by: Option<Instant>,
+    prefix: HttpPrefix,
+    awaiting_first_byte: bool,
 }
-impl Deadline {
+impl Deadline<'_> {
     fn remaining(&self) -> io::Result<Duration> {
         self.end
             .checked_duration_since(Instant::now())
@@ -41,24 +46,61 @@ impl Deadline {
             .ok_or(io::ErrorKind::TimedOut.into())
     }
     fn record<T>(&self, result: io::Result<T>) -> io::Result<T> {
-        if let Err(error) = &result {
-            self.failure.set(Some(error.kind()));
+        if let Err(error) = &result && self.failure.get().is_none() {
+            self.failure.set(match error.kind() {
+                io::ErrorKind::ConnectionReset => Some(Tls::Failed(DirectFailure::Reset)),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Some(Tls::TimedOut),
+                _ => None,
+            });
         }
         result
     }
 }
-impl Read for Deadline {
+impl Read for Deadline<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let timeout = match self.remaining() {
             Ok(d) => d,
             Err(e) => return self.record(Err(e)),
         };
-        self.stream.set_read_timeout(Some(timeout))?;
+        // Only an established connection actually waiting on its first TLS
+        // read can contribute silence evidence. A queue or SYN timeout cannot.
+        let window = self
+            .first_byte_by
+            .take()
+            .filter(|_| self.awaiting_first_byte)
+            .and_then(|end| end.checked_duration_since(Instant::now()))
+            .filter(|d| *d >= Duration::from_millis(100) && *d < timeout);
+        self.stream
+            .set_read_timeout(Some(window.unwrap_or(timeout)))?;
         let result = self.stream.read(buf);
-        self.record(result)
+        if window.is_some()
+            && result.as_ref().is_err_and(|err| {
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )
+            })
+        {
+            self.failure.set(Some(Tls::Failed(DirectFailure::Silent)));
+        }
+        let n = self.record(result)?;
+        if n == 0 && !buf.is_empty() && self.awaiting_first_byte && self.failure.get().is_none() {
+            // FIN before any TLS bytes is not a TCP reset or certificate error.
+            // It can justify a comparison, never a durable route by itself.
+            self.failure.set(Some(Tls::Failed(DirectFailure::Closed)));
+        }
+        if n > 0 {
+            self.awaiting_first_byte = false;
+        }
+        // Schannel can report SEC_E_INVALID_TOKEN for many unrelated errors.
+        // Only an actual plaintext HTTP prefix is positive protocol evidence.
+        if n > 0 && self.prefix.feed(&buf[..n]) == Some(true) {
+            self.failure.set(Some(Tls::Failed(DirectFailure::InvalidTls)));
+        }
+        Ok(n)
     }
 }
-impl Write for Deadline {
+impl Write for Deadline<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let timeout = match self.remaining() {
             Ok(d) => d,
@@ -73,20 +115,17 @@ impl Write for Deadline {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Tls {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tls {
     Verified,
-    Failed,
+    Failed(DirectFailure),
+    TimedOut,
     Unknown,
-}
-// A stalled path is inconclusive even when the independent tunnel works.
-fn network_failure(kind: io::ErrorKind) -> bool {
-    kind == io::ErrorKind::ConnectionReset
 }
 
 // native-tls does not expose its Windows io::Error. Recognize only explicit
 // Schannel/certificate HRESULTs in its OS-error suffix, never arbitrary text.
-fn certificate_failure(error: &native_tls::Error) -> bool {
+fn certificate_failure(error: &native_tls::Error) -> Option<u32> {
     const CERT_ERRORS: [u32; 9] = [
         0x800b0101, // expired
         0x800b0109, // untrusted root
@@ -99,57 +138,285 @@ fn certificate_failure(error: &native_tls::Error) -> bool {
         0x80090328, // certificate expired
     ];
     let text = error.to_string();
-    let Some(code) = text
+    let code = text
         .rsplit_once("(os error ")
         .and_then(|(_, s)| s.strip_suffix(')'))
-        .and_then(|s| s.parse::<i32>().ok())
-    else {
-        return false;
-    };
-    CERT_ERRORS.contains(&(code as u32))
+        .and_then(|s| s.parse::<i32>().ok())?;
+    CERT_ERRORS.contains(&(code as u32)).then_some(code as u32)
 }
 fn tls(name: &str, ip: Ipv4Addr) -> Tls {
-    if !valid_name(name) || !safe(ip) {
-        return Tls::Unknown;
-    }
-    let connector = match native_tls::TlsConnector::new() {
-        Ok(c) => c,
-        Err(_) => return Tls::Unknown,
-    };
-    let end = Instant::now() + WAIT;
-    let stream = match TcpStream::connect_timeout(&SocketAddr::from((ip, 443)), WAIT) {
-        Ok(s) => s,
-        Err(e) => {
-            return if network_failure(e.kind()) {
-                Tls::Failed
-            } else {
-                Tls::Unknown
-            };
-        }
-    };
-    handshake(name, stream, connector, end)
+    first_tls(name, ip, Instant::now() + WAIT)
 }
 
-// Direct probing treats timeouts as inconclusive.
-pub(super) fn first_tls(name: &str, ip: Ipv4Addr, deadline: Instant) -> Option<bool> {
-    if !valid_name(name) || !safe(ip) {
-        return None;
+fn public_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => safe(ip),
+        IpAddr::V6(_) => crate::client_hello::public(ip),
     }
-    let connector = native_tls::TlsConnector::new().ok()?;
+}
+
+// A stalled SYN must release its global permit when a different peer wins,
+// not just after Winsock's connect timeout. TLS uses a blocking stream.
+struct Cancel(Mutex<Option<Vec<PendingIo>>>);
+enum PendingIo {
+    Connecting(IpAddr, tokio::task::AbortHandle),
+    Handshake(TcpStream),
+}
+impl Cancel {
+    fn track(&self, job: PendingIo) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(jobs) = guard.as_mut() else { return false };
+        jobs.push(job);
+        true
+    }
+    fn connecting(&self, ip: IpAddr) -> bool {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().flatten().any(|io| {
+            matches!(io, PendingIo::Connecting(peer, task) if *peer == ip && !task.is_finished())
+        })
+    }
+    fn stop(&self) {
+        let jobs = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for job in jobs.into_iter().flatten() {
+            match job {
+                PendingIo::Connecting(_, handle) => handle.abort(),
+                PendingIo::Handshake(s) => { let _ = s.shutdown(std::net::Shutdown::Both); }
+            }
+        }
+    }
+}
+static TASKS: AtomicUsize = AtomicUsize::new(0);
+struct Permit;
+impl Drop for Permit {
+    fn drop(&mut self) { TASKS.fetch_sub(1, Ordering::Release); }
+}
+fn first_tls(name: &str, ip: Ipv4Addr, deadline: Instant) -> Tls {
+    connect_direct(name, ip.into(), deadline, None, None, || {})
+}
+fn connect_peer(addr: SocketAddr, end: Instant, cancel: &Cancel) -> io::Result<TcpStream> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
+    let connect = runtime.spawn(async move {
+        tokio::time::timeout_at(end.into(), tokio::net::TcpStream::connect(addr)).await?
+    });
+    if !cancel.track(PendingIo::Connecting(addr.ip(), connect.abort_handle())) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let stream = runtime.block_on(connect).map_err(|_| io::ErrorKind::Interrupted)??.into_std()?;
+    stream.set_nonblocking(false)?;
+    if !cancel.track(PendingIo::Handshake(stream.try_clone()?)) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(stream)
+}
+
+fn connect_direct(
+    name: &str,
+    ip: IpAddr,
+    deadline: Instant,
+    cancel: Option<&Cancel>,
+    first_byte_by: Option<Instant>,
+    connected: impl FnOnce(),
+) -> Tls {
+    if !valid_name(name) || !public_peer(ip) {
+        return Tls::Unknown;
+    }
+    let Ok(connector) = native_tls::TlsConnector::new() else { return Tls::Unknown };
     let end = deadline.min(Instant::now() + WAIT);
-    let left = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
-    let stream = match TcpStream::connect_timeout(&SocketAddr::from((ip, 443)), left) {
-        Ok(stream) => stream,
-        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return Some(false),
-        Err(_) => return None,
+    let left = end.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Tls::Unknown;
+    }
+    let addr = SocketAddr::from((ip, 443));
+    let stream = match cancel {
+        Some(token) => connect_peer(addr, end, token),
+        None => TcpStream::connect_timeout(&addr, left),
     };
-    let failure = Rc::new(Cell::new(None));
-    let stream = Deadline { stream, end, failure: failure.clone() };
-    match connector.connect(name, stream) {
-        Ok(_) => Some(true),
-        Err(_) if failure.get() == Some(io::ErrorKind::ConnectionReset) => Some(false),
-        Err(native_tls::HandshakeError::Failure(error)) if certificate_failure(&error) => Some(false),
-        Err(_) => None,
+    match stream {
+        Ok(stream) => {
+            connected();
+            handshake(name, stream, connector, end, first_byte_by).direct()
+        }
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Tls::Failed(DirectFailure::Reset),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Tls::TimedOut,
+        Err(_) => Tls::Unknown,
+    }
+}
+
+pub(super) fn first_available(
+    name: &str,
+    peers: &[IpAddr],
+    deadline: Instant,
+    stagger: Duration,
+    extend: impl FnMut(),
+) -> (Option<IpAddr>, Tls) {
+    race_peers(name, peers, deadline, stagger, false, extend)
+}
+
+// Leave one scheduler turn to report a fully silent set before the existing
+// DNS release deadline. Partial sets, late starts and contention never qualify.
+pub(super) fn race_peers(
+    name: &str,
+    peers: &[IpAddr],
+    deadline: Instant,
+    stagger: Duration,
+    compare_silence: bool,
+    mut extend: impl FnMut(),
+) -> (Option<IpAddr>, Tls) {
+    if let [ip] = peers {
+        // The single-peer path has no race timer. Signal actual TCP progress,
+        // never a pending SYN, so the DNS owner can budget for the TLS result.
+        let result = connect_direct(name, *ip, deadline, None, None, extend);
+        return ((result == Tls::Verified).then_some(*ip), result);
+    }
+    let start = Instant::now();
+    let mut plan = Race::estimated(peers.iter().copied().filter(|ip| public_peer(*ip)),
+        deadline.saturating_duration_since(start), stagger);
+    let (tx, rx) = mpsc::sync_channel(super::race::LIMIT);
+    let cancel = Arc::new(Cancel(Mutex::new(Some(Vec::new()))));
+    let revisions = crate::routing::revisions();
+    let mut extended = false;
+    let mut ready = None;
+    let mut silent = 0;
+    while !plan.done() {
+        if crate::routing::revisions() != revisions {
+            cancel.stop();
+            return (None, Tls::Unknown);
+        }
+        let now = start.elapsed();
+        // Drain signalled sockets before firing a stagger timer. A delayed
+        // coordinator wake is not evidence of a slow first address.
+        if let Some((ip, result)) = ready.take().or_else(|| rx.try_recv().ok()) {
+            let accepted = plan.complete(
+                now,
+                ip,
+                match result {
+                    Tls::Failed(DirectFailure::Silent) => Verdict::Inconclusive,
+                    Tls::Verified => Verdict::Verified,
+                    Tls::Failed(DirectFailure::Reset) => Verdict::Reset,
+                    Tls::Failed(DirectFailure::Closed) => Verdict::Closed,
+                    Tls::Failed(DirectFailure::InvalidTls) => Verdict::Certificate,
+                    Tls::TimedOut => Verdict::Timeout,
+                    Tls::Unknown => Verdict::Inconclusive,
+                },
+            );
+            if accepted && result == Tls::Failed(DirectFailure::Silent) {
+                silent += 1;
+            }
+            if accepted && !extended && matches!(result, Tls::Failed(_)) {
+                extend();
+                extended = true;
+            }
+            continue;
+        }
+        if let Some(ip) = plan.start(now, |peer| cancel.connecting(peer)) {
+            if TASKS.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n < 8).then_some(n+1)).is_err() {
+                plan.complete(now, ip, Verdict::Inconclusive);
+                continue;
+            }
+            // A second attempt means the preferred peer failed or stayed
+            // silent past the stagger. Do not delay a healthy first peer.
+            if !extended && plan.pending() > 1 {
+                extend();
+                extended = true;
+            }
+            let attempt = start + plan.deadline(ip);
+            let first_byte_by = if compare_silence {
+                attempt.checked_sub(Duration::from_millis(40))
+            } else {
+                None
+            };
+            let permit = Permit;
+            let cancel = cancel.clone();
+            let tx = tx.clone();
+            let name = name.to_owned();
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let result =
+                        connect_direct(&name, ip, attempt, Some(&cancel), first_byte_by, || {});
+                    drop(permit);
+                    let _ = tx.try_send((ip, result));
+                })
+                .is_err()
+            {
+                plan.complete(now, ip, Verdict::Inconclusive);
+            }
+            continue;
+        }
+        if plan.done() { break; }
+        // Keep the existing multi-peer DNS window independent of whether
+        // the next address is already eligible for a connection.
+        let mut wake = plan.wake();
+        if !extended {
+            let guard = Duration::from_millis(105);
+            if now >= guard {
+                extend();
+                extended = true;
+            } else {
+                wake = wake.min(guard);
+            }
+        }
+        ready = rx.recv_timeout(wake.saturating_sub(start.elapsed())).ok();
+    }
+    cancel.stop();
+    (
+        plan.winner(),
+        race_result(plan.verdict(), silent, peers.len()),
+    )
+}
+
+fn race_result(verdict: Verdict, silent: usize, peers: usize) -> Tls {
+    match verdict {
+        Verdict::Inconclusive if silent > 1 && silent == peers => {
+            Tls::Failed(DirectFailure::Silent)
+        }
+        Verdict::Verified => Tls::Verified,
+        Verdict::Reset => Tls::Failed(DirectFailure::Reset),
+        Verdict::Closed => Tls::Failed(DirectFailure::Closed),
+        Verdict::Certificate => Tls::Failed(DirectFailure::InvalidTls),
+        Verdict::Timeout => Tls::TimedOut,
+        Verdict::Inconclusive => Tls::Unknown,
+    }
+}
+
+// Never persist an OS error string, certificate, endpoint or peer name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verification {
+    Tcp(io::ErrorKind),
+    Certificate(u32),
+    Tls(Tls),
+}
+
+impl Verification {
+    fn direct(self) -> Tls {
+        match self {
+            Self::Certificate(_) => Tls::Failed(DirectFailure::InvalidTls),
+            Self::Tls(outcome) => outcome,
+            Self::Tcp(_) => Tls::Unknown,
+        }
+    }
+
+    pub(super) fn verified(self) -> bool {
+        self == Self::Tls(Tls::Verified)
+    }
+
+    pub(super) fn stage(self) -> &'static str {
+        match self {
+            Self::Tcp(io::ErrorKind::TimedOut) => "tcp_timeout",
+            Self::Tcp(io::ErrorKind::ConnectionReset) => "tcp_reset",
+            Self::Tcp(_) => "tcp_failed",
+            Self::Certificate(0x800b0101 | 0x80090328) => "cert_expired",
+            Self::Certificate(0x800b010f | 0x80090322) => "cert_name",
+            Self::Certificate(0x800b0109 | 0x80090325) => "cert_root",
+            Self::Certificate(0x800b010a) => "cert_chain",
+            Self::Certificate(0x800b010c) => "cert_revoked",
+            Self::Certificate(_) => "cert_other",
+            Self::Tls(Tls::Failed(DirectFailure::Reset)) => "tls_reset",
+            Self::Tls(Tls::Failed(DirectFailure::Closed)) => "tls_closed",
+            Self::Tls(Tls::Failed(DirectFailure::InvalidTls)) => "plaintext",
+            Self::Tls(Tls::Failed(DirectFailure::Silent) | Tls::TimedOut) => "tls_timeout",
+            Self::Tls(Tls::Unknown) => "tls_unknown",
+            Self::Tls(Tls::Verified) => "verified",
+        }
     }
 }
 
@@ -158,21 +425,26 @@ fn handshake(
     stream: TcpStream,
     connector: native_tls::TlsConnector,
     end: Instant,
-) -> Tls {
-    let failure = Rc::new(Cell::new(None));
+    first_byte_by: Option<Instant>,
+) -> Verification {
+    let failure = Cell::new(None);
     let stream = Deadline {
         stream,
         end,
-        failure: failure.clone(),
+        failure: &failure,
+        first_byte_by,
+        prefix: HttpPrefix::default(),
+        awaiting_first_byte: true,
     };
     match connector.connect(name, stream) {
-        Ok(_) => Tls::Verified,
-        Err(_) if failure.get().is_some_and(network_failure) => Tls::Failed,
-        Err(native_tls::HandshakeError::Failure(error)) if certificate_failure(&error) => {
-            Tls::Failed
+        Ok(_) if Instant::now() < end => Verification::Tls(Tls::Verified),
+        Ok(_) => Verification::Tls(Tls::TimedOut),
+        Err(native_tls::HandshakeError::Failure(error))
+            if let Some(code) = certificate_failure(&error) =>
+        {
+            Verification::Certificate(code)
         }
-        // Unrecognized handshake and local failures are inconclusive.
-        Err(_) => Tls::Unknown,
+        Err(_) => Verification::Tls(failure.get().unwrap_or(Tls::Unknown)),
     }
 }
 
@@ -189,93 +461,172 @@ impl Bound {
         let port = socket.local_addr()?.port();
         Ok(Self { socket, port })
     }
-    fn connect(self, name: &str, ip: Ipv4Addr, deadline: Instant) -> Option<(TcpStream, native_tls::TlsConnector)> {
-        if !valid_name(name) || !safe(ip) {
-            return None;
+    pub fn new_v6() -> io::Result<Self> {
+        let socket = tokio::net::TcpSocket::new_v6()?;
+        socket.bind((std::net::Ipv6Addr::UNSPECIFIED, 0).into())?;
+        let port = socket.local_addr()?.port();
+        Ok(Self { socket, port })
+    }
+    fn connect(
+        self,
+        name: &str,
+        ip: impl Into<IpAddr>,
+        deadline: Instant,
+    ) -> io::Result<(TcpStream, native_tls::TlsConnector)> {
+        let ip = ip.into();
+        if !valid_name(name) || !public_peer(ip) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let connector = native_tls::TlsConnector::new().ok()?;
+        let connector = native_tls::TlsConnector::new().map_err(io::Error::other)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
-            .build()
-            .ok()?;
+            .build()?;
         let stream = runtime
             .block_on(async {
-                let left = deadline.checked_duration_since(Instant::now())?;
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(io::ErrorKind::TimedOut)?;
                 tokio::time::timeout(left, self.socket.connect((ip, 443).into()))
                     .await
-                    .ok()?
-                    .ok()
+                    .map_err(|_| io::ErrorKind::TimedOut)?
             })?
-            .into_std()
-            .ok()?;
-        stream.set_nonblocking(false).ok()?;
-        Some((stream, connector))
+            .into_std()?;
+        stream.set_nonblocking(false)?;
+        Ok((stream, connector))
     }
 
-    pub fn verify(self, name: &str, ip: Ipv4Addr, deadline: Instant) -> bool {
-        self.connect(name, ip, deadline)
-            .is_some_and(|(stream, connector)| matches!(handshake(name, stream, connector, deadline), Tls::Verified))
+    pub(super) fn verify(
+        self,
+        name: &str,
+        ip: impl Into<IpAddr>,
+        deadline: Instant,
+    ) -> Verification {
+        match self.connect(name, ip, deadline) {
+            Ok((stream, connector)) => handshake(name, stream, connector, deadline, None),
+            Err(error) => Verification::Tcp(error.kind()),
+        }
     }
 
-    // Call only for an explicitly requested Doctor check or a manual site.
-    pub(super) fn inspect(self, name: &str, ip: Ipv4Addr, deadline: Instant) -> u16 {
-        let Some((stream, connector)) = self.connect(name, ip, deadline) else {
-            return 0;
+    // Call only for an explicitly requested Doctor check.
+    pub(super) fn inspect(self, name: &str, ip: Ipv4Addr, deadline: Instant) -> crate::doctor::Inspection {
+        let started = Instant::now();
+        let Ok((stream, connector)) = self.connect(name, ip, deadline) else {
+            return crate::doctor::Inspection::default();
         };
+        let failure = Cell::new(None);
         let stream = Deadline {
             stream,
             end: deadline,
-            failure: Rc::new(Cell::new(None)),
+            failure: &failure,
+            first_byte_by: None,
+            prefix: HttpPrefix::default(),
+            awaiting_first_byte: true,
         };
         let Ok(mut stream) = connector.connect(name, stream) else {
-            return 0;
+            return crate::doctor::Inspection::default();
         };
-        let request = format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
-        if stream.write_all(request.as_bytes()).is_err() {
-            return 1;
-        }
-        http_status(&mut stream).unwrap_or(1)
+        let request = format!("GET / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
+        let mut result = if stream.write_all(request.as_bytes()).is_ok() {
+            read_head_and_sample(&mut stream, started)
+        } else {
+            crate::doctor::Inspection { tls: true, ..Default::default() }
+        };
+        result.elapsed = started.elapsed();
+        result
     }
 }
 
-// Read only the header, never a response body, and cap all server input.
-fn http_status(reader: &mut impl Read) -> Option<u16> {
+
+fn retry_delay(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds.max(1)));
+    }
+    if value.len() > 64 || !value.is_ascii() || value.contains('\0') {
+        return None;
+    }
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpTimeToSystemTime(text: *const u16, time: *mut SYSTEMTIME) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SystemTimeToFileTime(time: *const SYSTEMTIME, file: *mut FILETIME) -> i32;
+    }
+    let utc: Vec<_> = value.encode_utf16().chain([0]).collect();
+    let mut parsed = SYSTEMTIME::default();
+    let mut file = FILETIME::default();
+    // SAFETY: NUL-terminated input; both output structures remain live.
+    unsafe {
+        if WinHttpTimeToSystemTime(utc.as_ptr(), &mut parsed) == 0
+            || SystemTimeToFileTime(&parsed, &mut file) == 0
+        {
+            return None;
+        }
+    }
+    let ticks = u64::from(file.dwHighDateTime) << 32 | u64::from(file.dwLowDateTime);
+    let seconds = (ticks / 10_000_000).checked_sub(11_644_473_600)?;
+    let date = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))?;
+    Some(date.duration_since(now).unwrap_or_default().max(Duration::from_secs(1)))
+}
+
+// Only the explicit doctor performs a GET. Do not follow redirects, store
+// headers, retain the sampled octet, or infer rendered content from it.
+fn read_head_and_sample(reader: &mut impl Read, started: Instant) -> crate::doctor::Inspection {
+    let mut result = crate::doctor::Inspection { tls: true, ..Default::default() };
     let mut header = Vec::with_capacity(1024);
     let mut byte = [0; 1];
     while header.len() < 8192 {
-        if reader.read(&mut byte).ok()? != 1 {
-            return None;
+        if reader.read(&mut byte).ok() != Some(1) { return result; }
+        if header.is_empty() {
+            result.first_byte = Some(started.elapsed());
         }
         header.push(byte[0]);
         if header.ends_with(b"\r\n\r\n") {
-            let text = std::str::from_utf8(&header).ok()?;
+            let Ok(text) = std::str::from_utf8(&header) else { return result };
             let mut lines = text.split("\r\n");
-            let mut status = lines.next()?.split_whitespace();
-            if !matches!(status.next()?, "HTTP/1.0" | "HTTP/1.1") {
-                return None;
-            }
-            let code = status.next()?;
-            if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let code: u16 = code.parse().ok()?;
-            if !(100..=599).contains(&code) {
-                return None;
-            }
+            let mut status = lines.next().unwrap_or("").split_whitespace();
+            if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) { return result; }
+            let Some(code) = status.next().filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u16>().ok()).filter(|n| (100..=599).contains(n))
+                else { return result };
+            result.code = Some(code);
+            let mut chunked = false;
+            let mut empty = matches!(code, 204 | 205 | 304);
             for line in lines {
                 let Some((name, value)) = line.split_once(':') else { continue };
-                if (name.eq_ignore_ascii_case("cf-mitigated") && value.trim().eq_ignore_ascii_case("challenge"))
-                    || name.eq_ignore_ascii_case("x-captcha")
-                    || name.eq_ignore_ascii_case("x-captcha-required")
-                {
-                    return Some(403);
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("cf-mitigated") && value.eq_ignore_ascii_case("challenge") {
+                    result.challenge = true;
+                } else if name.eq_ignore_ascii_case("retry-after") {
+                    result.retry_after = retry_delay(value, std::time::SystemTime::now());
+                } else if code == 530 && name.eq_ignore_ascii_case("cf-error-code") {
+                    result.subcode = value.parse().ok().filter(|v| (1000..=1999).contains(v));
+                } else if name.eq_ignore_ascii_case("content-length") && value == "0" {
+                    empty = true;
+                } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                    chunked = value.split(',').any(|v| v.trim().eq_ignore_ascii_case("chunked"));
                 }
             }
-            return Some(code);
+            if !result.challenge && (200..300).contains(&code) && !empty {
+                if chunked {
+                    let mut size = Vec::new();
+                    while size.len() < 128 && reader.read(&mut byte).ok() == Some(1) {
+                        size.push(byte[0]);
+                        if size.ends_with(b"\r\n") { break; }
+                    }
+                    let n = size.strip_suffix(b"\r\n").and_then(|s| s.split(|b| *b == b';').next())
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                        .and_then(|s| u64::from_str_radix(s.trim(), 16).ok()).unwrap_or(0);
+                    if n == 0 { return result; }
+                }
+                result.body = reader.read(&mut byte).ok() == Some(1);
+            }
+            return result;
         }
     }
-    None
+    result
 }
 
 
@@ -302,71 +653,190 @@ pub(super) fn cached(
     name: &str,
     answers: &[Ipv4Addr],
     upstream: &[(u32, Ipv4Addr)],
+    deadline: Instant,
+    stagger: Duration,
 ) -> Option<(Ipv4Addr, bool)> {
     if !valid_name(name) {
         return None;
     }
-    let observed = physical_dns(name, upstream)?;
+    // Only silence or transient failure can reuse the fresh DoH lookup.
+    // Neither a negative DNS answer nor a private address grants a route.
+    let verified = answers.iter().copied().find(|ip| safe(*ip))?;
+    let observed = physical_lookup(name, upstream, Some(verified), deadline)?;
     let blocked = crate::automatic::known_block_page(observed.into());
     if !blocked && !safe(observed) {
         return None;
     }
-    let clean = if answers.contains(&observed) {
-        observed
-    } else {
-        answers.iter().copied().find(|ip| safe(*ip))?
-    };
+    let clean = if answers.contains(&observed) { observed } else { verified };
     // A different CDN answer is not a failure. Validate the physical path,
     // never send client bytes or other credentials during either TLS probe.
-    match tls(name, if blocked { clean } else { observed }) {
-        Tls::Verified => Some((clean, blocked)),
-        Tls::Failed => Some((clean, true)),
-        Tls::Unknown => None,
+    if blocked { return Some((clean, true)); }
+    let peers:Vec<_> = std::iter::once(observed).chain(answers.iter().copied())
+        .filter(|&ip|safe(ip)).map(IpAddr::V4).collect();
+    let (winner,tls)=first_available(name,&peers,deadline,stagger,||{});
+    match tls {
+        Tls::Verified => match winner {Some(IpAddr::V4(ip))=>Some((ip,false)),_=>None},
+        Tls::Failed(_) => Some((clean, true)),
+        Tls::TimedOut | Tls::Unknown => None,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectMode {
+    Verify,
+    Stalled,
+    Recheck,
+}
+
+pub(super) struct DirectPeers<'a> {
+    pub candidate: Option<(Ipv4Addr, Option<DirectFailure>)>,
+    pub others: &'a [Ipv4Addr],
+    pub tested: &'a [(Ipv4Addr, Instant)],
+    pub deadline: Instant,
+    pub stagger: Duration,
+}
+
+// Only the physical control is shared, never a destination verdict. No lock
+// spans network IO, and every observer still has its own absolute deadline.
+#[derive(Default)]
+pub(super) struct Health {
+    until: std::sync::atomic::AtomicU64,
+    running: Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+impl Health {
+    pub(super) fn valid(&self) -> bool {
+        super::now() < self.until.load(Ordering::Acquire)
+    }
+
+    pub(super) fn check(&self, deadline: Instant, check: impl FnOnce() -> bool) -> bool {
+        if self.valid() { return true; }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if *running {
+            let _wait = self.changed.wait_timeout_while(running, left, |busy| *busy)
+                .unwrap_or_else(|e| e.into_inner());
+            return self.valid() && Instant::now() < deadline;
+        }
+        if self.valid() { return true; }
+        let mut running = running;
+        *running = true;
+        drop(running);
+        let success = check() && Instant::now() < deadline;
+        if success {
+            self.until.store(super::now() + 10_000, Ordering::Release);
+        }
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.changed.notify_all();
+        success
+    }
+}
+pub(super) fn healthy(upstream: &[(u32, Ipv4Addr)], deadline: Instant, health: &Health) -> bool {
+    health.check(deadline, || {
+        physical_lookup("example.com", upstream, None, deadline)
+            .filter(|ip| safe(*ip))
+            .is_some_and(|ip| first_tls("example.com", ip, deadline) == Tls::Verified)
+    })
 }
 
 pub(super) fn direct(
     name: &str,
     observed: Ipv4Addr,
-    recheck: bool,
+    mode: DirectMode,
     resolve: fn(&str) -> io::Result<Ipv4Addr>,
-    candidate: Option<Ipv4Addr>,
+    peers: DirectPeers<'_>,
     upstream: &[(u32, Ipv4Addr)],
-    healthy_until: &std::sync::atomic::AtomicU64,
+    healthy_until: &Health,
 ) -> Option<(Ipv4Addr, bool)> {
     if !valid_name(name) {
         return None;
     }
-    if recheck {
-        let ip = physical_dns(name, upstream)?;
-        return matches!(tls(name, ip), Tls::Verified).then_some((ip, false));
-    }
+    let observed = if mode == DirectMode::Recheck {
+        let ip = physical_lookup(name, upstream, None, peers.deadline)?;
+        if safe(ip) && matches!(first_tls(name, ip, peers.deadline), Tls::Verified) {
+            return Some((ip, false));
+        }
+        ip
+    } else {observed};
     let blocked = crate::automatic::known_block_page(IpAddr::V4(observed));
     if !blocked && !safe(observed) {
         return None;
     }
-    let clean = candidate
-        .or_else(|| resolve(name).ok())
-        .filter(|ip| safe(*ip))?;
-    // An outage must not be learned as site-specific interference. Use the
-    // physical resolver and require an independently authenticated connection.
-    use std::sync::atomic::Ordering;
-    if super::now() >= healthy_until.load(Ordering::Relaxed) {
-        let control = physical_dns("example.com", upstream).filter(|ip| safe(*ip))?;
-        if !matches!(tls("example.com", control), Tls::Verified) {
-            return None;
+    let (clean, failure) = peers.candidate.or_else(|| resolve(name).ok().map(|ip| (ip, None)))?;
+    if !safe(clean) {
+        return None;
+    }
+    let failed = || healthy(upstream, peers.deadline, healthy_until).then_some((clean, true));
+    if blocked && clean != observed {
+        return failed();
+    }
+    if mode == DirectMode::Stalled && clean != observed {
+        return None;
+    }
+    // A preflight can prove only addresses in the physical answer. Never
+    // transfer its result to an untested peer from a rotating authenticated RRset.
+    let candidates = untested(clean, &peers, Instant::now());
+    if candidates.is_empty() {
+        failure?;
+        return failed();
+    }
+    if failure == Some(DirectFailure::Silent)
+        && !peers
+            .tested
+            .iter()
+            .any(|&(ip, until)| ip == clean && Instant::now() < until)
+    {
+        return None;
+    }
+    if mode == DirectMode::Stalled && !healthy(upstream, peers.deadline, healthy_until) {
+        return None;
+    }
+    let limit = comparison_deadline(mode, peers.deadline, Instant::now(), peers.stagger)?;
+    let stalled = mode == DirectMode::Stalled;
+    let (winner, result) = race_peers(name, &candidates, limit, peers.stagger, stalled, || {});
+    match result {
+        Tls::Verified => match winner { Some(IpAddr::V4(peer)) => Some((peer, false)), _ => None },
+        Tls::Failed(DirectFailure::Silent) if !stalled => None,
+        Tls::Failed(_) => failed(),
+        Tls::TimedOut if stalled && candidates.len() == 1 => failed(),
+        Tls::TimedOut | Tls::Unknown => None,
+    }
+}
+
+fn untested(clean: Ipv4Addr, peers: &DirectPeers<'_>, now: Instant) -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
+    for ip in std::iter::once(clean).chain(peers.others.iter().copied()) {
+        let address = IpAddr::V4(ip);
+        if !safe(ip) || addresses.contains(&address) {
+            continue;
         }
-        healthy_until.store(super::now() + 10_000, Ordering::Relaxed);
+        if peers
+            .candidate
+            .is_some_and(|(_, failure)| failure.is_some() && failure != Some(DirectFailure::Silent))
+            && peers
+                .tested
+                .iter()
+                .any(|&(old, expiry)| old == ip && now < expiry)
+        {
+            continue;
+        }
+        addresses.push(address);
+        if addresses.len() == super::race::LIMIT {
+            break;
+        }
     }
-    // The passive address is only a trigger: DNS may have changed between
-    // observation and verification. Test the independently resolved address,
-    // and authorize it only after the separate authenticated tunnel proof.
-    match tls(name, clean) {
-        Tls::Verified if blocked && clean != observed => Some((clean, true)),
-        Tls::Verified => Some((clean, false)),
-        Tls::Failed => Some((clean, true)),
-        Tls::Unknown => None,
-    }
+    addresses
+}
+
+// A separately observed application stall may justify a temporary comparison,
+// but never consume the whole transaction in the direct leg or classify a
+// queue delay as a peer timeout.
+fn comparison_deadline(mode: DirectMode, end: Instant, now: Instant, estimate: Duration) -> Option<Instant> {
+    if mode != DirectMode::Stalled { return (now < end).then_some(end); }
+    let remaining = end.checked_duration_since(now)?;
+    let reserve = (estimate * 4).clamp(Duration::from_millis(650), Duration::from_millis(850));
+    let direct = remaining.checked_sub(reserve)?;
+    (direct >= Duration::from_millis(500)).then_some(now + direct)
 }
 
 #[link(name = "advapi32")]
@@ -440,7 +910,12 @@ pub(super) fn servers() -> Vec<(u32, Ipv4Addr)> {
     Vec::new()
 }
 
-fn physical_dns(name: &str, servers: &[(u32, Ipv4Addr)]) -> Option<Ipv4Addr> {
+fn physical_lookup(
+    name: &str,
+    servers: &[(u32, Ipv4Addr)],
+    authenticated: Option<Ipv4Addr>,
+    deadline: Instant,
+) -> Option<Ipv4Addr> {
     let mut id = [0u8; 2];
     if unsafe { random(id.as_mut_ptr(), id.len() as u32) } == 0 {
         return None;
@@ -453,7 +928,8 @@ fn physical_dns(name: &str, servers: &[(u32, Ipv4Addr)]) -> Option<Ipv4Addr> {
         query.extend_from_slice(label.as_bytes());
     }
     query.extend_from_slice(&[0, 0, 1, 0, 1]);
-    let end = Instant::now() + WAIT;
+    let attempt = if authenticated.is_some() { Duration::from_millis(180) } else { Duration::from_secs(1) };
+    let end = deadline.min(Instant::now() + WAIT.min(attempt * 3));
     for &(index, server) in servers {
         let Some(left) = end
             .checked_duration_since(Instant::now())
@@ -476,10 +952,10 @@ fn physical_dns(name: &str, servers: &[(u32, Ipv4Addr)]) -> Option<Ipv4Addr> {
         };
         if rc != 0
             || socket
-                .set_read_timeout(Some(left.min(Duration::from_secs(1))))
+                .set_read_timeout(Some(left.min(attempt)))
                 .is_err()
             || socket
-                .set_write_timeout(Some(left.min(Duration::from_secs(1))))
+                .set_write_timeout(Some(left.min(attempt)))
                 .is_err()
             || socket.connect((server, 53)).is_err()
             || socket.send(&query).is_err()
@@ -488,8 +964,11 @@ fn physical_dns(name: &str, servers: &[(u32, Ipv4Addr)]) -> Option<Ipv4Addr> {
         }
         let mut response = [0u8; 4096];
         if let Ok(n) = socket.recv(&mut response) {
+            if n >= 12 && response[..2] == id && response[2] & 0xfa == 0x80 && response[3] & 15 == 2 {
+                continue;
+            }
             return crate::tunnel::dns::physical_answer(&response[..n], &query);
         }
     }
-    None
+    authenticated
 }

@@ -45,6 +45,27 @@ pub const DOH_V4: [std::net::Ipv4Addr; 2] = [
     std::net::Ipv4Addr::new(1, 0, 0, 1),
 ];
 
+// Only inspect the first bytes of a response to a TLS ClientHello. Keep a
+// count, not the bytes or any part of the HTTP headers or response body.
+#[cfg(all(windows, feature = "dev-live"))]
+#[derive(Default)]
+struct HttpPrefix(u8);
+
+#[cfg(all(windows, feature = "dev-live"))]
+impl HttpPrefix {
+    fn feed(&mut self, bytes: &[u8]) -> Option<bool> {
+        const HTTP: &[u8] = b"HTTP/";
+        let left = HTTP.get(self.0 as usize..)?;
+        let n = left.len().min(bytes.len());
+        if left[..n] != bytes[..n] {
+            self.0 = u8::MAX;
+            return Some(false);
+        }
+        self.0 += n as u8;
+        (n == left.len()).then_some(true)
+    }
+}
+
 /// OONI blocking-fingerprints ooni.tr_6: exact match, not a whole ISP range.
 /// Resolver disagreement alone is not a block-page fingerprint.
 pub fn known_block_page(ip: std::net::IpAddr) -> bool {
@@ -161,7 +182,7 @@ pub struct Stats {
     pub reset_hops: Option<[u8; 2]>,
 }
 
-const WORKER_VERSION: u32 = 0x524c_0008;
+const WORKER_VERSION: u32 = 0x524c_0009;
 const HOPS: usize = 14 * size_of::<u32>();
 type WorkerFrame = [u8; HOPS + 2];
 

@@ -233,7 +233,7 @@ fn close_panel(dir: &Path) -> io::Result<()> {
         check(unsafe { PostMessageW(window, WM_COMMAND, 108, 0) })?;
         return wait_exit(panel).map_err(|error| {
             if error.kind() == io::ErrorKind::TimedOut {
-                io::Error::new(error.kind(), "RouteLeap panelini kapatıp kurulumu yeniden başlatın / Quit the RouteLeap panel and run setup again")
+                io::Error::new(io::ErrorKind::ResourceBusy, "RouteLeap zamanında kapanmadı / RouteLeap did not exit in time")
             } else {
                 error
             }

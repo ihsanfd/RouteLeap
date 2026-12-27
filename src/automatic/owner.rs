@@ -127,15 +127,22 @@ fn tcp(tuple: Tuple) -> Option<u32> {
     found
 }
 
-fn udp(tuple: Tuple) -> Option<u32> {
+enum UdpBinding {
+    Vacant,
+    Owned(u32),
+}
+
+fn udp(tuple: Tuple) -> Option<UdpBinding> {
     // Require a single binding at this port across both families, including
     // wildcards and mapped addresses. This deliberately rejects safe cases
     // rather than guessing whether a v6 socket is dual stack or shared.
     let mut found = None;
     let mut matches = false;
+    let mut bindings = 0usize;
     table(true, AF_INET, |data, bytes| {
         for row in mib!(MIB_UDPROW_OWNER_PID, data, bytes) {
             if port(row.dwLocalPort) == tuple.local.port() {
+                bindings += 1;
                 unique(&mut found, row.dwOwningPid)?;
                 let addr = std::net::Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
                 matches = match tuple.local.ip() {
@@ -151,6 +158,7 @@ fn udp(tuple: Tuple) -> Option<u32> {
     table(true, AF_INET6, |data, bytes| {
         for row in mib!(MIB_UDP6ROW_OWNER_PID, data, bytes) {
             if port(row.dwLocalPort) == tuple.local.port() {
+                bindings += 1;
                 unique(&mut found, row.dwOwningPid)?;
                 let addr = Ipv6Addr::from(row.ucLocalAddr);
                 matches = match tuple.local {
@@ -166,13 +174,26 @@ fn udp(tuple: Tuple) -> Option<u32> {
         }
         Some(())
     })?;
-    if matches { found } else { None }
+    match bindings {
+        0 => Some(UdpBinding::Vacant),
+        1 if matches => found.map(UdpBinding::Owned),
+        _ => None,
+    }
+}
+
+// Only used after an inconclusive identity check. A failed or ambiguous
+// snapshot is not evidence of a closed socket, nor can this grant access.
+pub(super) fn udp_unbound(tuple: Tuple) -> bool {
+    matches!(udp(tuple), Some(UdpBinding::Vacant))
 }
 
 fn owner(tuple: Tuple) -> Option<u32> {
     match tuple.protocol {
         6 => tcp(tuple),
-        17 => udp(tuple),
+        17 => match udp(tuple)? {
+            UdpBinding::Owned(pid) => Some(pid),
+            UdpBinding::Vacant => None,
+        },
         _ => None,
     }
 }
@@ -450,6 +471,11 @@ pub(in crate::automatic) fn app_identity(app: u64) -> Option<(String, [u8; 32], 
     MEMBERS.with_borrow(|members| members.iter()
         .find(|m| m.id == app && m.alive() && m.digest.is_some())
         .map(|m| (m.name.clone(), m.digest.unwrap(), m.root)))
+}
+
+#[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn has_manual_apps() -> bool {
+    MANUAL.with_borrow(|apps| !apps.is_empty())
 }
 
 #[cfg(feature = "dev-live")]

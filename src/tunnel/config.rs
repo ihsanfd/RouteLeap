@@ -3,7 +3,7 @@ use super::secrets::{KeyBytes, ProtectedKey, Sensitive};
 use std::{
     fs::File,
     io::{self, Read},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
 };
 
@@ -87,6 +87,20 @@ fn networks(text: &str, interface: bool) -> io::Result<Vec<(IpAddr, u8)>> {
             Ok((ip, prefix))
         })
         .collect()
+}
+
+fn ipv6_source(addresses: &[(IpAddr, u8)], allowed: &[(IpAddr, u8)], mtu: u16) -> Option<Ipv6Addr> {
+    if mtu < 1280 || !allowed.iter().any(|&(ip, prefix)|
+        matches!(ip, IpAddr::V6(net) if prefix == 0 && net.is_unspecified()))
+    {
+        return None;
+    }
+    addresses.iter().find_map(|&(ip, _)| match ip {
+        IpAddr::V6(addr) if !addr.is_unspecified() && !addr.is_loopback()
+            && !addr.is_multicast() && !addr.is_unicast_link_local()
+            && addr.to_ipv4_mapped().is_none() => Some(addr),
+        _ => None,
+    })
 }
 
 fn endpoint(
@@ -227,6 +241,10 @@ impl TunnelConfig {
     }
     pub fn mtu(&self) -> u16 {
         self.mtu
+    }
+    /// IPv6 is available only with a usable interface address and a default peer route.
+    pub fn tunnel_v6(&self) -> Option<Ipv6Addr> {
+        ipv6_source(&self.addresses, &self.allowed, self.mtu)
     }
     pub fn endpoint(&self) -> SocketAddr {
         self.endpoint

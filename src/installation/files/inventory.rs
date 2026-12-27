@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Inventory embedded in the authorized 0.3.0-beta.2 setup executable.
+//! Complete signed-off payload inventories, not interchangeable file digests.
 
 const BETA2: [&str; 9] = [
     "5cbd3f07662862aebe3320d3c3651182b64a15240dfee66c34f6e8e023832cb7",
@@ -13,9 +13,57 @@ const BETA2: [&str; 9] = [
     "e87308ef35aed4483f860cc6db4872d600c836cf15dc87f946267fd1ec1d641c",
 ];
 
-pub(super) fn trusted(record: &[u8]) -> bool {
-    record.len() == BETA2.len() * 32
-        && BETA2
+const V030: [&str; 9] = {
+    let mut hashes = BETA2;
+    hashes[0] = "f682ba2672be773729ca1c5a569552bdbc6a907c11800a954ce1ae3101a9e8fb";
+    hashes[1] = "685b8213184257be0ca1a7f0b6658e8d9c887e949189571a431a63a44dc465b8";
+    hashes
+};
+
+const V032: [&str; 9] = {
+    let mut hashes = BETA2;
+    hashes[0] = "f430011d994d980583ea46425c4f60015262852e0301651d29ee24a6aa8f3c68";
+    hashes[1] = "4c47ee99caf7cdb8fd79ddca43e70542dfd0a043d2266bd77ddd2bf436c21e37";
+    hashes
+};
+
+const V033: [&str; 9] = {
+    let mut hashes = BETA2;
+    hashes[0] = "78ed53848ad2dec8d2f9aa9495dfd35d81e53d3430628f32e8527db4d2770703";
+    hashes[1] = "88348064b69f67b3342d1b29e27a0b0adefb68ef53caaa9539219d2d507a1190";
+    hashes
+};
+
+const V034: [&str; 9] = {
+    let mut hashes = BETA2;
+    hashes[0] = "47dc79f6cb7f99b3fb8afc4a34085e4634c66995ae5807e4056be8080c343b7b";
+    hashes[1] = "7dbfd72eb6e525c61c4a5c7c19566ad77c6e30509462e8c76bb8bc7cd309b028";
+    hashes
+};
+
+const V035: [&str; 9] = {
+    let mut hashes = BETA2;
+    hashes[0] = "a0ca6ec0ab90499ca11cd2c71b5fd9e2fecb46f92ae9a400c9c09a344279833c";
+    hashes[1] = "f280536c4db3ab66578a07a310ccd294970a222d8fd47e08895e236e483d70a3";
+    hashes
+};
+
+pub(super) fn previous(record: &[u8]) -> Option<&'static str> {
+    [
+        ("0.3.0-beta.2", &BETA2),
+        ("0.3.0", &V030),
+        ("0.3.2", &V032),
+        ("0.3.3", &V033),
+        ("0.3.4", &V034),
+        ("0.3.5", &V035),
+    ]
+    .into_iter()
+    .find_map(|(version, hashes)| matches(record, hashes).then_some(version))
+}
+
+fn matches(record: &[u8], hashes: &[&str; 9]) -> bool {
+    record.len() == hashes.len() * 32
+        && hashes
             .iter()
             .zip(record.chunks_exact(32))
             .all(|(hex, bytes)| {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Fixed-size messages carried only by the authenticated supervisor pipes.
-use std::{io, net::Ipv4Addr};
+use std::{io, net::{Ipv4Addr, Ipv6Addr}};
 
 pub(crate) const SLOTS: usize = 2048;
 const MAX_NAME: usize = 253;
@@ -265,11 +265,15 @@ pub(crate) enum Change {
     Routing(Routing),
     Poll,
     Probe(u8, Option<(Ipv4Addr, u16)>),
+    Probe6(u8, Option<(Ipv6Addr, u16)>),
     Add(u16, String, u64),
     Associate(u16, u64),
     Map(u16, Ipv4Addr, u32, u64),
+    Answer(u16, Ipv4Addr, u32, u64),
+    Map6(u16, Ipv6Addr, u32, u64),
     Remove(u16),
     Direct(Ipv4Addr, u32, u64),
+    Direct6(Ipv6Addr, u32, u64),
     Reset,
     Exclude(u16),
     AppException(String, bool),
@@ -327,6 +331,19 @@ impl Change {
                 };
                 (1, u16::from(*index), value)
             }
+            Self::Probe6(index, endpoint) => {
+                if *index >= 4 { return Err(io::ErrorKind::InvalidInput.into()); }
+                if let Some((ip, port)) = endpoint {
+                    if *port == 0 || !crate::client_hello::public((*ip).into())
+                        || super::known_block_page((*ip).into()) {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    b[12..28].copy_from_slice(&ip.octets());
+                    (18, u16::from(*index), u64::from(*port))
+                } else {
+                    (18, u16::from(*index), 0)
+                }
+            }
             Self::Add(slot, name, app) => {
                 if !exact(name) {
                     return Err(io::ErrorKind::InvalidInput.into());
@@ -335,9 +352,24 @@ impl Change {
                 (2, *slot, *app)
             }
             Self::Associate(slot, app) => (3, *slot, *app),
-            Self::Map(slot, ip, ttl, tag) => {
+            Self::Map(slot, ip, ttl, tag) | Self::Answer(slot, ip, ttl, tag) => {
                 b[12..20].copy_from_slice(&tag.to_le_bytes());
-                (4, *slot, u64::from(ip.to_bits()) | (u64::from(*ttl) << 32))
+                let op = if matches!(self, Self::Answer(..)) {19} else {4};
+                (op, *slot, u64::from(ip.to_bits()) | (u64::from(*ttl) << 32))
+            }
+            Self::Map6(slot, ip, ttl, tag) => {
+                if !crate::client_hello::public((*ip).into()) || super::known_block_page((*ip).into())
+                    || !(1..=60).contains(ttl) { return Err(io::ErrorKind::InvalidInput.into()); }
+                b[12..28].copy_from_slice(&ip.octets());
+                b[28..36].copy_from_slice(&tag.to_le_bytes());
+                (16, *slot, u64::from(*ttl))
+            }
+            Self::Direct6(ip, ttl, tag) => {
+                if !crate::client_hello::public((*ip).into()) || super::known_block_page((*ip).into())
+                    || !(1..=86_400).contains(ttl) { return Err(io::ErrorKind::InvalidInput.into()); }
+                b[12..28].copy_from_slice(&ip.octets());
+                b[28..36].copy_from_slice(&tag.to_le_bytes());
+                (17, 0, u64::from(*ttl))
             }
             Self::Remove(slot) => (5, *slot, 0),
             Self::Direct(ip, ttl, tag) => {
@@ -359,6 +391,15 @@ impl Change {
         Ok(b)
     }
     pub(crate) fn decode(b: &[u8; REQUEST_LEN]) -> io::Result<Self> {
+        if b[0] != COMMAND { return Err(io::ErrorKind::InvalidData.into()); }
+        let change = Self::decode_inner(b)?;
+        if change.encode().map_err(|_| io::ErrorKind::InvalidData)? != *b {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(change)
+    }
+
+    fn decode_inner(b: &[u8; REQUEST_LEN]) -> io::Result<Self> {
         let slot = u16::from_le_bytes(b[2..4].try_into().unwrap());
         if slot as usize >= SLOTS {
             return Err(io::ErrorKind::InvalidData.into());
@@ -367,7 +408,15 @@ impl Change {
         let tag = u64::from_le_bytes(b[12..20].try_into().unwrap());
         let ip = Ipv4Addr::from_bits(value as u32);
         let public = crate::client_hello::public(ip.into()) && !super::known_block_page(ip.into());
+        let ip6 = Ipv6Addr::from(<[u8; 16]>::try_from(&b[12..28]).unwrap());
+        let public6 = crate::client_hello::public(ip6.into()) && !super::known_block_page(ip6.into());
+        let tag6 = u64::from_le_bytes(b[28..36].try_into().unwrap());
         match b[1] {
+            16 if public6 && (1..=60).contains(&value) => Ok(Self::Map6(slot, ip6, value as u32, tag6)),
+            17 if slot == 0 && public6 && (1..=86_400).contains(&value) => Ok(Self::Direct6(ip6, value as u32, tag6)),
+            18 if slot < 4 && value == 0 && ip6.is_unspecified() => Ok(Self::Probe6(slot as u8, None)),
+            18 if slot < 4 && public6 && (1..=65535).contains(&value) =>
+                Ok(Self::Probe6(slot as u8, Some((ip6, value as u16)))),
             0 => Ok(Self::Poll),
             11 if slot <= 1 && value == 0 && b[44..].iter().all(|&v| v == 0) =>
                 Ok(Self::ManualApp(b[12..44].try_into().unwrap(), slot == 1)),
@@ -403,6 +452,9 @@ impl Change {
             }
             2 => Ok(Self::Add(slot, decode_name(&b[12..])?.to_owned(), value)),
             3 if value != 0 => Ok(Self::Associate(slot, value)),
+            19 if public && tag!=0 && (1..=60).contains(&(value >> 32)) => {
+                Ok(Self::Answer(slot, ip, (value >> 32) as u32, tag))
+            }
             4 if public && (1..=60).contains(&(value >> 32)) => {
                 Ok(Self::Map(slot, ip, (value >> 32) as u32, tag))
             }

@@ -3,15 +3,16 @@
 use std::{
     collections::HashMap,
     io,
-    net::{Ipv4Addr, TcpListener, UdpSocket},
+    net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket},
     sync::atomic::{AtomicBool, AtomicU16, Ordering},
     time::{Duration, Instant},
 };
 
+mod book;
 mod forward;
 mod physical_tcp;
 mod tcp;
-pub(crate) use forward::{DnsCheck, forward};
+pub(crate) use forward::{DnsCheck, DnsCheck6, DnsDecision, DirectFailure, Fallback, forward};
 
 const MAX_PACKET: usize = 4096;
 const MAX_TTL: u32 = 60;
@@ -173,7 +174,7 @@ fn records(packet: &[u8], mut pos: usize, count: usize) -> Option<(Vec<Record>, 
         pos = next.checked_add(10)?;
         let end = pos.checked_add(len)?;
         let raw = packet.get(pos..end)?;
-        if class == 1 && (kind == 1 || kind == 5) {
+        if class == 1 && (kind == 1 || kind == 5 || kind == 28) {
             let value = if kind == 5 {
                 let (target, consumed) = name(packet, pos)?;
                 if consumed != end {
@@ -181,7 +182,7 @@ fn records(packet: &[u8], mut pos: usize, count: usize) -> Option<(Vec<Record>, 
                 }
                 target
             } else {
-                if len != 4 {
+                if len != if kind == 28 { 16 } else { 4 } {
                     return None;
                 }
                 raw.to_vec()
@@ -268,6 +269,67 @@ fn response(query: &[u8], qname: &[u8], kind: u16, code: u16, ips: &[(Ipv4Addr, 
         out.extend_from_slice(&ip.octets());
     }
     out
+}
+
+fn response6(query: &[u8], qname: &[u8], code: u16, ips: &[(Ipv6Addr, u32)]) -> Vec<u8> {
+    let mut out = response(query, qname, 28, code, &[]);
+    out[6..8].copy_from_slice(&(ips.len() as u16).to_be_bytes());
+    for (ip, ttl) in ips {
+        out.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1]);
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&16u16.to_be_bytes());
+        out.extend_from_slice(&ip.octets());
+    }
+    out
+}
+
+fn parse_answers6(packet: &[u8], query: &[u8], qname: &[u8]) -> Option<(u16, Vec<(Ipv6Addr, u32)>)> {
+    let flags = u16_at(packet, 2)?;
+    if packet.get(..2)? != query.get(..2)? || flags & 0x8000 == 0
+        || flags & 0x7a00 != 0 {
+        return None;
+    }
+    let (received, kind, pos) = question(packet)?;
+    if received != qname || kind != 28 {
+        return None;
+    }
+    let an = u16_at(packet, 6)? as usize;
+    let ns = u16_at(packet, 8)? as usize;
+    let ar = u16_at(packet, 10)? as usize;
+    if an + ns + ar > 256 { return None; }
+    let (answers, pos) = records(packet, pos, an)?;
+    let (_, pos) = records(packet, pos, ns + ar)?;
+    if pos != packet.len() { return None; }
+    let code = flags & 15;
+    if code != 0 { return Some((code, Vec::new())); }
+    let mut owner = qname.to_vec();
+    let mut seen = Vec::new();
+    let mut ttl = MAX_TTL;
+    for _ in 0..32 {
+        if seen.contains(&owner) { return None; }
+        seen.push(owner.clone());
+        let aliases: Vec<_> = answers.iter().filter(|r| r.owner == owner && r.kind == 5).collect();
+        let addresses: Vec<_> = answers.iter().filter(|r| r.owner == owner && r.kind == 28).collect();
+        if !aliases.is_empty() {
+            if aliases.len() != 1 || !addresses.is_empty() { return None; }
+            ttl = ttl.min(aliases[0].ttl);
+            owner = aliases[0].value.clone();
+            continue;
+        }
+        let mut ips: Vec<(Ipv6Addr, u32)> = Vec::new();
+        for record in addresses {
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(record.value.as_slice()).ok()?);
+            if !crate::client_hello::public(ip.into()) { continue; }
+            let value = ttl.min(record.ttl);
+            if let Some((_, old)) = ips.iter_mut().find(|(old, _)| *old == ip) {
+                *old = (*old).min(value);
+            } else {
+                ips.push((ip, value));
+            }
+        }
+        return Some((0, ips));
+    }
+    None
 }
 
 pub(crate) fn parse_upstream(
@@ -376,8 +438,43 @@ fn parse_answers(
     None
 }
 
+// RFC 2308: the negative TTL is the smaller of SOA TTL and MINIMUM.
+fn negative_ttl(packet: &[u8], qname: &[u8]) -> Option<u32> {
+    let (_, _, mut pos) = question(packet)?;
+    let an = u16_at(packet, 6)? as usize;
+    let ns = u16_at(packet, 8)? as usize;
+    for index in 0..an.checked_add(ns)? {
+        let (owner, next) = name(packet, pos)?;
+        let kind = u16_at(packet, next)?;
+        let class = u16_at(packet, next + 2)?;
+        let ttl = u32_at(packet, next + 4)?;
+        let len = u16_at(packet, next + 8)? as usize;
+        let start = next.checked_add(10)?;
+        let end = start.checked_add(len)?;
+        packet.get(start..end)?;
+        if index >= an && kind == 6 && class == 1 {
+            let mut suffix = qname;
+            let mut matches = false;
+            while !suffix.is_empty() {
+                if suffix == owner { matches = true; break; }
+                if suffix[0] == 0 { break; }
+                suffix = suffix.get(1 + suffix[0] as usize..)?;
+            }
+            if matches {
+                let (_, after_mname) = name(packet, start)?;
+                let (_, after_rname) = name(packet, after_mname)?;
+                if after_rname.checked_add(20)? != end { return None; }
+                return Some(ttl.min(u32_at(packet, after_rname + 16)?).min(MAX_TTL));
+            }
+        }
+        pos = end;
+    }
+    None
+}
+
 struct Cached {
     ips: Vec<(Ipv4Addr, u32)>,
+    code: u16,
     at: Instant,
     ttl: u32,
 }
@@ -449,6 +546,7 @@ fn run_udp(
                 && let Some(entry) = cache.get(&qname)
             {
                 let elapsed = now.duration_since(entry.at).as_secs() as u32;
+                code = entry.code;
                 ips.extend(
                     entry
                         .ips
@@ -465,6 +563,7 @@ fn run_udp(
                 forwarded.extend_from_slice(&kind.to_be_bytes());
                 forwarded.extend_from_slice(&1u16.to_be_bytes());
                 code = 2;
+                let mut negative = None;
                 if upstream.send(&forwarded).is_err() {
                     let reply = response(query, &qname, kind, code, &[]);
                     local.send_to(&reply, peer)?;
@@ -494,6 +593,9 @@ fn run_udp(
                                     continue 'queries;
                                 }
                                 code = rcode;
+                                if (rcode == 0 && resolved.is_empty()) || rcode == 3 {
+                                    negative = negative_ttl(&incoming[..n], &qname);
+                                }
                                 ips = resolved;
                                 break;
                             }
@@ -509,8 +611,9 @@ fn run_udp(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if code == 0 && !ips.is_empty() {
-                    let ttl = ips.iter().map(|(_, ttl)| *ttl).min().unwrap_or(0);
+                if code == 0 || code == 3 {
+                    let ttl = if ips.is_empty() { negative.unwrap_or(0) }
+                        else { ips.iter().map(|(_, ttl)| *ttl).min().unwrap_or(0) };
                     if ttl > 0 {
                         if cache.len() >= 256
                             && let Some(oldest) = cache
@@ -524,6 +627,7 @@ fn run_udp(
                             qname.clone(),
                             Cached {
                                 ips: ips.clone(),
+                                code,
                                 at: Instant::now(),
                                 ttl,
                             },
@@ -532,7 +636,7 @@ fn run_udp(
                 }
             }
             for &(ip, ttl) in &ips {
-                if let Err(error) = announce(ip, ttl.max(1)) {
+                if let Err(error) = announce(ip, ttl) {
                     let reply = response(query, &qname, kind, 2, &[]);
                     let _ = local.send_to(&reply, peer);
                     if error.kind() == io::ErrorKind::NotFound {

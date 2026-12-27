@@ -279,9 +279,7 @@ fn interactive() -> io::Result<()> {
             }
             Ok(())
         }
-        ui::Choice::Remove => {
-            let Some(erase) = ui::confirm_removal()? else { return Ok(()) };
-            files::remove(erase)?;
+        ui::Choice::Remove { erase } => {
             let removed = remove_user(&user, &panel, erase)?;
             let summary = match (erase, removed) {
                 (false, _) => "RouteLeap kaldırıldı. Profiller, kurallar ve yedekler korundu.",
@@ -323,15 +321,16 @@ pub fn run(args: &[String]) -> io::Result<()> {
     if let Err(error) = &result && error.kind() != io::ErrorKind::Interrupted {
         let reason = match error.kind() {
             io::ErrorKind::PermissionDenied => "İzin verilmedi / Permission denied",
+            io::ErrorKind::ResourceBusy => "RouteLeap zamanında kapanmadı. Açık iletişim kutularını kapatıp yeniden deneyin. / RouteLeap did not close in time. Close any open dialogs and retry.",
             io::ErrorKind::TimedOut => "İşlem zaman aşımına uğradı / Operation timed out",
             io::ErrorKind::InvalidData => "Doğrulama başarısız / Verification failed",
             _ => "İşlem tamamlanamadı / Operation failed",
         };
         let installed = match files::recovered_version() {
             Some(version) => format!("Kurtarılan doğrulanmış sürüm / Verified recovered version: {version}"),
-            None => "Kurtarılan sürüm doğrulanamadı / Recovered version could not be verified".to_owned(),
+            None => String::new(),
         };
-        message(&format!("{reason}\n{installed}\nRouteLeap’i kapatıp yeniden deneyin; sorun sürerse kurulum paketini yeniden indirin. / Close RouteLeap and retry; if the problem persists, download the setup package again."), MB_OK | MB_ICONERROR);
+        message(&format!("{reason}\n{installed}"), MB_OK | MB_ICONERROR);
     }
     result
 }

@@ -9,7 +9,7 @@ use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     os::windows::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -40,6 +40,7 @@ pub(crate) struct Spec {
     pub(crate) mtu: u16,
     pub(crate) targets: [Ipv4Addr; 4],
     pub(crate) tunnel: Ipv4Addr,
+    pub(crate) tunnel6: Option<Ipv6Addr>,
     pub(crate) outer: u16,
     pub(crate) dns: u16,
     pub(crate) selective: bool,
@@ -48,7 +49,11 @@ pub(crate) struct Spec {
 
 impl Spec {
     pub(super) fn write(self, stream: &mut File) -> io::Result<()> {
-        let mut bytes = [0; 27];
+        let mut bytes = [0; 44];
+        if let Some(addr) = self.tunnel6 {
+            bytes[27] = 1;
+            bytes[28..44].copy_from_slice(&addr.octets());
+        }
         for (addr, chunk) in self.targets.into_iter().chain([self.tunnel]).zip(bytes.as_chunks_mut::<4>().0) {
             *chunk = addr.octets();
         }
@@ -64,12 +69,13 @@ impl Spec {
     }
 
     pub(super) fn read(stream: &mut File) -> io::Result<Self> {
-        let mut bytes = [0; 27];
+        let mut bytes = [0; 44];
         stream.read_exact(&mut bytes)?;
         let ip = |i: usize| Ipv4Addr::new(bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
         let spec = Self {
             targets: std::array::from_fn(|i| ip(4 * i)),
             tunnel: ip(16),
+            tunnel6: (bytes[27] == 1).then(|| Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[28..44]).unwrap())),
             mtu: u16::from_be_bytes([bytes[25], bytes[26]]),
             outer: u16::from_be_bytes([bytes[20], bytes[21]]),
             dns: u16::from_be_bytes([bytes[22], bytes[23]]),
@@ -77,6 +83,11 @@ impl Spec {
             automatic: bytes[24] == 2,
         };
         if bytes[24] > 2
+            || bytes[27] > 1
+            || (bytes[27] == 0 && bytes[28..44].iter().any(|&b| b != 0))
+            || spec.tunnel6.is_some_and(|ip| !spec.selective || ip.is_unspecified()
+                || ip.is_loopback() || ip.is_multicast() || ip.is_unicast_link_local()
+                || ip.to_ipv4_mapped().is_some())
             || !(1280..=MAX_MTU as u16).contains(&spec.mtu)
             || spec.targets.iter().any(|&addr| {
                 if spec.selective {
@@ -103,9 +114,11 @@ impl Spec {
 // Counters are in the fixed-width control reply, never queued behind packet data.
 pub(super) const MEDIA_COUNTS: usize = 50;
 pub(super) const DIRECT_OUT: usize = 28 + MEDIA_COUNTS;
-pub(super) type Counts = [u32; DIRECT_OUT + 2];
-// Wide route indices and two 2,048-bit masks are not compatible with 64-slot frames.
-pub(super) const VERSION: u32 = super::WORKER_VERSION | 0x1000_4000;
+pub(super) const DELIVERY: usize = DIRECT_OUT + 2;
+pub(super) const DELIVERY_LEN: usize = 11;
+pub(super) type Counts = [u32; DELIVERY + DELIVERY_LEN];
+// Reject a previous, shorter control reply before reading its extended body.
+pub(super) const VERSION: u32 = super::WORKER_VERSION | 0x1000_c000;
 pub(super) const COUNTS_END: usize = size_of::<u32>() + size_of::<Counts>();
 pub(super) const FRAME_SIZE: usize = COUNTS_END + FEEDBACK_LEN;
 
@@ -115,6 +128,10 @@ pub(crate) struct Pipe {
     notify: OwnedHandle,
     stop: Option<OwnedHandle>,
     metrics: [u32; 3],
+    // Lower bound on unread bytes from the last peek. Each side has one reader.
+    queued: u32,
+    // Controller only. No allocation until the kernel refuses a whole message.
+    deferred: std::collections::VecDeque<(usize, [u8; ENVELOPE])>,
     // 50 us buckets; packet latency is bounded at one second.
     latency: [Option<Box<[u32; 256]>>; 79],
     outgoing: [u8; ENVELOPE],
@@ -135,8 +152,29 @@ fn stamp() -> u64 {
     now
 }
 
+fn valid_frame(packet: &[u8]) -> bool {
+    if !(20..=MAX_MTU).contains(&packet.len()) { return false; }
+    match packet[0] >> 4 {
+        4 => usize::from(u16::from_be_bytes([packet[2], packet[3]])) == packet.len(),
+        6 if packet.len() >= 40 => 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]])) == packet.len(),
+        _ => false,
+    }
+}
+
+// A stalled reader accepted 610 frames at MTU 1280 (at least 550 at 1420).
+// Cover the remainder of a 1,536-frame burst without enlarging either pipe.
+const BURST_RESERVE: usize = 1024;
+
 impl Pipe {
     pub(super) fn server(id: u128) -> io::Result<Self> {
+        let raw = unsafe { OpenEventW(0x0010_0000, 0, super::watchdog::STOP_EVENT) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Self::with_stop(id, unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    fn with_stop(id: u128, stop: OwnedHandle) -> io::Result<Self> {
         let path = wide(OsStr::new(&launch::name(id, "l3")));
         let acl = super::service::Security::private()?;
         let raw = unsafe {
@@ -148,7 +186,9 @@ impl Pipe {
                     | PIPE_NOWAIT
                     | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
-                256 * 1024,
+                // Only the download direction needs room for simultaneous page bursts.
+                // Keep writes nonblocking and the reverse queue small.
+                768 * 1024,
                 256 * 1024,
                 0,
                 acl.attributes(),
@@ -157,7 +197,7 @@ impl Pipe {
         if raw == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Self::configure(unsafe { File::from_raw_handle(raw) }, id, true)
+        Self::configure(unsafe { File::from_raw_handle(raw) }, id, Some(stop))
     }
 
     pub(super) fn accept(self, child: &OwnedHandle) -> io::Result<Self> {
@@ -179,12 +219,13 @@ impl Pipe {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Self::configure(file, id, false)
+        Self::configure(file, id, None)
     }
 
     // Only the authenticated pipe carries bytes. Auto-reset events coalesce
     // notifications for bursts, so each consumer drains before sleeping.
-    fn configure(file: File, id: u128, server: bool) -> io::Result<Self> {
+    fn configure(file: File, id: u128, stop: Option<OwnedHandle>) -> io::Result<Self> {
+        let server = stop.is_some();
         let event = |outbound: bool| -> io::Result<OwnedHandle> {
             let name = wide(OsStr::new(&format!(
                 r"Global\RouteLeap.{id:032x}.l3.{}",
@@ -211,21 +252,14 @@ impl Pipe {
         if !server && unsafe { SetNamedPipeHandleState(file.as_raw_handle(), &DATA_MODE, null(), null()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        let stop = if server {
-            let raw = unsafe { OpenEventW(0x0010_0000, 0, super::watchdog::STOP_EVENT) };
-            if raw.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            Some(unsafe { OwnedHandle::from_raw_handle(raw) })
-        } else {
-            None
-        };
         Ok(Self {
             file,
             readable: event(server)?,
             notify: event(!server)?,
             stop,
             metrics: [0; 3],
+            queued: 0,
+            deferred: Default::default(),
             latency: std::array::from_fn(|_| None),
             outgoing: [0; ENVELOPE],
             slow: [0; 3],
@@ -269,29 +303,18 @@ impl Pipe {
         }
         report
     }
-    pub(crate) fn send(&mut self, packet: &[u8]) -> io::Result<bool> {
-        if !(20..=MAX_MTU).contains(&packet.len())
-            || packet[0] >> 4 != 4
-            || usize::from(u16::from_be_bytes([packet[2], packet[3]])) != packet.len()
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
+    fn wake_peer(&self) -> io::Result<()> {
+        if unsafe { SetEvent(self.notify.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
         }
-        let buf = &mut self.outgoing;
-        let size = packet.len() + 8;
-        buf[..8].copy_from_slice(&stamp().to_le_bytes());
-        buf[8..size].copy_from_slice(packet);
-        // NOWAIT message writes are all-or-nothing: never append a partial frame.
-        match self.file.write(&buf[..size])? {
-            0 => {
-                self.metrics[2] = self.metrics[2].saturating_add(1);
-                Ok(false)
-            }
-            n if n == size => {
-                if unsafe { SetEvent(self.notify.as_raw_handle()) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(true)
-            }
+        Ok(())
+    }
+
+    fn write_frame(file: &mut File, frame: &[u8]) -> io::Result<bool> {
+        // NOWAIT message writes are all-or-nothing. Never retry a partial write.
+        match file.write(frame)? {
+            0 => Ok(false),
+            n if n == frame.len() => Ok(true),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "partial L3 message write",
@@ -299,54 +322,103 @@ impl Pipe {
         }
     }
 
+    pub(crate) fn send(&mut self, packet: &[u8]) -> io::Result<bool> {
+        if !valid_frame(packet) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let buf = &mut self.outgoing;
+        let size = packet.len() + 8;
+        buf[..8].copy_from_slice(&stamp().to_le_bytes());
+        buf[8..size].copy_from_slice(packet);
+        if self.deferred.is_empty() && Self::write_frame(&mut self.file, &buf[..size])? {
+            self.wake_peer()?;
+            return Ok(true);
+        }
+        // Never let a new datagram overtake a deferred one. The privileged
+        // capture worker must not accumulate a second, outbound backlog.
+        if self.stop.is_none() || self.deferred.len() == BURST_RESERVE {
+            self.metrics[2] = self.metrics[2].saturating_add(1);
+            return Ok(false);
+        }
+        if self.deferred.capacity() == 0 {
+            self.deferred.reserve_exact(BURST_RESERVE);
+        }
+        self.deferred.push_back((size, *buf));
+        Ok(true)
+    }
+
+    // The controller is the only producer. One WireGuard datagram can yield
+    // at most one L3 frame, so a free slot guarantees admission after decrypt.
+    pub(crate) fn return_credit(&self) -> bool {
+        self.deferred.len() < BURST_RESERVE
+    }
+
+    pub(crate) fn flush_deferred(&mut self) -> io::Result<bool> {
+        // Preserve admission timestamps, including for stale-frame rejection.
+        // Bound each turn so that control, upload and WireGuard timers run too.
+        let before = self.deferred.len();
+        for _ in 0..before.min(64) {
+            let (size, frame) = self.deferred.front().unwrap();
+            if !Self::write_frame(&mut self.file, &frame[..*size])? {
+                break;
+            }
+            self.deferred.pop_front();
+        }
+        if self.deferred.len() == before {
+            return Ok(false);
+        }
+        self.wake_peer()?;
+        Ok(true)
+    }
+
+    pub(crate) fn cancel_deferred(&mut self) -> u64 {
+        let count = self.deferred.len();
+        self.deferred.clear();
+        count as u64
+    }
+
     pub(crate) fn recv<'a>(&mut self, buf: &'a mut [u8; ENVELOPE]) -> io::Result<Option<&'a mut [u8]>> {
-        // File::read may report an empty NOWAIT pipe as Ok(0). Probe the
-        // connection separately; there is only one reader on either end.
-        let mut available = 0;
+        // Peek only when the previous snapshot is exhausted. More writes may
+        // append data, but cannot change the length of any queued message.
+        // PIPE_READMODE_MESSAGE returns one complete envelope or ERROR_MORE_DATA.
         let mut first = 0;
-        if unsafe {
-            PeekNamedPipe(
-                self.file.as_raw_handle(),
-                null_mut(),
-                0,
-                null_mut(),
-                &mut available,
-                &mut first,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        if self.queued == 0 {
+            if unsafe {
+                PeekNamedPipe(
+                    self.file.as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut self.queued,
+                    &mut first,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if self.queued == 0 {
+                return Ok(None);
+            }
+            if !(28..=ENVELOPE as u32).contains(&first) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         }
-        if available == 0 || first == 0 {
-            return Ok(None);
-        }
-        // available counts *all* queued bytes. first describes only the next
-        // atomic message. Never consume a partial frame as a fresh IP packet.
         let read_start = stamp();
-        let expected = first as usize;
-        if !(28..=buf.len()).contains(&expected) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid L3 envelope size {expected}"),
-            ));
+        let n = self.file.read(buf)?;
+        if n < 28 || n > self.queued as usize || (first != 0 && n != first as usize) {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        let n = self.file.read(&mut buf[..expected])?;
-        if n == 0 {
-            // A disconnect is detected by PeekNamedPipe on the next iteration.
-            return Ok(None);
+        self.queued -= n as u32;
+        // Reuse the reverse doorbell as a space notification. A sender blocked
+        // by a full download pipe must wake even if there are no more UDP reads.
+        if self.stop.is_none()
+            && self.queued >= 32 * ENVELOPE as u32
+            && self.metrics[0].is_multiple_of(32)
+        {
+            self.wake_peer()?;
         }
-        if n != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("short L3 message {n}/{expected}"),
-            ));
-        }
-        let ip_len = usize::from(u16::from_be_bytes([buf[10], buf[11]]));
-        if buf[8] >> 4 != 4 || ip_len != n - 8 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid IPv4 frame: wire={n} ip_len={ip_len}"),
-            ));
+        if !valid_frame(&buf[8..n]) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid IP frame"));
         }
         let sent = u64::from_le_bytes(buf[..8].try_into().unwrap());
         let received = stamp();
@@ -356,7 +428,7 @@ impl Pipe {
         // Independent observations, not mutually exclusive causal diagnoses.
         if elapsed > 100_000 {
             self.slow[0] = self.slow[0].saturating_add(1);
-            self.slow[1] = self.slow[1].saturating_add(u32::from(available > first));
+            self.slow[1] = self.slow[1].saturating_add(u32::from(self.queued != 0));
             self.slow[2] = self.slow[2].saturating_add(u32::from(received.saturating_sub(read_start) > 100_000));
         }
         // The entire stale datagram was consumed. Do not tear down otherwise

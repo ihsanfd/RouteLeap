@@ -40,7 +40,7 @@ const INSTALL_DONE: u32 = WM_APP + 1;
 
 pub(super) enum Choice {
     Cancel,
-    Remove,
+    Remove { erase: bool },
     Install { desktop: bool, startup: bool },
 }
 
@@ -65,7 +65,7 @@ pub(super) fn finished() -> io::Result<bool> {
 }
 
 /// None cancels the entire operation. The verification checkbox starts unchecked.
-pub(super) fn confirm_removal() -> io::Result<Option<bool>> {
+fn confirm_removal(parent: HWND) -> io::Result<Option<bool>> {
     use windows_sys::Win32::UI::Controls::{
         TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TaskDialogIndirect,
     };
@@ -73,8 +73,9 @@ pub(super) fn confirm_removal() -> io::Result<Option<bool>> {
     let dialog = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         pszWindowTitle: w!("RouteLeap"),
+        hwndParent: parent,
         pszMainInstruction: w!("RouteLeap kaldırılsın mı?"),
-        pszContent: w!("Bağlantı kesilir; hizmet, kısayollar ve Windows başlangıç kaydı kaldırılır.\n\nAşağıdaki seçeneği işaretlersen bu hesaptaki kayıtlı profiller, kurallar, eski deneme verileri ve bilgisayardaki RouteLeap kurulum yedekleri kalıcı olarak silinir. Özgün dosyaların ve sağlayıcı hesabın etkilenmez."),
+        pszContent: w!("RouteLeap açıksa otomatik kapatılır. Bağlantı kesilir; hizmet, kısayollar ve Windows başlangıç kaydı kaldırılır.\n\nProfillerin ve ayarların korunur. Aşağıdaki kutuyu işaretlersen bu hesaptaki profiller, kurallar, eski deneme verileri ve kurulum yedekleri kalıcı olarak silinir. Özgün dosyaların ve sağlayıcı hesabın etkilenmez."),
         pszVerificationText: w!("Profillerimi, ayarlarımı ve yedekleri de sil"),
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
         nDefaultButton: IDCANCEL,
@@ -164,15 +165,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
             WM_COMMAND if !state.is_null() && !(*state).working => match wp & 0xffff {
-                INSTALL => {
-                    (*state).choice = Choice::Install {
-                        desktop: SendMessageW(GetDlgItem(hwnd, DESKTOP as i32), BM_GETCHECK, 0, 0)
-                            == BST_CHECKED as isize,
-                        startup: SendMessageW(GetDlgItem(hwnd, STARTUP as i32), BM_GETCHECK, 0, 0)
-                            == BST_CHECKED as isize,
+                action @ (INSTALL | REMOVE) => {
+                    (*state).working = true;
+                    let remove = if action == REMOVE {
+                        match confirm_removal(hwnd) {
+                            Ok(Some(erase)) => {
+                                (*state).choice = Choice::Remove { erase };
+                                Some(erase)
+                            }
+                            Ok(None) => {
+                                (*state).working = false;
+                                return 0;
+                            }
+                            Err(error) => {
+                                (*state).result = Some(Err(error));
+                                DestroyWindow(hwnd);
+                                return 0;
+                            }
+                        }
+                    } else {
+                        (*state).choice = Choice::Install {
+                            desktop: SendMessageW(GetDlgItem(hwnd, DESKTOP as i32), BM_GETCHECK, 0, 0)
+                                == BST_CHECKED as isize,
+                            startup: SendMessageW(GetDlgItem(hwnd, STARTUP as i32), BM_GETCHECK, 0, 0)
+                                == BST_CHECKED as isize,
+                        };
+                        None
                     };
                     let (sender, receiver) = std::sync::mpsc::channel();
-                    (*state).working = true;
                     (*state).installation = Some(receiver);
                     for id in [INSTALL, REMOVE, DESKTOP, STARTUP, CANCEL] {
                         let child = GetDlgItem(hwnd, id as i32);
@@ -180,23 +200,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             EnableWindow(child, 0);
                         }
                     }
-                    SetWindowTextW(GetDlgItem(hwnd, HEADING as i32), w!("Kurulum sürüyor"));
-                    SetWindowTextW(GetDlgItem(hwnd, DETAILS as i32),
-                        w!("RouteLeap hazırlanıyor. Lütfen bekleyin."));
+                    for id in [DESKTOP, STARTUP, 0] {
+                        ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
+                    }
+                    let (heading, details) = if remove.is_some() {
+                        (w!("RouteLeap kaldırılıyor"), w!("RouteLeap kapatılıyor, geçici ağ kuralları temizleniyor.\r\nArdından hizmet ve uygulama dosyaları kaldırılacak."))
+                    } else {
+                        (w!("Kurulum sürüyor"), w!("RouteLeap hazırlanıyor. Lütfen bekleyin."))
+                    };
+                    SetWindowTextW(GetDlgItem(hwnd, HEADING as i32), heading);
+                    SetWindowTextW(GetDlgItem(hwnd, DETAILS as i32), details);
+                    UpdateWindow(hwnd);
                     let window = hwnd as isize;
                     if let Err(error) = std::thread::Builder::new().spawn(move || {
-                        let result = super::files::install();
+                        let result = match remove {
+                            Some(erase) => super::files::remove(erase),
+                            None => super::files::install(),
+                        };
                         let _ = sender.send(result);
                         PostMessageW(window as HWND, INSTALL_DONE, 0, 0);
                     }) {
                         (*state).result = Some(Err(error));
                         DestroyWindow(hwnd);
                     }
-                    return 0;
-                }
-                REMOVE => {
-                    (*state).choice = Choice::Remove;
-                    DestroyWindow(hwnd);
                     return 0;
                 }
                 CANCEL => {
@@ -356,7 +382,7 @@ pub(super) fn show(installed: bool, desktop: bool, startup: bool) -> io::Result<
                 w!("STATIC"),
                 if installed {
                     w!(
-                        "Kurulum konumu: Program Files\\RouteLeap\r\nKayıtlı profillerin korunur."
+                        "Kurulum konumu: Program Files\\RouteLeap\r\nRouteLeap açıksa işlemden önce otomatik kapatılır."
                     )
                 } else {
                     w!(

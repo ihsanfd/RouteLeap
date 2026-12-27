@@ -114,6 +114,7 @@ impl Automatic {
                 flows.policy_changed();
             }
             Change::Probe(index, endpoint) => flows.probe(index, endpoint, now),
+            Change::Probe6(index, endpoint) => flows.probe6(index, endpoint, now),
             Change::Add(slot, name, app) if !self.installed.contains(usize::from(slot)) => {
                 flows.publish(slot, app);
                 self.evidence.set_rule(slot, Some(&name));
@@ -128,10 +129,17 @@ impl Automatic {
             Change::Associate(slot, app) if self.installed.contains(usize::from(slot)) => {
                 flows.publish(slot, app)
             }
+            Change::Answer(slot, ip, ttl, tag) => {
+                feedback.conflict = !flows.answer(slot, ip, ttl, tag, now)?;
+            }
             Change::Map(slot, ip, ttl, tag) => {
                 feedback.conflict = !flows.map(slot, ip, ttl, tag, now)?;
             }
             Change::Direct(ip, ttl, tag) => flows.direct(ip, ttl, tag, now),
+            Change::Map6(slot, ip, ttl, tag) => {
+                feedback.conflict = !flows.map6(slot, ip, ttl, tag, now)?;
+            }
+            Change::Direct6(ip, ttl, tag) => flows.direct6(ip, ttl, tag, now),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
         feedback.active = flows.active(now);
@@ -168,6 +176,7 @@ impl Bridge {
         result[28..DIRECT_OUT].copy_from_slice(&self.media.counts);
         result[DIRECT_OUT] = self.direct_out as u32;
         result[DIRECT_OUT + 1] = (self.direct_out >> 32) as u32;
+        result[crate::automatic::bridge::DELIVERY..].copy_from_slice(&self.flows.delivery_counts());
         result
     }
 
@@ -441,6 +450,12 @@ pub(super) fn run(
             spec.outer, spec.dns
         )
     };
+    // A v4-only profile still needs to enforce explicitly selected processes.
+    let filter = if spec.selective {
+        format!("({filter}) or (outbound and ipv6 and !loopback and !impostor and (tcp or (udp and udp.SrcPort != {}) or ipv6.NextHdr == 0 or ipv6.NextHdr == 43 or ipv6.NextHdr == 44 or ipv6.NextHdr == 51 or ipv6.NextHdr == 60))", spec.outer)
+    } else {
+        filter
+    };
     let filter = CString::new(filter).unwrap();
     let mut lane = Lane::open(api, &filter, false)?;
     // Outbound traffic is already present on the forwarding lane. Clone
@@ -470,13 +485,15 @@ pub(super) fn run(
             .filters
             .iter()
             .any(|f| f.weight >> 16 == ACTIVE && f.direction == 1)
+            || (spec.tunnel6.is_some() && spec.selective
+                && !before.filters.iter().any(|f| f.weight >> 16 == ACTIVE && f.direction == 3))
             || (spec.automatic
                 && !before
                     .filters
                     .iter()
                     .any(|f| f.weight >> 16 == BRIDGE_OBSERVER && f.direction == 0))
             || before.filters.iter().any(|f| match f.weight >> 16 {
-                ACTIVE => f.direction != 1,
+                ACTIVE => f.direction != 1 && !(spec.tunnel6.is_some() && spec.selective && f.direction == 3),
                 BRIDGE_OBSERVER => !spec.automatic || f.direction > 1,
                 _ => true,
             })
