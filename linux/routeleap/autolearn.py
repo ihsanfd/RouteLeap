@@ -19,6 +19,8 @@ def evidence(engine):
     for rule, values in engine.extra:
         host = rule["target"]
         for addr in values:
+            if ":" in addr and not getattr(engine.net.profile, "address6", None):
+                continue
             valid = (host in active and rule["mode"] == "auto"
                      and rule["expires"] > now and values[addr] == "verified"
                      and addr in engine.net.routes and addr in engine.dynamic.get(host, ())
@@ -53,7 +55,7 @@ def promotions(settings, mapping, observations):
         if (not host or not public_name(host) or protected(host)
                 or path in paths or os.path.basename(path) in names):
             continue
-        ip = ipaddress.IPv4Address(addr)
+        ip = ipaddress.ip_address(addr)
         if ip.is_global and not ip.is_multicast and not ip.is_reserved:
             seen.setdefault(path, set()).add(host)
     output = []

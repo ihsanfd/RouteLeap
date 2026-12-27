@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Strict, single-peer WireGuard client profile import.
 
-Only one IPv4 interface address is used (with /32 by the caller). IPv6
-addresses, IPv6 allowed prefixes and DNS settings are parsed and ignored.
+One IPv4 source is required. A usable IPv6 source also needs ::/0 and
+an MTU of at least 1280. Profile DNS settings are parsed and ignored.
 Never give the input file to wg-quick. Only config() output goes to wg setconf.
 """
 import base64
@@ -125,6 +125,7 @@ class Profile:
     _public: bytes
     _shared: bytes | None
     _keepalive: int
+    address6: str | None = None
 
     def config(self, endpoint_ipv4: str) -> str:
         """Produce a secret-bearing string for wg's configuration pipe only."""
@@ -149,7 +150,7 @@ class Profile:
             lines.append("PresharedKey = " + base64.b64encode(self._shared).decode())
         lines.extend([
             f"Endpoint = {endpoint}:{self.endpoint_port}",
-            "AllowedIPs = " + ", ".join(map(str, self.allowed)),
+            "AllowedIPs = " + ", ".join(map(str, self.allowed)) + (", ::/0" if self.address6 else ""),
             f"PersistentKeepalive = {self._keepalive}",
         ])
         return "\n".join(lines) + "\n"
@@ -161,6 +162,8 @@ def parse_profile(text: str) -> Profile:
     mtu = _number(fields.get("mtu", ["1420"])[0], 576, 9000)
     value = fields.get("persistentkeepalive", ["0"])[0]
     keepalive = 0 if value.lower() == "off" else _number(value, 0, 65535)
+    address6 = None
+    default6 = False
     addresses = []
     allowed = []
     try:
@@ -172,10 +175,16 @@ def parse_profile(text: str) -> Profile:
             address = ipaddress.ip_interface(item)
             if address.version == 4:
                 addresses.append(_unicast(address.ip))
+            elif (not address6 and not address.ip.is_unspecified and not address.ip.is_loopback
+                  and not address.ip.is_multicast and not address.ip.is_link_local
+                  and address.ip.ipv4_mapped is None):
+                address6 = str(address.ip)
         for item in fields["allowedips"]:
             prefix = ipaddress.ip_network(item, strict=True)
             if isinstance(prefix, ipaddress.IPv4Network) and prefix not in allowed:
                 allowed.append(prefix)
+            elif prefix.version == 6 and prefix.prefixlen == 0:
+                default6 = True
         for item in fields.get("dns", []):
             if "%" in item:
                 raise ValueError
@@ -193,5 +202,5 @@ def parse_profile(text: str) -> Profile:
         addresses[0], mtu, host, port, tuple(allowed),
         _key(fields["privatekey"][0]), _key(fields["publickey"][0]),
         _key(fields["presharedkey"][0]) if "presharedkey" in fields else None,
-        keepalive,
+        keepalive, address6 if default6 and mtu >= 1280 else None,
     )

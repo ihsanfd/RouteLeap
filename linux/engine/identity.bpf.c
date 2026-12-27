@@ -21,17 +21,21 @@ struct identity {
     __u32 device, uid;
     char name[256];
 };
+struct route {
+    __u32 mark, dual_stack;
+};
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 32);
     __type(key, struct identity);
-    __type(value, __u32);
+    __type(value, struct route);
 } identities SEC(".maps");
 
 SEC("cgroup/sock_create")
 int identify(struct bpf_sock *sk)
 {
-    if (sk->family != 2 || (sk->protocol != 6 && sk->protocol != 17) || sk->mark)
+    if ((sk->family != 2 && sk->family != 10) ||
+        (sk->protocol != 6 && sk->protocol != 17) || sk->mark)
         return 1;
     struct task_struct *task = (void *)bpf_get_current_task();
     struct file *exe = BPF_CORE_READ(task, mm, exe_file);
@@ -48,18 +52,19 @@ int identify(struct bpf_sock *sk)
         key.device = BPF_CORE_READ(node, i_sb, s_dev);
         key.inode = BPF_CORE_READ(node, i_ino);
         if (key.inode) {
-            __u32 *exact = bpf_map_lookup_elem(&identities, &key);
+            struct route *exact = bpf_map_lookup_elem(&identities, &key);
             if (exact) {
-                sk->mark = *exact;
+                if (sk->family == 2 || exact->dual_stack)
+                    sk->mark = exact->mark;
                 return 1;
             }
         }
         key.device = 0;
         key.inode = 0;
     }
-    __u32 *all_names = bpf_map_lookup_elem(&identities, &key);
-    if (all_names)
-        sk->mark = *all_names;
+    struct route *all_names = bpf_map_lookup_elem(&identities, &key);
+    if (all_names && (sk->family == 2 || all_names->dual_stack))
+        sk->mark = all_names->mark;
     return 1;
 }
 char LICENSE[] SEC("license") = "GPL";

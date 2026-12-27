@@ -99,6 +99,18 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(events[-1]["state"], "offline")
         self.assertEqual(self.session.outgoing, b"")
 
+    def test_graceful_request_only_for_ready_session_without_partial_write(self):
+        self.authorize()
+        self.session.disconnect(True)
+        self.assertEqual(json.loads(self.child.requests.read(4096)), {"op": "disconnect"})
+        self.assertEqual(self.child.requests.read(4096), b"")
+
+    def test_pending_write_falls_back_to_eof(self):
+        self.authorize()
+        self.session.diagnose()
+        self.session.disconnect(True)
+        self.assertEqual(self.child.requests.read(4096), b"")
+
     def test_session_traffic_and_close_produces_eof(self):
         self.authorize()
         self.child.replies.write(b'{"event":"status","state":"ready","apps":true}\n')

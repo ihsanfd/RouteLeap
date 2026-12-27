@@ -54,6 +54,47 @@ class TestApps(unittest.TestCase):
         self.assertEqual(apps._nft.call_count, 4)
         self.assertEqual(apps._nft.call_args, call("delete table ip rla_1000\n"))
 
+    def test_dual_stack_exceptions_and_protocol_scope(self):
+        with patch.object(apps, "_local_networks6", return_value={"2606:1234::/64"}):
+            dual = apps.AppRoutes(1000, "1.1.1.1", "10.99.0.1", 52123, "fd12:3456::1")
+            dual.start({"2001:4860:4860::8888", "8.8.8.8"})
+            rules = apps._nft.call_args.args[0]
+            for expected in ("create table inet rla_1000", "ip6 daddr != 2000::/3 return",
+                             "ip6 daddr @bypass6 return", "ip daddr @bypass return",
+                             "ip6 saddr != fd12:3456::1 masquerade", "2606:1234::/64",
+                             "2001:4860:4860::8888/128", "ip6 daddr . udp dport"):
+                self.assertIn(expected, rules)
+            dual.exclude({"8.8.8.8"})
+            update = apps._nft.call_args.args[0]
+            self.assertEqual(update.count("flush set "), 1)
+            self.assertIn("bypass6", update)
+            self.assertNotIn("2001:4860", update)
+            with self.assertRaises(ValueError):
+                dual.exclude({"2001:4860::1%untrusted"})
+            with self.assertRaises(ValueError):
+                apps.AppRoutes(1000, "1.1.1.1", "10.99.0.1", 52123, "fe80::1%foo")
+            dual.close()
+            self.assertEqual(apps._nft.call_args, call("delete table inet rla_1000\n"))
+
+    def test_udp_return_guard_applies_only_to_tagged_tunnel_flows(self):
+        from routeleap.identity import SocketRule
+        self.session.start()
+        rules = apps._nft.call_args.args[0]
+        self.assertNotIn("ip6", rules)
+        self.assertIn('iifname "rlwg0" meta l4proto udp', rules)
+        self.assertIn("udp sport . socket mark @owner_ip return", rules)
+        self.assertIn("@used_ip counter name udp_stale drop", rules)
+        self.assertNotIn("ct mark set", rules)
+        self.assertNotIn("jump claim_udp", rules)
+        self.session.sockets.rules = {0: SocketRule(0x1000000, 1, 1),
+                                      1: SocketRule(0x1000001, 1, 2)}
+        with patch.object(self.session.sockets, "start"), patch.object(self.session, "refresh"):
+            self.session.set_rules([dict(path="/opt/X", mode="direct", match="path"),
+                                    dict(path="/opt/Y", mode="tunnel", match="path")])
+        update = apps._nft.call_args.args[0]
+        self.assertEqual(update.count("jump claim_udp"), 1)
+        self.assertIn("socket mark 0x1000001 meta l4proto udp jump claim_udp", update)
+
     def test_no_untrusted_input_in_nft(self):
         for invalid in (0, True, 2**32, -1, "1; delete table ip other"):
             with self.assertRaises(ValueError):

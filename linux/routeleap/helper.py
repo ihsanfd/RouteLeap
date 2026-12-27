@@ -20,6 +20,31 @@ def send(event, **values):
     print(json.dumps({"event": event, **values}, separators=(",", ":")), flush=True)
 
 
+def settle_returns(net, interrupted):
+    """Bounded grace on normal UI disconnect. WireGuard processes RX in kernel."""
+    from pathlib import Path
+    from .network import IFACE
+    rx = Path("/sys/class/net", IFACE, "statistics/rx_packets")
+    until = time.monotonic() + .25
+    quiet = 0
+    try:
+        previous = int(rx.read_text("ascii"))
+        for _ in range(5):
+            if interrupted() or net.index != net.link_index():
+                return
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(.05, remaining))
+            value = int(rx.read_text("ascii"))
+            quiet = quiet + 1 if value == previous else 0
+            if quiet >= 2:
+                return
+            previous = value
+    except (OSError, ValueError):
+        return
+
+
 def main():
     polkit = "PKEXEC_UID" in os.environ
     uid = int(os.environ.get("PKEXEC_UID", os.getuid()))
@@ -93,6 +118,8 @@ def main():
                     if op in ("update", "reset", "forget", "apps", "cancel_check"):
                         revision += 1
                     if op == "disconnect":
+                        if net is not None:
+                            settle_returns(net, lambda: stopped)
                         stopped = True
                     elif op == "connect" and net is None:
                         rules = validate(msg.get("rules"))

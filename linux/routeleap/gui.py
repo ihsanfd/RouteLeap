@@ -27,6 +27,8 @@ NAMES = {
     'tunnel': ('Tunnel', 'Tünel'),
     'direct': ('Direct', 'Doğrudan'),
     'auto': ('Smart', 'Akıllı'),
+    'partial': ('Partial', 'Kısmi'),
+    'mixed': ('Mixed', 'Farklı'),
     'pending': ('Pending', 'Bekliyor'),
     'conflict': ('Conflict', 'Çakışma'),
     'failed': ('Failed', 'Başarısız'),
@@ -37,6 +39,11 @@ def target_name(raw, mode):
     name = raw.strip().removesuffix('.').lower()
     if not name or not name.isprintable() or len(name) > 253 or mode not in MODES:
         raise ValueError()
+    if ":" in name:
+        from .ipv6 import public
+        if mode == "auto" or "%" in name or not public(name):
+            raise ValueError()
+        return str(ipaddress.IPv6Address(name))
     if re.fullmatch(r'[0-9.]+', name):
         ip = ipaddress.IPv4Address(name)
         if mode == 'auto' or not ip.is_global or ip.is_multicast or ip.is_reserved:
@@ -445,10 +452,10 @@ class Panel(Controls, W.QWidget):
             self.tabs.setTabText(i, name)
         self.choose.setText(t('Choose profile', 'Profil seç'))
         for (title, _), name in zip(self.metrics, (
-                t('WireGuard handshake', 'WireGuard el sıkışması'), t('IPv4 routes', 'IPv4 rotası'),
+                t('WireGuard handshake', 'WireGuard el sıkışması'), t('IP routes', 'IP rotası'),
                 t('Received', 'Alınan'), t('Sent', 'Gönderilen'))):
             title.setText(name)
-        self.entry.setPlaceholderText(t('Domain or public IPv4 address', 'Alan adı veya genel IPv4 adresi'))
+        self.entry.setPlaceholderText(t('Domain or public IP address', 'Alan adı veya genel IP adresi'))
         self.entry.setAccessibleName(self.entry.placeholderText())
         self.mode.setAccessibleName(t('Routing mode', 'Yönlendirme modu'))
         for i, m in enumerate(MODES):
@@ -493,7 +500,7 @@ class Panel(Controls, W.QWidget):
         text = self.t('Use First connection to import a profile or review WARP registration.',
                       'Profil aktarmak veya WARP kaydını incelemek için İlk bağlantı’yı seçin.')
         if self.config['profile'] or self.config['active'] >= 0:
-            text = self.t('IPv4 only. Settings are protected by your desktop keyring.', 'Yalnızca IPv4. Ayarları masaüstü anahtarlığınız korur.')
+            text = self.t('IPv6 requires a compatible profile. Your keyring protects settings.', 'IPv6 için uyumlu profil gerekir. Ayarlarınızı masaüstü anahtarlığı korur.')
             if self.tray:
                 text += self.t(' Close to hide in the tray.', ' Kapatınca sistem tepsisine gizlenir.')
         if self.readonly:
@@ -626,7 +633,7 @@ class Panel(Controls, W.QWidget):
         if file and file.isprintable() and file.startswith('/'):
             self.save(profile=file, active=-1)
 
-    def toggle(self):
+    def toggle(self, *, emergency=False):
         if self.status['state'] == 'offline':
             if not self.config['profile'] and self.config['active'] == -1:
                 profiles_ui.first_connection(self)
@@ -641,7 +648,7 @@ class Panel(Controls, W.QWidget):
             if self.call(self.session.connect, self.config['profile'], self.config['rules'], self.config['app_mode'], self.config['game']):
                 self.status = {'state': 'connecting'}
                 self.render()
-        elif self.call(self.session.disconnect):
+        elif self.call(self.session.disconnect, not emergency and self.status['state'] == 'ready'):
             if self.status['state'] == 'connecting':
                 self.log(self.t('If the system authorization dialog is still open, cancel it too.',
                                 'Sistem yetkilendirme penceresi hâlâ açıksa orada da iptal edin.'))
@@ -683,7 +690,7 @@ class Panel(Controls, W.QWidget):
         try:
             target = target_name(self.entry.text(), mode)
         except ValueError:
-            self.log(self.t('Enter a public domain. Direct and Tunnel also accept public IPv4 addresses.', 'Geçerli alan adı girin. Doğrudan ve Tünel modları genel IPv4 adresi de kabul eder.'), True)
+            self.log(self.t('Enter a public domain. Direct and Tunnel also accept public IP addresses.', 'Geçerli alan adı girin. Doğrudan ve Tünel modları genel IP adresi de kabul eder.'), True)
             return
         rules = [r for r in self.config['rules'] if r['target'] != target]
         if len(rules) >= MAX_RULES:
@@ -741,8 +748,8 @@ class Panel(Controls, W.QWidget):
                              else t('Observe for 60 s', '60 sn gözlemle'))
         self.observe.setToolTip(t('Stop counting packets. The application will stay open.',
                                   'Paket sayımını durdurur. Uygulama açık kalır.') if running else
-                               t('Select an app already launched here. This only counts IPv4 packets.',
-                                 'Buradan başlattığınız bir uygulamayı seçin. Yalnızca IPv4 paketleri sayılır.'))
+                               t('Select an app already launched here. Counters cover IPv4 and supported IPv6 traffic.',
+                                 'Buradan başlattığınız bir uygulamayı seçin. IPv4 ve desteklenen IPv6 trafiği sayılır.'))
         self.app_counts.setVisible(bool(data))
         if not data:
             self.app_counts.clear()
@@ -759,7 +766,8 @@ class Panel(Controls, W.QWidget):
         path = ''.join(c for c in path if c.isprintable())
         name = self.app_counts.fontMetrics().elidedText(path, C.Qt.ElideMiddle,
                                                        max(170, self.width() - 380))
-        summary = t('IPv4 packets', 'IPv4 paketleri') + '  ·  ' + elapsed + '  ·  ' + name
+        family = "IPv4 + IPv6" if self.status.get("ipv6_profile") else "IPv4"
+        summary = family + " " + t("packets", "paketleri") + '  ·  ' + elapsed + '  ·  ' + name
         totals = '     '.join(
             proto.upper() + '  TX ' + count(proto + '_tx') + '  RX ' + count(proto + '_rx')
             for proto in ('tcp', 'udp'))
@@ -867,7 +875,7 @@ class Panel(Controls, W.QWidget):
                   str(s.get('routes', 0)), size_text(s.get('rx', 0)), size_text(s.get('tx', 0)))
         for (_, value), text in zip(self.metrics, values):
             value.setText(text if state == 'ready' else '—')
-        results = {i['target']: i['result'] for i in s.get('items', [])} if state == 'ready' else {}
+        results = {i['target']: 'partial' if i.get('partial') else i['result'] for i in s.get('items', [])} if state == 'ready' else {}
         self.rules.empty.setVisible(not self.config['rules'])
         self.apps.empty.setVisible(not self.config['apps'])
         self.rules.setRowCount(len(self.config['rules']))

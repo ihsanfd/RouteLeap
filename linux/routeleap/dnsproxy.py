@@ -108,6 +108,35 @@ def _wire(request, reply, tcp):
     return reply.to_wire(max_size=size, prefer_truncation=True)
 
 
+def _order_answer(request, reply, raw, tcp):
+    """Prefer a proven direct peer without creating, dropping or pinning any IP."""
+    q = request.question[0]
+    if (q.rdclass != dns.rdataclass.IN or q.rdtype not in (dns.rdatatype.A, dns.rdatatype.AAAA)
+            or reply.rcode() != dns.rcode.NOERROR or reply.flags & (dns.flags.AD | dns.flags.TC)
+            or request.ednsflags & dns.flags.DO or request.flags & dns.flags.CD
+            or len(reply.answer) != 1 or reply.authority or reply.additional):
+        return raw
+    records = reply.answer[0]
+    if (records.name != q.name or records.rdtype != q.rdtype or records.rdclass != q.rdclass
+            or not records.ttl):
+        return raw
+    addresses = tuple(r.address for r in records)
+    host = q.name.to_text(omit_final_dot=True).lower()
+    if q.rdtype == dns.rdatatype.AAAA and resolver.prefers_ipv4(host):
+        return raw
+    winner = resolver.preferred(host, addresses)
+    if not winner or addresses[0] == winner:
+        return raw
+    # dnspython shuffles RRsets on serialization unless explicitly disabled.
+    ordered = [winner, *(a for a in addresses if a != winner)]
+    reply.answer[0] = dns.rrset.from_text(q.name, records.ttl, q.rdclass, q.rdtype, *ordered)
+    size = 65535 if tcp else max(512, min(4096, request.payload))
+    try:
+        return reply.to_wire(max_size=size, want_shuffle=False)
+    except dns.exception.DNSException:
+        return raw
+
+
 def _local_answer(request, reply, raw, tcp):
     """Handle only simple unsigned answers. Preserve signed and aliased data."""
     q = request.question[0]
@@ -196,6 +225,8 @@ class DNSProxy:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._pending = OrderedDict()
+        self.dual_stack = False
+        self._epoch = 0
         self._blocked = self._seen = 0
         self._slots = threading.BoundedSemaphore(_WORKERS)
         self._sockets = []
@@ -207,6 +238,12 @@ class DNSProxy:
         policy = Filters(ads, trackers, custom)
         with self._lock:
             self.filters = policy
+            self._pending.clear()
+
+    def invalidate(self):
+        # The worker pool can still be resolving answers from an old uplink.
+        with self._lock:
+            self._epoch += 1
             self._pending.clear()
 
     def drain(self):
@@ -233,6 +270,7 @@ class DNSProxy:
         name = question.name.to_text(omit_final_dot=True)
         with self._lock:
             policy = self.filters
+            epoch = self._epoch
             self._seen += 1
             blocked = question.rdclass == dns.rdataclass.IN and policy.blocked(name)
             if blocked:
@@ -257,14 +295,32 @@ class DNSProxy:
                 answer.answer.append(dns.rrset.from_text(question.name, ttl, "IN", "A", *addresses))
                 raw = _wire(request, answer, tcp)
                 reply = dns.message.from_wire(raw)
-            observation = resolver.observation(question, reply)
-            if is_a:
-                resolver.note_ipv4(name.lower(), observation[2] if observation else 0)
+            if self.dual_stack and question.rdtype == dns.rdatatype.AAAA:
+                from .ipv6 import observation as observe6
+                observation = observe6(question, reply)
+            else:
+                observation = resolver.observation(question, reply)
+            raw = _order_answer(request, reply, raw, tcp)
+            with self._lock:
+                if epoch != self._epoch:
+                    return _answer(request, dns.rcode.SERVFAIL)
+                if is_a:
+                    resolver.note_ipv4(name.lower(), observation[2] if observation else 0)
             if observation:
                 host, addresses, ttl = observation
                 with self._lock:
-                    if self.filters is policy and not self._stop.is_set():
-                        self._pending[host] = addresses, time.monotonic() + ttl
+                    if epoch == self._epoch and self.filters is policy and not self._stop.is_set():
+                        now = time.monotonic()
+                        until = now + ttl
+                        if self.dual_stack and host in self._pending:
+                            old, expires = self._pending[host]
+                            if expires > now:
+                                # An A reply retains a live AAAA set and vice versa.
+                                others = tuple(a for a in old if (":" in a) == is_a)
+                                if others:
+                                    addresses = tuple(addresses) + others
+                                    until = min(until, expires)
+                        self._pending[host] = addresses, until
                         self._pending.move_to_end(host)
                         if len(self._pending) > _MAX_OBS:
                             self._pending.popitem(last=False)

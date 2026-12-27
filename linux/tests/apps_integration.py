@@ -31,7 +31,7 @@ with socket.create_connection((dest, port), timeout=4) as tcp:
     tcp.sendall(payload)
     with tcp.makefile("rb") as reader:
         a = json.loads(reader.readline(1024))
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+with socket.socket(socket.AF_INET6 if ":" in dest else socket.AF_INET, socket.SOCK_DGRAM) as udp:
     udp.settimeout(4)
     udp.connect((dest, port))
     udp.send(payload)
@@ -40,7 +40,8 @@ print(json.dumps([a, b]))
 """
 
 
-def probe_apps(*, endpoint, address, direct, destination, port):
+def probe_apps(*, endpoint, address, direct, destination, port,
+               address6=None, direct6=None, destination6=None):
     if os.geteuid() != 0 or os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net"):
         raise RuntimeError("Only run the app probe in the integration network namespace")
     base = Path("/usr/lib/routeleap")
@@ -51,7 +52,9 @@ def probe_apps(*, endpoint, address, direct, destination, port):
         sys.path.pop(0)
     uid = 65534
     wg_port = int(subprocess.check_output(["wg", "show", "rlwg0", "listen-port"], timeout=5))
-    routes = apps.AppRoutes(uid, endpoint, address, wg_port)
+    routes = apps.AppRoutes(uid, endpoint, address, wg_port, address6=address6)
+    if address6:
+        address, direct, destination = address6, direct6, destination6
     group = "routeleap-test-" + secrets.token_hex(10) + ".slice"
     home = Path("/sys/fs/cgroup") / group
     parent = home / "routeleap.slice"
@@ -79,6 +82,18 @@ def probe_apps(*, endpoint, address, direct, destination, port):
         # the actual tables, chains, rules, named counters and other objects.
         return subprocess.check_output(
             ["/usr/sbin/nft", "-s", "-n", "list", "ruleset"], timeout=5)
+
+    install = apps._nft
+
+    def checked_nft(script):
+        try:
+            install(script)
+        except RuntimeError:
+            # Only this isolated fixture can print parser diagnostics. Keep
+            # the installed helper's error redaction and transaction intact.
+            subprocess.run(["/usr/sbin/nft", "--check", "-f", "-"], text=True,
+                           input=script, timeout=5, check=False)
+            raise
 
     def counters(active):
         status = routes.read_observation()
@@ -143,7 +158,8 @@ def probe_apps(*, endpoint, address, direct, destination, port):
     try:
         for folder in (parent, direct_parent, apps_parent, scope, sibling, direct_child, selected, other):
             folder.mkdir()
-        with patch.object(apps, "_cgroup", return_value=group + "/routeleap.slice"):
+        with patch.object(apps, "_cgroup", return_value=group + "/routeleap.slice"), \
+             patch.object(apps, "_nft", checked_nft):
             try:
                 routes.start()
                 check("wrong uid", scope, uid - 1, False)
@@ -151,8 +167,11 @@ def probe_apps(*, endpoint, address, direct, destination, port):
                 check("exclusion", scope, uid, False)
                 routes.exclude(set())
                 check("restored", scope, uid, True)
-                _test_auto(routes, selected, other, destination, port, direct, address, check, direct_child)
-                observe()
+                if address6:
+                    _test_dual(routes, selected, destination, port, direct, address)
+                else:
+                    observe()
+                    _test_auto(routes, selected, other, destination, port, direct, address, check, direct_child)
                 routes.observe(scope.name)  # Closing while observing must clean up too.
             finally:
                 routes.close()
@@ -171,11 +190,46 @@ def probe_apps(*, endpoint, address, direct, destination, port):
 # without relying on any real installed desktop application. They run the same
 # isolated TCP/UDP client as above under the unprivileged test account.
 _WATCH = """
-import json, socket, sys
+import json, socket, sys, select, time
 dest, port = sys.argv[1:]
 print("ready", flush=True)
 for line in sys.stdin:
     token = line.strip()
+    if token.startswith("hold "):
+        # The isolated peer consumes one TCP line before returning to UDP.
+        # Hold both replies there while the controller changes the app set.
+        _, mode, msg = token.split()
+        payload = msg.encode()
+        with socket.create_connection((dest, int(port)), timeout=4) as tcp:
+            tcp.sendall(payload)
+            time.sleep(0.08)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.settimeout(4)
+                udp.connect((dest, int(port)))
+                udp.send(payload)
+                if select.select([udp, tcp], [], [], 0.06)[0]:
+                    raise AssertionError("Echo peer did not hold both requests")
+                source = udp.getsockname()
+                if mode == "rebind":
+                    udp.close()
+                print(json.dumps(source), flush=True)
+                assert sys.stdin.readline().strip() == "resume"
+                tcp.sendall(b"\\n")
+                tcp.shutdown(socket.SHUT_WR)
+                with tcp.makefile("rb") as reader:
+                    a = json.loads(reader.readline(1024))
+                    assert not reader.read(1)
+                b = None if mode == "rebind" else json.loads(udp.recv(1024))
+                print(json.dumps([a, b]), flush=True)
+        continue
+    if token.startswith("bind "):
+        _, local, source_port = token.split()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind((local, int(source_port)))
+            udp.connect((dest, int(port)))
+            print("bound", flush=True)
+            print("stale" if select.select([udp], [], [], 0.5)[0] else "empty", flush=True)
+        continue
 """ + "\n".join("    " + line for line in _CHILD[_CHILD.index("port = int"):].splitlines())
 
 
@@ -209,6 +263,13 @@ def _fixture(exe, scope, uid, destination, port):
                 if (scope / "cgroup.procs").read_text().split().count(str(child.pid)) != 1:
                     raise AssertionError("App was moved out of its original scope")
 
+            def command(text):
+                child.stdin.write(text + "\n")
+                child.stdin.flush()
+                return read()
+
+            check.command = command
+            check.read = read
             yield check
         finally:
             child.stdin.close()
@@ -218,6 +279,58 @@ def _fixture(exe, scope, uid, destination, port):
                 child.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 child.kill()
+
+
+def _test_dual(routes, selected, destination, port, direct, address):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        root.chmod(0o711)
+        exe = root / ("rlfixture-" + secrets.token_hex(8))
+        shutil.copyfile(sys.executable, exe)
+        exe.chmod(0o755)
+        with _fixture(exe, selected, routes.uid, destination, port) as check:
+            check(direct, "rlpeer")
+            status = routes.set_rules([dict(path=str(exe), match="path", mode="tunnel")])
+            if not status[0]["socket_match"]:
+                raise AssertionError("Missing dual-stack socket policy")
+            routes.observe(status[0]["scope"])
+            check(address, "rlwgpeer")
+            counts = routes.read_observation()
+            if counts["udp_tx"] != 1 or counts["udp_rx"] != 1 or not counts["tcp_rx"]:
+                raise AssertionError("IPv6 packet counters did not match")
+            routes.stop_observation()
+            routes.exclude({destination, "8.8.8.8"})
+            check(direct, "rlpeer")
+            routes.set_rules([])
+            routes.exclude(set())
+            check(direct, "rlpeer")
+    print("PASS: IPv6 app ownership, TCP/UDP routes, observation, exceptions and removal", flush=True)
+
+
+def _delayed(routes, first, other, path, second, address):
+    def stale():
+        raw = subprocess.check_output(["/usr/sbin/nft", "-j", "list", "counter",
+                                       *routes.table.split(), "udp_stale"], timeout=5)
+        return next(row["counter"]["packets"] for row in json.loads(raw)["nftables"]
+                    if "counter" in row)
+    before = stale()
+    for mode in ("hold", "rebind"):
+        msg = secrets.token_hex(12)
+        local, source_port = json.loads(first.command(f"hold {mode} {msg}"))
+        if mode == "hold":
+            routes.set_rules([dict(path, path=str(second)), path])
+        elif other.command(f"bind {local} {source_port}") != "bound":
+            raise AssertionError("Could not reproduce UDP port reuse")
+        replies = json.loads(first.command("resume"))
+        expected = [address, "rlwgpeer", msg] if mode == "hold" else None
+        if replies != [[address, msg + "\n"], expected]:
+            raise AssertionError("Lost a delayed reply after a rule change or half close")
+        if mode == "hold":
+            routes.set_rules([path])
+        elif other.read() != "empty" or stale() != before + 1:
+            raise AssertionError("Late reply delivered to a different owner or drop unconfirmed")
+    print("PASS: delayed TCP half-close, UDP continuity and rejected late reply after port reuse",
+          flush=True)
 
 
 def _test_auto(routes, selected, other, destination, port, direct, address, check, direct_child):
@@ -293,6 +406,7 @@ def _test_auto(routes, selected, other, destination, port, direct, address, chec
                 if routes.read_observation()["udp_tx"] != 1:
                     raise AssertionError("Shared group contained unrelated packets")
                 routes.stop_observation()
+                _delayed(routes, one, unrelated, path, second, address)
                 routes.set_rules([by_name, bypass])
                 one(direct, "rlpeer")
                 unrelated(address, "rlwgpeer")

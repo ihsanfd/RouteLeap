@@ -86,6 +86,21 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(probe.check("roblox"), "dns")
         self.sock.assert_not_called()
 
+    def test_alternate_before_get_only(self):
+        self.dns.return_value *= 2
+        self.dns.return_value.append((2,1,6,"",("9.9.9.9",443)))
+        self.raw.connect.side_effect = [TimeoutError(), None]
+        self.respond()
+        self.assertEqual(probe.check("discord"), "ok")
+        self.assertEqual(self.raw.connect.call_args.args[0], ("9.9.9.9", 443))
+        self.tls.sendall.assert_called_once()
+        self.raw.connect.reset_mock(side_effect=True)
+        self.tls.sendall.reset_mock()
+        self.tls.sendall.side_effect = TimeoutError()
+        self.assertEqual(probe.check("discord"), "timeout")
+        self.raw.connect.assert_called_once()
+        self.tls.sendall.assert_called_once()
+
     def test_no_secret_exception_text(self):
         self.ctx.wrap_socket.side_effect = ssl.SSLError("SECRET")
         self.assertEqual(probe.check("discord"), "tls")

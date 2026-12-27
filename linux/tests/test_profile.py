@@ -61,6 +61,19 @@ class TestProfile(unittest.TestCase):
         for value in ("DNS", "Address", "MTU", "::", "#", "vpn.example"):
             self.assertNotIn(value, config)
 
+    def test_selective_ipv6_requires_source_default_and_mtu(self):
+        dual = BASE.replace("/24", "/24, fd70::7/64, fd70::8/64").replace("0.0.0.0/0", "0.0.0.0/0, ::/0")
+        profile = parse_profile(dual)
+        self.assertEqual(profile.address6, "fd70::7")
+        self.assertIn("AllowedIPs = 0.0.0.0/0, ::/0\n", profile.config(profile.endpoint_host))
+        for text in (dual.replace("::/0", "2600::/16"),
+                     dual.replace("[Peer]", "MTU=1279\n[Peer]"),
+                     dual.replace("fd70::7/64, fd70::8/64", "::, ::1, fe80::1, ff00::9, ::ffff:1.2.3.4"),
+                     BASE, BASE + "AllowedIPs=::/0"):
+            v4 = parse_profile(text)
+            self.assertIsNone(v4.address6)
+            self.assertNotIn("::/0", v4.config(v4.endpoint_host))
+
     def test_off_and_cidr_dedup(self):
         profile = parse_profile(BASE + "PersistentKeepalive=off\nAllowedIPs=0.0.0.0/0\n")
         self.assertEqual(len(profile.allowed), 1)

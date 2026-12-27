@@ -89,7 +89,7 @@ def _lib():
     return lib
 
 
-def _attach(path, entries):
+def _attach(path, entries, dual_stack):
     lib = _lib()
     obj = lib.bpf_object__open_file(os.fsencode(_OBJECT), None)
     if not obj or lib.libbpf_get_error(obj):
@@ -102,7 +102,8 @@ def _attach(path, entries):
         if not prog or fd < 0:
             raise OSError("Socket policy unavailable")
         for key, mark in entries:
-            if lib.bpf_map_update_elem(fd, key, c.byref(c.c_uint32(mark)), 1):
+            value = (c.c_uint32 * 2)(mark, int(dual_stack))
+            if lib.bpf_map_update_elem(fd, key, value, 1):
                 raise OSError("Cannot prepare executable policy")
         group = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
         try:
@@ -146,7 +147,8 @@ def plan(uid, rules, ids, cookie, previous=None):
 
 
 class SocketIdentity:
-    def __init__(self):
+    def __init__(self, *, dual_stack=False):
+        self._dual_stack = dual_stack
         self.fd = None
         self.rules = {}
         self.previous = {}
@@ -168,7 +170,7 @@ class SocketIdentity:
                         for i, (key, mark) in zip(marks, entries)}
             if previous != self.previous:
                 self.close()
-                self.fd = _attach(group, entries)
+                self.fd = _attach(group, entries, self._dual_stack)
                 self.previous = previous
             self.rules = marks
         except (OSError, ValueError, AttributeError, OverflowError, KeyError,

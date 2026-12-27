@@ -10,6 +10,7 @@ import signal
 import socket
 import ssl
 import sys
+import time
 from urllib.parse import urlsplit
 
 TARGETS = {
@@ -88,6 +89,7 @@ def check(key):
     if key not in TARGETS:
         raise ValueError("Unknown service")
     host, path, mime, _ = TARGETS[key]
+    end = time.monotonic() + 11
     try:
         # Resolve once and dial that same public address. Never re-resolve on
         # connect or forward the request to proxy settings from the environment.
@@ -96,16 +98,38 @@ def check(key):
         if not addresses or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in addresses):
             return "dns"
         context = ssl.create_default_context()
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
-            raw.settimeout(5)
-            raw.connect((str(addresses[0]), 443))
-            with context.wrap_socket(raw, server_hostname=host) as tls:
-                tls.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {mime}\r\n"
-                             "Accept-Encoding: identity\r\nUser-Agent: RouteLeap\r\n"
-                             "Connection: close\r\n\r\n").encode("ascii"))
-                with http.client.HTTPResponse(tls) as response:
-                    response.begin()
-                    return _check_response(key, response)
+        peers = list(dict.fromkeys(map(str, addresses)))[:4]
+        # Try alternate TCP/TLS handshakes only. After sendall starts, never
+        # repeat the single GET the user approved, even on an incomplete reply.
+        for index, addr in enumerate(peers):
+            now = time.monotonic()
+            if now >= end:
+                return "timeout"
+            until = now + (end - now) / (len(peers) - index)
+            sent = False
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
+                    raw.settimeout(min(5, until - now))
+                    raw.connect((addr, 443))
+                    left = until - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError()
+                    raw.settimeout(min(5, left))
+                    with context.wrap_socket(raw, server_hostname=host) as tls:
+                        if time.monotonic() >= until:
+                            raise TimeoutError()
+                        tls.settimeout(max(.001, min(5, end - time.monotonic())))
+                        sent = True
+                        tls.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {mime}\r\n"
+                                     "Accept-Encoding: identity\r\nUser-Agent: RouteLeap\r\n"
+                                     "Connection: close\r\n\r\n").encode("ascii"))
+                        with http.client.HTTPResponse(tls) as response:
+                            response.begin()
+                            result = _check_response(key, response)
+                            return result if time.monotonic() < end else "timeout"
+            except OSError:
+                if sent or index + 1 == len(peers):
+                    raise
     except socket.gaierror:
         return "dns"
     except ssl.SSLError:

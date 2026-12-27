@@ -35,7 +35,7 @@ def verdicts(rows):
     p = subprocess.run([POLICY], input=text, text=True, capture_output=True, timeout=3)
     verdict = p.stdout.splitlines()
     if p.returncode or len(verdict) != len(rows):
-        raise ValueError("Expected unique public IPv4 addresses or valid site names. Auto requires a site.")
+        raise ValueError("Expected unique public IP addresses or valid site names. Auto requires a site.")
     return verdict
 
 
@@ -46,13 +46,26 @@ def validate(rules):
         if (not isinstance(row, dict) or set(row) != {"target", "mode"}
                 or row["mode"] not in ("direct", "tunnel", "auto")
                 or not isinstance(row["target"], str)
-                or not re.fullmatch("[a-z0-9.-]{1,253}", row["target"])):
+                or not re.fullmatch("[a-z0-9.:-]{1,253}", row["target"])):
+            raise ValueError("Invalid site, address or rule type.")
+        if ":" in row["target"] and str(ipaddress.IPv6Address(row["target"])) != row["target"]:
             raise ValueError("Invalid site, address or rule type.")
     verdicts([(r, {}) for r in rules])
     return rules
 
 
-def addresses(target, *, system_only=False):
+def addresses(target, *, system_only=False, ipv6=False):
+    if ":" in target:
+        return [str(ipaddress.IPv6Address(target))] if ipv6 and not system_only else []
+    result = _addresses4(target, system_only=system_only)
+    if (not ipv6 or system_only or re.fullmatch("[0-9.]+", target)
+            or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", target)):
+        return result
+    from .ipv6 import addresses as lookup6
+    return result + list(lookup6(target))
+
+
+def _addresses4(target, *, system_only=False):
     try:
         return [str(ipaddress.IPv4Address(target))]
     except ValueError:
@@ -100,24 +113,65 @@ def peer_candidates(profile):
 
 
 def tls_ok(host, addr, mark, context, deadline):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(max(.01, min(2.0, deadline - lease_time())))
+    remaining = deadline - lease_time()
+    if remaining <= 0:
+        return False
+    family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.settimeout(min(2.0, remaining))
         # Failure to select the test path is a local error, not a direct-path failure.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
         if mark == TUNNEL_MARK:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, IFACE.encode() + b"\x00")
         try:
             sock.connect((addr, 443))
-            if lease_time() >= deadline:
+            remaining = deadline - lease_time()
+            if remaining <= 0:
                 return False
-            sock.settimeout(max(.01, min(2.0, deadline - lease_time())))
+            sock.settimeout(min(2.0, remaining))
             with context.wrap_socket(sock, server_hostname=host) as tls:
-                return bool(tls.version())
+                return bool(tls.version()) and lease_time() < deadline
         except OSError:
             return False
 
 
+def candidates(target, profile, endpoints, *, expected=(), direct=False):
+    """Require exact observations and recheck both address families before TLS."""
+    local6 = getattr(profile, "address6", None)
+    want6 = isinstance(local6, str) and (direct or not resolver.prefers_ipv4(target))
+    if expected and not any(":" in a for a in expected):
+        want6 = False
+    ips = addresses(target, ipv6=True) if want6 else addresses(target)
+    if expected:
+        families = {":" in a for a in expected}
+        ips = [a for a in ips if (":" in a) in families]
+        if set(ips) != expected:
+            return []
+    if not ips or len(ips) > 32:
+        return []
+    for a in ips:
+        if a in endpoints or a in (profile.address, local6, resolver.BLOCK_PAGE):
+            return []
+        if ":" in a:
+            from . import ipv6
+            if not want6 or not ipv6.public(a):
+                return []
+        else:
+            ip = ipaddress.IPv4Address(a)
+            if (not ip.is_global or ip.is_multicast or ip.is_reserved or
+                    a.startswith(("192.0.0.", "192.88.99."))):
+                return []
+    return ips
+
+
+def allowed_target(address, profile):
+    if ":" in address:
+        return isinstance(getattr(profile, "address6", None), str)
+    return any(ipaddress.IPv4Address(address) in net for net in profile.allowed)
+
+
 def observe(rule, profile, endpoint, cancelled, skip_auto=False, *, expected=(), deadline=None):
+    from . import race
     target, mode = rule["target"], rule["mode"]
     if deadline is None:
         deadline = lease_time() + 15
@@ -125,43 +179,72 @@ def observe(rule, profile, endpoint, cancelled, skip_auto=False, *, expected=(),
     def stale():
         return cancelled.is_set() or lease_time() >= deadline
 
-    if stale():
+    if stale() or (mode == "auto" and resolver.local_name(target)):
         return {}
-    ips = addresses(target)
+    endpoints = endpoint if isinstance(endpoint, frozenset) else frozenset((endpoint,))
+    ips = candidates(target, profile, endpoints, expected=expected, direct=mode == "direct")
     expiry = resolver.expires(target)
     if expiry is not None:
         deadline = min(deadline, expiry)
-    if stale() or (expected and set(ips) != expected):
+    if stale() or not ips:
         return {}
-    endpoints = endpoint if isinstance(endpoint, frozenset) else frozenset((endpoint,))
-    if not ips or any(not ipaddress.IPv4Address(a).is_global
-                      or ipaddress.IPv4Address(a).is_multicast
-                      or a in endpoints or a in (profile.address, resolver.BLOCK_PAGE) for a in ips):
-        return {}
-    # Recheck before making connections. Ignore any non-public or ambiguous answer.
     try:
         verdicts([(rule, {a: "manual" for a in ips})])
     except ValueError:
         return {}
-    if mode != "direct" and not all(any(ipaddress.IPv4Address(a) in net
-                                          for net in profile.allowed) for a in ips):
+    if mode != "direct" and not all(allowed_target(a, profile) for a in ips):
         return {a: "failed" for a in ips} if mode == "auto" else {}
     if mode != "auto":
         return {a: "manual" for a in ips}
     if skip_auto:
         return {a: "failed" for a in ips}
     ctx = _tls_context()
+    if stale():
+        return {}
+    now = lease_time()
+    direct_until = now + (deadline - now) / 2
+    if len(ips) == 1:
+        winner = ips[0] if tls_ok(target, ips[0], DIRECT_MARK, ctx, direct_until) else None
+    else:
+        winner = race.first(target, ips, ctx, DIRECT_MARK, direct_until, cancelled, lease_time)
+    if stale():
+        return {}
+    if winner is not None:
+        # A single verified direct path vetoes tunnelling the whole name.
+        # Never infer TLS success for any of its other addresses.
+        return {a: "direct" if a == winner else "untested" for a in ips}
+    # Linux routes by destination. Never promote a name by extrapolating
+    # one good tunnel handshake to unverified neighbours on its DNS answer.
     seen = {}
-    for a in ips:
+    for a in race.order(ips):
         if stale():
             return {}
-        if tls_ok(target, a, DIRECT_MARK, ctx, deadline):
-            seen[a] = "direct"
-        elif not stale() and tls_ok(target, a, TUNNEL_MARK, ctx, deadline):
-            seen[a] = "verified"
-        else:
-            seen[a] = "failed"
+        now = lease_time()
+        until = now + (deadline - now) / (len(ips) - len(seen))
+        seen[a] = "verified" if tls_ok(target, a, TUNNEL_MARK, ctx, until) else "failed"
     return {} if stale() else seen
+
+
+def separate_conflicts(rows):
+    """Only remove blocked peers from an otherwise fully eligible set.
+
+    The Rust engine still verifies every resulting row. A direct or uncertain
+    host keeps all its addresses. No new evidence or destination is created.
+    """
+    def eligible(rule, values):
+        return bool(values) and (rule["mode"] == "tunnel" or
+            (rule["mode"] == "auto" and all(v == "verified" for v in values.values())))
+
+    reserved = {ip for rule, values in rows if not eligible(rule, values) for ip in values}
+    kept, partial = [], set()
+    for rule, values in rows:
+        if eligible(rule, values) and reserved.intersection(values):
+            usable = {ip: state for ip, state in values.items() if ip not in reserved}
+            if usable:
+                partial.add(rule["target"])
+                values = usable
+        kept.append((rule, values))
+    return kept, partial
 
 
 class Decisions:
@@ -173,6 +256,7 @@ class Decisions:
         self.rows = []
         self.extra = []
         self.dynamic = {}
+        self.dynamic_answers = {}
         self.base_routes = set()
         self.reset = False
         self.items = []
@@ -202,10 +286,13 @@ class Decisions:
         self.jobs = [None] * len(rules)
         for i in sorted(range(len(rules)), key=lambda j: ("direct", "tunnel", "auto").index(rules[j]["mode"])):
             r = rules[i]
-            if re.fullmatch("[0-9.]+", r["target"]):
+            if ":" in r["target"] or re.fullmatch("[0-9.]+", r["target"]):
                 addr = r["target"]
                 ok = addr not in self.endpoints and addr != self.net.profile.address
-                if r["mode"] != "direct":
+                if ":" in addr:
+                    local6 = getattr(self.net.profile, "address6", None)
+                    ok = addr != local6 and (r["mode"] == "direct" or bool(local6))
+                elif r["mode"] != "direct":
                     ok &= any(ipaddress.IPv4Address(addr) in n for n in self.net.profile.allowed)
                 future = futures.Future()
                 future.set_result({addr: "manual"} if ok else {})
@@ -242,7 +329,30 @@ class Decisions:
                                         time.monotonic() + max(1, expiry - lease_time() - .5))
         self.rows = rows
         self.publish()
+        now = lease_time()
+        for rule, observations in rows:
+            if rule["mode"] == "auto":
+                expiry = resolver.expires(rule["target"])
+                resolver.remember_winner(rule["target"], observations, min(expiry or now + REFRESH, now + REFRESH))
         return True
+
+    def invalidate_network(self):
+        # A new gateway is a new trust context. Do not preserve stale DNS
+        # mappings for the duration of the next (possibly slow) generation.
+        self.abort()
+        literals = {rule["target"] for rule in self.rules
+                    if rule["mode"] == "tunnel" and (
+                        ":" in rule["target"] or re.fullmatch("[0-9.]+", rule["target"]))}
+        self.net.apply(self.net.routes & literals, getattr(self, "exceptions", set()))
+        self.rows.clear()
+        self.extra.clear()
+        self.dynamic.clear()
+        self.dynamic_answers.clear()
+        self.base_routes.clear()
+        self.auto_only = set()
+        self.learned = 0
+        self.items.clear()
+        self.net.next_check = 0
 
     def withdraw_expired(self):
         """A slow manual generation must not extend a previous address lease."""
@@ -250,7 +360,7 @@ class Decisions:
             return
         live = {r["target"]: set(values) for r, values in self.extra
                 if r["expires"] > lease_time()}
-        retained = {h: addrs for h, addrs in self.dynamic.items() if live.get(h) == addrs}
+        retained = {h: addrs for h, addrs in self.dynamic.items() if live.get(h) == self.dynamic_answers.get(h, addrs)}
         if retained != self.dynamic:
             keep = self.base_routes.union(*retained.values())
             self.net.apply(self.net.routes & keep, self.exceptions)
@@ -259,7 +369,7 @@ class Decisions:
     def publish(self):
         now = lease_time()
         self.extra = [(r, ips) for r, ips in self.extra if r["expires"] > now]
-        rows = self.rows + self.extra
+        rows, partial = separate_conflicts(self.rows + self.extra)
         results = verdicts(rows)
         manual, auto, exceptions = set(), set(), set()
         learned = 0
@@ -287,7 +397,12 @@ class Decisions:
             if self.reset and rule["mode"] == "auto":
                 result = "pending"
             items.append({"target": rule["target"], "result": result})
+        for item in items:
+            if item["result"] == "tunnel" and item["target"] in partial:
+                item["partial"] = True
         self.net.apply(manual | auto, exceptions)
+        self.dynamic_answers = {r["target"]: set(values) for r, values in self.extra
+                                if r["target"] in dynamic_routes}
         self.dynamic, self.base_routes = dynamic_routes, base_routes
         self.exceptions, self.auto_only = exceptions, auto - manual
         self.learned, self.items = learned, items

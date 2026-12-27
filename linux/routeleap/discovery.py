@@ -6,7 +6,7 @@ from collections import deque
 from pathlib import Path
 import threading
 from typing import NamedTuple
-from . import engine
+from . import engine, resolver
 from .filters import public_name, protected
 
 CAPACITY = 128
@@ -77,7 +77,8 @@ class Discovery:
         self.last_apply = 0
 
     def _eligible(self, host):
-        return (public_name(host) and not protected(host) and host not in self.names
+        return (public_name(host) and not protected(host) and not engine.resolver.local_name(host)
+                and host not in self.names
                 and not self.filters.blocked(host))
 
     def restore(self, cached):
@@ -98,6 +99,7 @@ class Discovery:
 
     def _drop(self, host):
         if self.records.pop(host, None) is not None:
+            resolver.clear_winner(host)
             self.dirty = True
             self.last_apply = 0
 
@@ -137,7 +139,8 @@ class Discovery:
         covered = self.covered(host)
         if not (covered or self.enabled or cached or host in self.known):
             return
-        if ttl <= 0 or (not cached and not 1 <= len(ips) <= 16):
+        if ttl <= 0 or (not cached and (not ips or len(ips) > 32 or
+                        max(sum(":" in a for a in ips), sum(":" not in a for a in ips)) > 16)):
             self._cancel(host)
             self._drop(host)
             return
@@ -145,6 +148,21 @@ class Discovery:
         expected = frozenset(ips)
         until = now + min(ttl, 300)
         job = self.pending.get(host)
+        old = self.records.get(host)
+        # A and AAAA can complete in different ticks. Retain only the other
+        # family, without extending its DNS lifetime or accepting a stale task.
+        families = {":" in a for a in expected}
+        if len(families) == 1 and getattr(self.decisions.net.profile, "address6", None):
+            if job and job.dns_until > now:
+                previous, expiry = job.expected, job.dns_until
+            elif old and old.expires > now:
+                previous, expiry = old.values, old.dns_until
+            else:
+                previous, expiry = (), now
+            other = {a for a in previous if (":" in a) not in families}
+            if other:
+                expected = expected.union(other)
+                until = min(until, expiry)
         if job:
             if not expected or job.expected == expected:
                 self.pending[host] = job._replace(dns_until=min(job.dns_until, until))
@@ -217,6 +235,7 @@ class Discovery:
                     or (job.expected and set(result) != job.expected)):
                 continue
             self.records[host] = Lease(job.mode, result, min(job.dns_until, now + 60), job.dns_until)
+            resolver.remember_winner(host, result, self.records[host].expires)
             self.dirty = True
         self._warm(now)
         changed = False

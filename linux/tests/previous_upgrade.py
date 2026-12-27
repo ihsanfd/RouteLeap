@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Upgrade an attested public Preview 3 to the attested runner candidate."""
+"""Upgrade an attested public Preview 4 to the attested runner candidate."""
 import hashlib
 import os
 from pathlib import Path
@@ -7,9 +7,9 @@ import subprocess
 import sys
 import tempfile
 
-OLD = "linux-v0.1.0-preview.3"
-NEW = "linux-v0.1.0-preview.4"
-OLD_SHA = "06ef638899101ad6628345307f397ffc8d558a04fe0257e31c1cd342eea65aa1"
+OLD = "linux-v0.1.0-preview.4"
+NEW = "linux-v0.3.6-preview.1"
+OLD_SHA = "afbd1c229379eafa0cf0726c56775587985232e7f793aed6dd34735c47a36dd8"
 
 
 def main():
@@ -53,7 +53,7 @@ if old.CURRENT != sys.argv[1] or old.transaction(
             subprocess.run(["/usr/bin/python3", "-IB", "-c", code, OLD, previous, candidate, NEW],
                            cwd="/", env=u.ENV, check=True, timeout=90)
             u.smoke(NEW)
-            print("PASS: public Preview 3 upgraded to the attested Preview 4 candidate")
+            print("PASS: public Preview 4 upgraded to the attested 0.3.6 preview")
         finally:
             u.run("/usr/bin/dpkg", "--remove", "routeleap", timeout=45)
 

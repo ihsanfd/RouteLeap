@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""One desktop-user snapshot of established IPv4 TLS-port socket ownership.
+"""One desktop-user snapshot of established TLS-port socket ownership.
 
 No packet capture, process arguments, persistent state, elevated worker or IPC.
 A destination is only evidence of a connection, never proof of an HTTP hostname.
@@ -108,31 +108,39 @@ def _destinations(addresses):
     for address in addresses:
         if not isinstance(address, str):
             return {}
-        ip = ipaddress.IPv4Address(address)
+        ip = ipaddress.ip_address(address)
         if (not ip.is_global or ip.is_multicast or ip.is_reserved
-                or address.startswith(("192.0.0.", "192.88.99.")) or address == "195.175.254.2"):
+                or address.startswith(("192.0.0.", "192.88.99.")) or address == "195.175.254.2"
+                or (ip.version == 6 and (ip.scope_id or ip.packed[0] >> 5 != 1
+                                         or ip.sixtofour or ip.teredo))):
             continue
-        key = f"{int.from_bytes(ip.packed, sys.byteorder):08X}:01BB".encode()
-        result[key] = address
+        # /proc/net/tcp6 renders four native-endian 32-bit words.
+        key = "".join(f"{int.from_bytes(ip.packed[i:i+4], sys.byteorder):08X}"
+                      for i in range(0, len(ip.packed), 4))
+        result[(key + ":01BB").encode()] = str(ip)
     return result
 
 
 def _tcp(uid, destinations, deadline):
     found = {}
-    with (_PROC / "net/tcp").open("rb") as source:
-        source.readline(1024)
-        for number, line in enumerate(source):
-            if number >= _MAX_ROWS or time.monotonic() > deadline:
-                raise TimeoutError()
-            fields = line.split()
-            if len(fields) < 10 or fields[3] != b"01" or fields[2] not in destinations:
-                continue
-            if int(fields[7]) != uid:
-                continue
-            inode = int(fields[9])
-            if inode <= 0 or inode in found or len(found) >= _MAX_CONNECTIONS:
-                raise ValueError("ambiguous socket ownership")
-            found[inode] = destinations[fields[2]]
+    remaining = _MAX_ROWS
+    for table, width in (("net/tcp", 13), ("net/tcp6", 37)):
+        if not any(len(key) == width for key in destinations):
+            continue
+        with (_PROC / table).open("rb") as source:
+            source.readline(1024)
+            for line in source:
+                remaining -= 1
+                if remaining < 0 or time.monotonic() > deadline:
+                    raise TimeoutError()
+                fields = line.split()
+                if (len(fields) < 10 or fields[3] != b"01" or len(fields[2]) != width
+                        or fields[2] not in destinations or int(fields[7]) != uid):
+                    continue
+                inode = int(fields[9])
+                if inode <= 0 or inode in found or len(found) >= _MAX_CONNECTIONS:
+                    raise ValueError("ambiguous socket ownership")
+                found[inode] = destinations[fields[2]]
     return found
 
 

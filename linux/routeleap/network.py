@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Own one ephemeral WireGuard link and private IPv4 policy tables."""
+"""Own one ephemeral WireGuard link and isolated IPv4 and optional IPv6 policies."""
 import base64
+from dataclasses import replace
+from pathlib import Path
 import fcntl
 import ipaddress
 import json
@@ -41,6 +43,18 @@ def ip(*args):
     return run(IP, "-4", *args)
 
 
+def ip6(*args):
+    return run(IP, "-6", *args)
+
+
+def _host_ipv6():
+    # Never enable IPv6 for a host that deliberately disabled it.
+    try:
+        return Path("/proc/sys/net/ipv6/conf/default/disable_ipv6").read_text().strip() == "0"
+    except OSError:
+        return False
+
+
 def policy(uid, game):
     ports = ("ipproto", "tcp", "dport", "443") if game else ()
     specs = (("fwmark", hex(DIRECT_MARK), "lookup", "main"),
@@ -74,15 +88,21 @@ class Network:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise NetworkError("Another RouteLeap session is active.") from None
-        rows = json.loads(ip("-N", "-j", "rule", "show"))
+        self._claim_family(ip, self.profile.address)
+        if self.profile.address6:
+            self._claim_family(ip6, self.profile.address6)
+
+    @staticmethod
+    def _claim_family(tool, source):
+        rows = json.loads(tool("-N", "-j", "rule", "show"))
         tables = {SITES, PROBE}
         if any(str(x.get("table")) in tables or x.get("priority") in range(PRIORITY, PRIORITY + 3)
                or x.get("fwmark") in (hex(TUNNEL_MARK), hex(DIRECT_MARK)) for x in rows):
             raise NetworkError("A routing policy already uses RouteLeap priorities or tables.")
-        if any(str(r.get("table")) in tables for r in json.loads(ip("-N", "-j", "route", "show", "table", "all"))):
+        if any(str(r.get("table")) in tables for r in json.loads(tool("-N", "-j", "route", "show", "table", "all"))):
             raise NetworkError("Another application is using a RouteLeap table.")
-        addresses = json.loads(ip("-j", "addr", "show"))
-        if any(a.get("local") == self.profile.address for i in addresses for a in i.get("addr_info", [])):
+        addresses = json.loads(tool("-j", "addr", "show"))
+        if any(a.get("local") == source for i in addresses for a in i.get("addr_info", [])):
             raise NetworkError("Profile address is already assigned on this machine.")
 
     @staticmethod
@@ -97,6 +117,8 @@ class Network:
         if type(game) is not bool or (game and want_apps):
             raise NetworkError("Game mode and whole-app routing cannot run together.")
         self.game = game
+        if self.profile.address6 and not _host_ipv6():
+            self.profile = replace(self.profile, address6=None)
         self._claim()
         cfg = self.profile.config(self.endpoint)
         ip("link", "add", "dev", IFACE, "type", "wireguard")
@@ -105,21 +127,27 @@ class Network:
             raise NetworkError("WireGuard link did not appear.")
         run(WG, "setconf", IFACE, "/dev/stdin", data=cfg.encode())
         ip("address", "add", self.profile.address + "/32", "dev", IFACE)
+        if self.profile.address6:
+            ip6("address", "add", self.profile.address6 + "/128", "dev", IFACE, "nodad")
         alias = "routeleap-" + secrets.token_hex(16)
         ip("link", "set", "dev", IFACE, "mtu", str(self.profile.mtu), "alias", alias, "up")
         # This default is scoped to a dedicated mark. Never replace the host default.
-        ip("route", "add", "table", PROBE, "default", "dev", IFACE, "src", self.profile.address)
-        for row in policy(self.uid, game):
-            ip("rule", "add", *row)
-            self.rules.append(row)
+        for tool, source in ((ip, self.profile.address), (ip6, self.profile.address6)):
+            if not source:
+                continue
+            tool("route", "add", "table", PROBE, "default", "dev", IFACE, "src", source)
+            for row in policy(self.uid, game):
+                tool("rule", "add", *row)
+                self.rules.append((tool, row))
         if want_apps:
             if ipaddress.ip_network("0.0.0.0/0") not in self.profile.allowed:
                 raise NetworkError("App routing requires a peer with AllowedIPs 0.0.0.0/0.")
             wg_port = int(run(WG, "show", IFACE, "listen-port").strip())
-            self.apps = AppRoutes(self.uid, self.endpoint, self.profile.address, wg_port)
+            self.apps = AppRoutes(self.uid, self.endpoint, self.profile.address, wg_port,
+                                  address6=self.profile.address6)
             # Defer activation until the first direct exclusions are known.
         from .guardian import Guardian
-        self.guard = Guardian(self.lock, self.index, alias, self.uid, game)
+        self.guard = Guardian(self.lock, self.index, alias, self.uid, game, bool(self.profile.address6))
 
     def guard_dns(self, table):
         self.guard.track("dns", table)
@@ -129,6 +157,8 @@ class Network:
             raise NetworkError("The WireGuard link changed. Session stopped.")
         if self.endpoints.intersection(wanted):
             raise NetworkError("A selected route conflicts with the WireGuard peer.")
+        if any(":" in addr and not self.profile.address6 for addr in wanted):
+            raise NetworkError("An IPv6 route requires a dual-stack profile and a compatible host.")
         if self.apps:
             exceptions = self.endpoints.union(exceptions)
             if self.app_started:
@@ -139,10 +169,15 @@ class Network:
                 self.guard.track("apps", self.apps.table)
         additions = wanted - self.routes
         for addr in sorted(self.routes - wanted):
-            ip("route", "del", "table", SITES, addr + "/32", "dev", IFACE)
+            tool, mask = (ip6, "/128") if ":" in addr else (ip, "/32")
+            tool("route", "del", "table", SITES, addr + mask, "dev", IFACE)
             self.routes.remove(addr)
         for addr in sorted(wanted - self.routes):
-            ip("route", "add", "table", SITES, addr + "/32", "dev", IFACE, "src", self.profile.address)
+            if ":" in addr:
+                tool, mask, source = ip6, "/128", self.profile.address6
+            else:
+                tool, mask, source = ip, "/32", self.profile.address
+            tool("route", "add", "table", SITES, addr + mask, "dev", IFACE, "src", source)
             self.routes.add(addr)
         # Other higher-priority routing policies may win. Never report a path
         # solely because an entry exists in one table.
@@ -152,7 +187,8 @@ class Network:
             self.next_check = now + 45
         for addr in sorted(validate):
             ports = ("ipproto", "tcp", "dport", "443") if self.game else ()
-            route = json.loads(ip("-j", "route", "get", addr, "uid", str(self.uid), *ports))
+            tool = ip6 if ":" in addr else ip
+            route = json.loads(tool("-j", "route", "get", addr, "uid", str(self.uid), *ports))
             if not route or route[0].get("dev") != IFACE:
                 raise NetworkError("A higher-priority network policy conflicts with a selected route.")
 
@@ -223,8 +259,8 @@ class Network:
         else:
             # A partial startup failed before the watcher could be armed.
             if self.index is not None and self.index == self.link_index():
-                for row in reversed(self.rules):
-                    remove(ip, "rule", "del", *row)
+                for tool, row in reversed(self.rules):
+                    remove(tool, "rule", "del", *row)
                 remove(ip, "link", "del", "dev", IFACE)
         self.rules.clear()
         self.index = None

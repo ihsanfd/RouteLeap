@@ -60,6 +60,27 @@ class TestControls(unittest.TestCase):
         self.assertIn(dict(target="new.org", mode="direct"), w.config["rules"])
         self.assertEqual(w.config["cached"], [])
 
+    def test_pair_display_does_not_merge_policies_or_edits(self):
+        w = self.window
+        base, child = "demo.org", "www.demo.org"
+        rules = [dict(target=base, mode="direct"), dict(target=child, mode="tunnel")]
+        w.save(rules=rules)
+        w.status = dict(state="ready", items=[dict(target=child, result="tunnel")])
+        w.render()
+        self.assertEqual(w.showing, ["demo.org (+ www)"])
+        self.assertEqual(w.route_rows[0]["mode"], "mixed")
+        self.assertIn("1/1", w.dns_state.text())
+        w.route_filter.setCurrentIndex(2)
+        self.assertEqual(w.showing, [base])
+        w.route_filter.setCurrentIndex(0)
+        w.learned_view.selectRow(0)
+        with patch.object(W.QInputDialog, "getItem", return_value=(child, False)):
+            w.learned_remove.click()
+        self.assertEqual(w.config["rules"], rules)
+        with patch.object(W.QInputDialog, "getItem", return_value=(child, True)):
+            w.learned_remove.click()
+        self.assertEqual(w.config["rules"], rules[:1])
+
     def test_change_and_forget_exact_app_in_combined_list(self):
         w = self.window
         w.save(apps=["/one/Game", "/two/Game"])

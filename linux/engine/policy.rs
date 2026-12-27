@@ -7,26 +7,22 @@ mod host;
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 #[derive(Debug)]
 struct Entry<'a> {
     decision: &'static str,
-    addrs: BTreeSet<Ipv4Addr>,
+    addrs: BTreeSet<IpAddr>,
     name: &'a str,
-}
-
-fn valid(ip: Ipv4Addr) -> bool {
-    host::public(IpAddr::V4(ip)) && ip.octets()[..3] != [192, 0, 2]
 }
 
 fn parse(line: &str) -> Option<Entry<'_>> {
     let mut words = line.split_ascii_whitespace();
     let mode = words.next()?;
     let name = words.next()?;
-    let numeric = name.parse::<Ipv4Addr>().ok();
+    let numeric = name.parse::<IpAddr>().ok();
     if let Some(ip) = numeric {
-        if !valid(ip) || mode == "auto" {
+        if !host::public(ip) || ip.to_string() != name || mode == "auto" {
             return None;
         }
     } else if !host::valid_name(name.as_bytes()) || name.bytes().any(|x| x.is_ascii_uppercase()) {
@@ -34,25 +30,31 @@ fn parse(line: &str) -> Option<Entry<'_>> {
     }
     let mut addrs = BTreeSet::new();
     let mut all_via_tunnel = true;
-    let mut all_direct = true;
+    let mut direct_compatible = true;
+    let mut any_direct = false;
+    let mut counts = [0_u8; 2];
     for observation in words {
         let (address, evidence) = observation.split_once('=')?;
-        let ip: Ipv4Addr = address.parse().ok()?;
-        if !valid(ip) || numeric.is_some_and(|literal| literal != ip) ||
-            !addrs.insert(ip) || addrs.len() > 16 {
+        let ip: IpAddr = address.parse().ok()?;
+        let count = &mut counts[ip.is_ipv6() as usize];
+        *count += 1;
+        if !host::public(ip) || ip.to_string() != address ||
+            numeric.is_some_and(|literal| literal != ip) || !addrs.insert(ip) || *count > 16 {
             return None;
         }
-        if !matches!(evidence, "direct" | "verified" | "failed" | "manual") {
+        if !(matches!(evidence, "direct" | "verified" | "failed" | "manual")
+            || (mode == "auto" && evidence == "untested")) {
             return None;
         }
         all_via_tunnel &= evidence == "verified";
-        all_direct &= evidence == "direct";
+        direct_compatible &= matches!(evidence, "direct" | "untested");
+        any_direct |= evidence == "direct";
     }
     let decision = match mode {
         "tunnel" | "direct" | "auto" if addrs.is_empty() => "failed",
         "direct" => "direct",
         "tunnel" => "tunnel",
-        "auto" if all_direct => "direct",
+        "auto" if direct_compatible && any_direct => "direct",
         "auto" if all_via_tunnel => "tunnel",
         "auto" => "failed",
         _ => return None,
@@ -88,7 +90,7 @@ fn decide(text: &str) -> Option<String> {
 
 fn main() {
     let mut text = String::new();
-    if io::stdin().take(262145).read_to_string(&mut text).is_ok() && text.len() <= 262144 {
+    if io::stdin().take(393217).read_to_string(&mut text).is_ok() && text.len() <= 393216 {
         if let Some(result) = decide(&text) {
             print!("{result}");
             return;
@@ -118,6 +120,26 @@ mod tests {
                   "direct a.org\ntunnel a.org", "tunnel 1.1.1.1 2.2.2.2=manual"] {
             assert!(decide(r).is_none(), "{r}");
         }
+    }
+    #[test]
+    fn scoped_ipv6_and_shared_exclusions() {
+        let rules = "tunnel first.net 1.1.1.1=manual 2606:4700:4700::1111=manual\ndirect 2606:4700:4700::1111 2606:4700:4700::1111=manual";
+        assert_eq!(decide(rules).unwrap(), "conflict\ndirect\n");
+        assert_eq!(decide("tunnel 2606:4700:4700::1111 2606:4700:4700::1111=manual").unwrap(), "tunnel\n");
+        for address in ["::1", "fc00::1", "fe80::1", "ff01::1", "::ffff:1.1.1.1",
+                        "2001:db8::1", "2002::1", "3fff::1", "2600:0::1"] {
+            assert!(decide(&format!("tunnel {address}")).is_none(), "{address}");
+        }
+    }
+    #[test]
+    fn early_direct_success_protects_the_remaining_candidates() {
+        assert_eq!(decide("auto site.org 1.1.1.1=direct 2.2.2.2=untested\ntunnel other.org 2.2.2.2=manual").unwrap(),
+                   "direct\nconflict\n");
+        for row in ["auto a.org 1.1.1.1=untested", "auto a.org 1.1.1.1=untested 2.2.2.2=verified",
+                    "auto a.org 1.1.1.1=direct 2.2.2.2=failed"] {
+            assert_eq!(decide(row).unwrap(), "failed\n");
+        }
+        assert!(decide("tunnel a.org 1.1.1.1=untested").is_none());
     }
     #[test]
     fn mixed_is_not_proof() {

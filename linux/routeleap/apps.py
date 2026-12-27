@@ -111,8 +111,49 @@ def _local_networks():
             and item.get("dev") != "rlwg0"}
 
 
+def _local_networks6():
+    records = json.loads(_run(["/usr/sbin/ip", "-j", "-6", "route", "show", "table", "main"]))
+    return {str(ipaddress.IPv6Network(item["dst"])) for item in records
+            if item.get("dst", "default") not in ("default", "::/0")
+            and item.get("dev") != "rlwg0" and not item.get("gateway")
+            and not item.get("via") and not item.get("nexthops")}
+
+
 def _nft(script):
     _run(["/usr/sbin/nft", "-f", "-"], script)
+
+
+def _udp_guard(table, dual_stack):
+    """Keep short-lived executable ownership across port reuse and app updates.
+
+    Only a socket-tagged tunnel request reaches claim_udp. The input hook sees
+    the inverse pre-masquerade tuple after Linux has undone source NAT. Match
+    the *receiving socket* as well. No global conntrack marks or packet bodies.
+    """
+    lines = [f"add counter {table} udp_stale",
+             f"add chain {table} claim_udp",
+             f"add chain {table} check_udp {{ type filter hook input priority -5; policy accept; }}"]
+    for family, ip in (("ipv4", "ip"), ("ipv6", "ip6")):
+        if ip == "ip6" and not dual_stack:
+            continue
+        seen, owners = "used_" + ip, "owner_" + ip
+        types = f"{family}_addr . inet_service . {family}_addr . inet_service"
+        for name, key in ((seen, types), (owners, types + " . mark")):
+            lines.append(f"add set {table} {name} {{ type {key}; flags timeout,dynamic; "
+                         "timeout 30s; size 8192; }")
+        tx = f"{ip} saddr . udp sport . {ip} daddr . udp dport"
+        rx = f"{ip} daddr . udp dport . {ip} saddr . udp sport"
+        proto = (f"meta nfproto {family} " if dual_stack else "") + "meta l4proto udp"
+        outbound = f"add rule {table} claim_udp {proto}"
+        inbound = f'add rule {table} check_udp iifname "rlwg0" {proto}'
+        lines.extend([
+            f"{outbound} {tx} @{seen} {tx} . meta mark != @{owners} drop",
+            f"{outbound} update @{owners} {{ {tx} . meta mark }} update @{seen} {{ {tx} }} return",
+            f"{outbound} drop",
+            f"{inbound} {rx} . socket mark @{owners} return",
+            f"{inbound} {rx} @{seen} counter name udp_stale drop",
+        ])
+    return "\n".join(lines)
 
 
 _METERS = ("tcp_tx", "tcp_rx", "udp_tx", "udp_rx")
@@ -153,20 +194,23 @@ def _meter_counts(table):
 class AppRoutes:
     """The caller owns the corresponding mark rule and WireGuard routing table."""
 
-    def __init__(self, uid: int, endpoint: str, address: str, wg_port: int):
+    def __init__(self, uid: int, endpoint: str, address: str, wg_port: int, address6=None):
         if type(wg_port) is not int or not 1 <= wg_port <= 65535:
             raise ValueError("Invalid WireGuard socket port")
         self.wg_port = wg_port
         self.uid = _uid(uid)
         self.endpoint = str(ipaddress.IPv4Address(endpoint))
         self.address = str(ipaddress.IPv4Address(address))
-        self.table = f"ip rla_{uid}"
+        self.address6 = str(ipaddress.IPv6Address(address6)) if address6 else None
+        if self.address6 and "%" in self.address6:
+            raise ValueError("Scoped IPv6 addresses cannot be tunnel sources")
+        self.table = f"{'inet' if self.address6 else 'ip'} rla_{uid}"
         self._active = False
         self._bypass = None
         self._observation = None
         self._meter_installed = False
         self._report = None
-        self.sockets = SocketIdentity()
+        self.sockets = SocketIdentity(dual_stack=bool(self.address6))
         self._rules = []
         self._policy = {}
         self._tokens = {}
@@ -174,10 +218,22 @@ class AppRoutes:
 
     def _elements(self, ips):
         # Collapse overlaps before sending nft a disjoint interval set.
+        ips = [ipaddress.ip_address(value) for value in ips]
+        if any(getattr(a, "scope_id", None) for a in ips):
+            raise ValueError("Scoped exceptions must not be routed")
         nets = [ipaddress.IPv4Network(value) for value in (*_SPECIAL, *_local_networks())]
         nets.extend(ipaddress.IPv4Network((ipaddress.IPv4Address(ip), 32))
-                    for ip in (self.endpoint, self.address, *ips))
-        return ", ".join(map(str, ipaddress.collapse_addresses(nets)))
+                    for ip in [self.endpoint, self.address] + [a for a in ips if a.version == 4])
+        elements = {"bypass": ", ".join(map(str, ipaddress.collapse_addresses(nets)))}
+        if self.address6:
+            # Global unicast only. Keep on-link prefixes, transition and
+            # documentation ranges, the peer's local address and exceptions out.
+            nets6 = [ipaddress.IPv6Network(value) for value in (
+                "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20",
+                self.address6, *_local_networks6())]
+            nets6.extend(ipaddress.IPv6Network((a, 128)) for a in ips if a.version == 6)
+            elements["bypass6"] = ", ".join(map(str, ipaddress.collapse_addresses(nets6)))
+        return elements
 
     def start(self, exclusions=()):
         if self._active:
@@ -186,15 +242,26 @@ class AppRoutes:
         direct = _check_slice(self.uid, direct=True)
         level = group.count("/") + 1
         elements = self._elements(exclusions)
+        extra = skip = nat = ""
+        if self.address6:
+            extra = (f"add set {self.table} bypass6 {{ type ipv6_addr; flags interval; }}\n"
+                     f"add element {self.table} bypass6 {{ {elements['bypass6']} }}\n")
+            skip = (f"add rule {self.table} select_app ip6 daddr != 2000::/3 return\n"
+                    f"add rule {self.table} select_app ip6 daddr @bypass6 return\n")
+            nat = (f'add rule {self.table} rewrite_source meta mark {_DIRECT} oifname != "rlwg0" '
+                   f'ip6 saddr {self.address6} masquerade\n'
+                   f'add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" '
+                   f'ip6 saddr != {self.address6} masquerade\n')
         # One atomic transaction. 'create' rejects an existing table.
         _nft(f"""create table {self.table}
 add set {self.table} bypass {{ type ipv4_addr; flags interval; }}
-add element {self.table} bypass {{ {elements} }}
-add chain {self.table} watch_app
+add element {self.table} bypass {{ {elements['bypass']} }}
+{extra}add chain {self.table} watch_app
 add chain {self.table} socket_app
+{_udp_guard(self.table, self.address6)}
 add chain {self.table} select_app {{ type route hook output priority mangle; policy accept; }}
 add rule {self.table} select_app ip daddr @bypass return
-add rule {self.table} select_app fib daddr type != unicast return
+{skip}add rule {self.table} select_app fib daddr type != unicast return
 add rule {self.table} select_app meta mark 0 meta skuid {self.uid} socket cgroupv2 level {level} "{direct}" oifname "rlwg0" meta mark set {_DIRECT} return
 add rule {self.table} select_app meta mark 0 meta skuid {self.uid} socket cgroupv2 level {level} "{direct}" return
 add rule {self.table} select_app meta skuid {self.uid} meta mark != 0 jump socket_app
@@ -203,7 +270,7 @@ add rule {self.table} select_app meta mark 0 meta skuid {self.uid} socket cgroup
 add chain {self.table} rewrite_source {{ type nat hook postrouting priority srcnat; policy accept; }}
 add rule {self.table} rewrite_source meta mark {_DIRECT} oifname != "rlwg0" ip saddr {self.address} masquerade
 add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr != {self.address} masquerade
-""")
+{nat}""")
         self._active = True
         self._bypass = elements
 
@@ -212,7 +279,8 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             raise RuntimeError("App routing is inactive")
         elements = self._elements(ips)
         if elements != self._bypass:
-            _nft(f"flush set {self.table} bypass\nadd element {self.table} bypass {{ {elements} }}\n")
+            _nft("".join(f"flush set {self.table} {name}\nadd element {self.table} {name} {{ {value} }}\n"
+                         for name, value in elements.items() if self._bypass[name] != value))
             self._bypass = elements
 
     def _socket_parent(self, parent):
@@ -242,6 +310,7 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
                 if rules[index]["mode"] == "direct":
                     lines.append(select + f'oifname "rlwg0" meta mark set {_DIRECT}')
                 else:
+                    lines.append(select + "meta l4proto udp jump claim_udp")
                     lines.append(select + f"meta mark set {_MARK}")
             try:
                 _nft("\n".join(lines) + "\n")
@@ -355,13 +424,13 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
                                for x in members):
                             continue
                         lines.append(
-                            f'add rule {table} {chain} meta l4proto {proto} ip protocol @rlobs_live '
+                            f'add rule {table} {chain} meta l4proto {proto} meta l4proto @rlobs_live '
                             f'{inner}socket mark {hex(member.mark)} counter name {counter}'
                         )
                         continue
                     level = member.group.count("/") + 1
                     lines.append(
-                        f'add rule {table} {chain} meta l4proto {proto} ip protocol @rlobs_live '
+                        f'add rule {table} {chain} meta l4proto {proto} meta l4proto @rlobs_live '
                         f'{inner}socket cgroupv2 level {level} "{member.group}" counter name {counter}'
                     )
         _nft("\n".join(lines) + "\n")

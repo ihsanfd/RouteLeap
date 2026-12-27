@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .network import IFACE, NetworkError, ip, policy, run
+from .network import IFACE, NetworkError, ip, ip6, policy, run
 
 NFT = '/usr/sbin/nft'
 EMPTY, BUSY, REFUSED, INCOMPLETE = 10, 11, 12, 13
@@ -33,17 +33,17 @@ def _lock(fd):
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _rules():
+def _rules(tool):
     result = {}
-    for row in json.loads(ip('-N', '-j', 'rule', 'show')):
+    for row in json.loads(tool('-N', '-j', 'rule', 'show')):
         result.setdefault(row.get('priority'), []).append(row)
     return result
 
 
-def _handle(name):
-    entries = json.loads(run(NFT, '-j', '-a', 'list', 'table', 'ip', name))['nftables']
+def _handle(name, family):
+    entries = json.loads(run(NFT, '-j', '-a', 'list', 'table', family, name))['nftables']
     found = [row['table'] for row in entries if 'table' in row]
-    if len(found) == 1 and found[0].get('family') == 'ip' and found[0].get('name') == name:
+    if len(found) == 1 and found[0].get('family') == family and found[0].get('name') == name:
         value = found[0].get('handle')
         if type(value) is int and value > 0:
             return value
@@ -65,6 +65,8 @@ def _record(session):
     data = dict(version=1, namespace=_namespace(), lock=[meta.st_dev, meta.st_ino],
                 uid=session.uid, index=session.index, alias=session.alias, game=session.game,
                 rules=list(session.rows.values()), tables=session.tables)
+    if session.dual:
+        data.update(version=2, rules6=list(session.rows6.values()))
     path = _receipt()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.routeleap-')
     try:
@@ -90,60 +92,80 @@ def _read(path):
 
 
 class Session:
-    def _identity(self, lock, index, alias, uid, game):
+    def _identity(self, lock, index, alias, uid, game, dual):
         if (type(index) is not int or index < 1 or type(uid) is not int or
-                not 0 <= uid < 4294967295 or type(game) is not bool or
+                not 0 <= uid < 4294967295 or type(game) is not bool or type(dual) is not bool or
                 not re.fullmatch(r'routeleap-[0-9a-f]{32}', alias)):
             raise ValueError()
         self.lock, self.index, self.alias, self.uid = lock, index, alias, uid
-        self.game = game
+        self.game, self.dual = game, dual
         self.tables = {}
         self.identify()
 
-    def __init__(self, lock, index, alias, uid, game):
-        self._identity(lock, index, alias, uid, game)
-        now = _rules()
-        self.rows = {}
-        for args in policy(uid, game):
+    def __init__(self, lock, index, alias, uid, game, dual=False):
+        self._identity(lock, index, alias, uid, game, dual)
+        self.rows = self._capture(ip)
+        self.rows6 = self._capture(ip6) if dual else {}
+
+    def _capture(self, tool):
+        now = _rules(tool)
+        captured = {}
+        for args in policy(self.uid, self.game):
             rows = now.get(int(args[1]), [])
             if len(rows) != 1:
                 raise NetworkError('Unexpected policy rule ownership.')
             # Keep the kernel representation too. A replacement with additional
             # selectors must not be deleted even if the original args match.
-            self.rows[args] = rows[0]
+            captured[args] = rows[0]
+        return captured
+
+    def _verify(self, tool, previous):
+        now = _rules(tool)
+        verified = {}
+        for args, saved in zip(policy(self.uid, self.game), previous, strict=True):
+            priority = int(args[1])
+            current = now.get(priority, [])
+            if not isinstance(saved, dict) or saved.get('priority') != priority or (current and current != [saved]):
+                raise ValueError()
+            if current:
+                verified[args] = saved
+        return verified
+
+    def _family(self, kind):
+        return 'inet' if self.dual and kind == 'apps' else 'ip'
 
     @classmethod
     def restore(cls, lock, uid, receipt):
         """Preflight the entire saved state before touching a single object."""
         info = os.fstat(lock)
-        if (not isinstance(receipt, dict) or set(receipt) != {
-                'version', 'namespace', 'lock', 'index', 'alias', 'uid', 'game', 'tables', 'rules'}
+        if not isinstance(receipt, dict):
+            raise ValueError()
+        dual = receipt.get('version') == 2
+        expected = {'version', 'namespace', 'lock', 'index', 'alias', 'uid', 'game', 'tables', 'rules'}
+        if dual:
+            expected.add('rules6')
+        if (set(receipt) != expected
                 or any(type(receipt[k]) is not int for k in ('version', 'namespace', 'uid'))
                 or not isinstance(receipt['tables'], dict) or not isinstance(receipt['rules'], list)
-                or receipt['version'] != 1 or receipt['namespace'] != _namespace()
+                or (dual and not isinstance(receipt['rules6'], list))
+                or receipt['version'] not in (1, 2) or receipt['namespace'] != _namespace()
                 or receipt['lock'] != [info.st_dev, info.st_ino] or receipt['uid'] != uid):
             raise ValueError()
         session = cls.__new__(cls)
-        session._identity(lock, receipt['index'], receipt['alias'], uid, receipt['game'])
-        now = _rules()
-        session.rows = {}
-        for args, saved in zip(policy(uid, session.game), receipt['rules'], strict=True):
-            priority = int(args[1])
-            current = now.get(priority, [])
-            if saved.get('priority') != priority or (current and current != [saved]):
+        session._identity(lock, receipt['index'], receipt['alias'], uid, receipt['game'], dual)
+        session.rows = session._verify(ip, receipt['rules'])
+        session.rows6 = session._verify(ip6, receipt['rules6']) if dual else {}
+        for kind, (name, handle) in receipt['tables'].items():
+            family = session._family(kind)
+            table = family + ' ' + name
+            session.validate_name(kind, table)
+            if type(handle) is not int or handle <= 0:
                 raise ValueError()
-            if current:
-                session.rows[args] = saved
-        if receipt['tables']:
-            rows = json.loads(run(NFT, '-j', 'list', 'tables', 'ip'))['nftables']
+            rows = json.loads(run(NFT, '-j', 'list', 'tables', family))['nftables']
             existing = {row['table']['name'] for row in rows if 'table' in row
-                        and row['table']['family'] == 'ip'}
-            for kind, (name, handle) in receipt['tables'].items():
-                session.validate_name(kind, 'ip ' + name)
-                if type(handle) is not int or handle <= 0:
-                    raise ValueError()
-                if name in existing and session.track(kind, 'ip ' + name) != handle:
-                    raise ValueError()
+                        and row['table']['family'] == family}
+            if name in existing and session.track(kind, table) != handle:
+                raise ValueError()
         return session
 
     def identify(self):
@@ -157,7 +179,7 @@ class Session:
     def validate_name(self, kind, table):
         if kind == 'dns' and re.fullmatch(f'ip rldns_{self.uid}_[0-9a-f]{{12}}', table):
             return
-        if kind != 'apps' or table != f'ip rla_{self.uid}':
+        if kind != 'apps' or table != f'{self._family(kind)} rla_{self.uid}':
             raise ValueError()
 
     def track(self, kind, table):
@@ -165,46 +187,50 @@ class Session:
             self.tables.pop(kind, None)
             return None
         self.validate_name(kind, table)
-        name = table[3:]
-        handle = _handle(name)
+        family, name = table.split(' ')
+        handle = _handle(name, family)
         self.tables[kind] = name, handle
         return handle
 
     def cleanup(self, *, manual=False):
         self.identify()
         failed = False
-        for name, handle in self.tables.values():
+        for kind, (name, handle) in self.tables.items():
+            family = self._family(kind)
             try:
-                if _handle(name) != handle:
+                if _handle(name, family) != handle:
                     raise NetworkError('RouteLeap table identity changed.')
                 # Deleting by handle also protects against a same-name race.
-                run(NFT, 'delete', 'table', 'ip', 'handle', str(handle))
+                run(NFT, 'delete', 'table', family, 'handle', str(handle))
             except Exception:
                 if manual:
                     raise
                 failed = True
-        try:
-            now = _rules()
-        except Exception:
-            if manual:
-                raise
-            now = {}
-            failed = True
-        for args, saved in reversed(self.rows.items()):
-            rows = now.get(int(args[1]), [])
-            if not rows:
-                continue
-            if rows != [saved]:
-                if manual:
-                    raise NetworkError('Policy changed during recovery.')
-                failed = True
+        for tool, records in ((ip6, self.rows6), (ip, self.rows)):
+            if not records:
                 continue
             try:
-                ip('rule', 'del', *args)
-            except NetworkError:
+                now = _rules(tool)
+            except Exception:
                 if manual:
                     raise
+                now = {}
                 failed = True
+            for args, saved in reversed(records.items()):
+                rows = now.get(int(args[1]), [])
+                if not rows:
+                    continue
+                if rows != [saved]:
+                    if manual:
+                        raise NetworkError('Policy changed during recovery.')
+                    failed = True
+                    continue
+                try:
+                    tool('rule', 'del', *args)
+                except NetworkError:
+                    if manual:
+                        raise
+                    failed = True
         self.identify()
         # Only link-bound routes disappear. Never flush a policy table.
         ip('link', 'del', 'dev', IFACE)
@@ -257,8 +283,8 @@ def child(lock):
 
 
 class Guardian:
-    def __init__(self, lock, index, alias, uid, game):
-        self.session = Session(lock, index, alias, uid, game)
+    def __init__(self, lock, index, alias, uid, game, dual=False):
+        self.session = Session(lock, index, alias, uid, game, dual)
         # exec discards all parent memory (including the WireGuard key), and a
         # separate session prevents terminal hangup from disabling recovery.
         self.proc = subprocess.Popen(
@@ -267,7 +293,7 @@ class Guardian:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, close_fds=True, pass_fds=(lock,), bufsize=0)
         try:
-            self.send([index, alias, uid, game], b'ready\n')
+            self.send([index, alias, uid, game] + ([True] if dual else []), b'ready\n')
         except Exception:
             self.finish()
             raise NetworkError('Could not arm network recovery.') from None

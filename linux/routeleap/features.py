@@ -42,6 +42,9 @@ class Features:
         self.verified = None
         self.cancel_check()
         # Do not carry decisions or pending DNS answers across networks.
+        self.engine.invalidate_network()
+        if self.dns:
+            self.dns.invalidate()
         saved = list(self.discovery.known)
         scopes = list(self.discovery.scopes)
         rules = self.engine.rules
@@ -78,6 +81,7 @@ class Features:
                 from .dnsproxy import DNSProxy
                 proxy = DNSProxy(self.net.uid)
                 proxy.filters = self.filters
+                proxy.dual_stack = bool(getattr(self.net.profile, "address6", None))
                 proxy.start()
                 self.dns = proxy
                 self.net.guard_dns(proxy.table)
@@ -112,7 +116,7 @@ class Features:
         if self.job:
             self.send("info", message="Wait for the active diagnostic to finish.")
             return
-        if (not public_name(host) or protected(host) or self.filters.blocked(host) or
+        if (not public_name(host) or protected(host) or resolver.local_name(host) or self.filters.blocked(host) or
                 self.discovery.names.get(host) == "direct"):
             self.send("report", host=host if public_name(host) else "", direct="excluded",
                       tunnel="skipped", proof=False, repaired=False)
@@ -175,6 +179,7 @@ class Features:
         return dict(dns=self.dns.status() if self.dns else {}, held=self.discovery.held,
                     app_evidence=(autolearn.evidence(self.engine)
                                   if self.net.app_started and self.discovery.enabled else []),
+                    ipv6_profile=bool(getattr(self.net.profile, "address6", None)),
                     ipv6=self.monitor.has_ipv6 if self.monitor else None,
                     learning=self.discovery.enabled, checking=bool(self.job),
                     verified=self.verified if time.monotonic() < self.expires else None,

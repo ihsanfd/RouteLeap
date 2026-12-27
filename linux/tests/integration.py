@@ -9,7 +9,7 @@ For domain and address conflicts, also isolate the mount namespace:
     sudo unshare --net --mount --propagation private /usr/bin/python3 -I tests/integration.py --domains --apps --auto --desktop
 
 The client namespace must be empty. Its only path out is a veth terminating in
-the peer namespace. The three test IPv4 addresses belong to the peer's loopback.
+the peer namespace. Test destination addresses belong to the peer's loopback.
 Neither namespace has an interface connected to the host or to the internet.
 """
 from contextlib import contextmanager
@@ -35,6 +35,10 @@ CLIENT_IF, SERVER_IF = "rldirect", "rlpeer"
 CLIENT_ADDR, SERVER_ADDR = "192.168.44.1", "192.168.44.2"
 WG_CLIENT, WG_SERVER = "10.77.0.1", "10.77.0.2"
 WG_IF, WG_PEER = "rlwg0", "rlwgpeer"
+WG_CLIENT6, WG_SERVER6 = "fd84:77:88::1", "fd84:77:88::2"
+CLIENT_ADDR6, SERVER_ADDR6 = "fd84:77:99::1", "fd84:77:99::2"
+FIRST6, SECOND6 = "2606:4700:4700::1111", "2606:4700:4700::1112"
+DUAL = "linux-dual.routeleap.net"
 # Public-looking values exercise the ordinary client policy. These exact /32s
 # are created in the peer before any route is configured on the client.
 FIRST, SECOND, CONTROL = "93.184.216.34", "93.184.216.35", "93.184.216.36"
@@ -129,6 +133,7 @@ def private_hosts(enabled, auto=False):
         with fixture.open("x", encoding="ascii") as stream:
             stream.write(f"127.0.0.1 localhost\n{FIRST} {DOMAIN}\n{SECOND} {HEALTHY}\n"
                          f"{CONTROL} {UNLISTED} routeleap.net\n"
+                         f"{FIRST6} {DUAL}\n{FIRST} {DUAL}\n"
                          f"{PEER_ADDRESSES[0]} {PEER_NAME}\n{PEER_ADDRESSES[1]} {PEER_NAME}\n")
         run("mount", "-n", "--bind", str(fixture), "/etc/hosts")
         try:
@@ -216,23 +221,30 @@ def peer():
     ip("addr", "add", SERVER_ADDR + "/30", "dev", SERVER_IF)
     ip("addr", "add", "192.168.45.2/30", "dev", SERVER_IF)
     ip("link", "set", SERVER_IF, "up")
+    ip("-6", "addr", "add", SERVER_ADDR6 + "/64", "dev", SERVER_IF, "nodad")
+    for addr in FIRST6, SECOND6:
+        ip("-6", "addr", "add", addr + "/128", "dev", "lo", "nodad")
     for addr in TARGETS + PEER_ADDRESSES:
         ip("addr", "add", addr + "/32", "dev", "lo")
     secret, pub = keypair()
     ip("link", "add", WG_PEER, "type", "wireguard")
     run("wg", "set", WG_PEER, "listen-port", "51820", "private-key", "/dev/stdin",
-        "peer", instruction["public"], "allowed-ips", WG_CLIENT + "/32",
+        "peer", instruction["public"], "allowed-ips", WG_CLIENT + "/32," + WG_CLIENT6 + "/128",
         data=secret + "\n")
     ip("addr", "add", WG_SERVER + "/30", "dev", WG_PEER)
     ip("link", "set", WG_PEER, "up")
+    ip("-6", "addr", "add", WG_SERVER6 + "/64", "dev", WG_PEER, "nodad")
     selector = selectors.DefaultSelector()
     selector.register(sys.stdin.buffer, selectors.EVENT_READ, "stop")
-    for addr in TARGETS:
+    for addr in (*TARGETS, FIRST6, SECOND6):
         for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
-            listener = socket.socket(socket.AF_INET, kind)
+            listener = socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET, kind)
             listener.bind((addr, PORT))
             if kind == socket.SOCK_DGRAM:
-                listener.setsockopt(socket.IPPROTO_IP, UDP_INFO, 1)
+                if listener.family == socket.AF_INET6:
+                    listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RECVPKTINFO, 1)
+                else:
+                    listener.setsockopt(socket.IPPROTO_IP, UDP_INFO, 1)
             else:
                 listener.listen()
             selector.register(listener, selectors.EVENT_READ, kind)
@@ -244,6 +256,11 @@ def peer():
         encrypted.bind(("1.1.1.1", 443))
         encrypted.listen()
         selector.register(encrypted, selectors.EVENT_READ, "doh")
+        # A distinct private peer alias accepts TCP but never sends TLS bytes.
+        # This one-connection fixture must not occupy the peer event loop.
+        silent = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        silent.bind((PEER_ADDRESSES[0], 443))
+        silent.listen(2)
         for addr in TARGETS:
             udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             udp.bind((addr, 443))
@@ -278,9 +295,13 @@ def peer():
                         pass
                 continue
             if key.data == socket.SOCK_DGRAM:
-                data, control, _, source = listener.recvmsg(1024, socket.CMSG_SPACE(12))
-                index = next(struct.unpack_from("=I", c)[0] for level, opt, c in control
-                             if level == socket.IPPROTO_IP and opt == UDP_INFO)
+                data, control, _, source = listener.recvmsg(1024, socket.CMSG_SPACE(20))
+                if listener.family == socket.AF_INET6:
+                    index = next(struct.unpack_from("=I", c, 16)[0] for level, opt, c in control
+                                 if level == socket.IPPROTO_IPV6 and opt == socket.IPV6_PKTINFO)
+                else:
+                    index = next(struct.unpack_from("=I", c)[0] for level, opt, c in control
+                                 if level == socket.IPPROTO_IP and opt == UDP_INFO)
                 observed = [source[0], socket.if_indextoname(index), data.decode()]
                 listener.sendto(json.dumps(observed).encode(), source)
             else:
@@ -293,7 +314,7 @@ def peer():
 
 def udp_echo(addr, port, source, ingress):
     packet = secrets.token_hex(12) + "\n"
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    with socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.settimeout(5)
         udp.connect((addr, port))
         udp.send(packet.encode())
@@ -430,6 +451,15 @@ def doctor_check(profile):
         send(worker.stdin, {"op": "connect", "profile": profile, "rules": [], "apps": False})
         initial = expect_ready(reader, None, expected={})
         require(not initial["items"] and initial["routes"] == 0, "Doctor baseline has active rules")
+        import threading
+        sys.path.insert(0, "/usr/lib/routeleap")
+        from routeleap import engine, race
+        for first in (FIRST, PEER_ADDRESSES[0]):
+            winner = race.first(HEALTHY, [first, SECOND], ssl.create_default_context(),
+                                engine.DIRECT_MARK, engine.lease_time() + 3,
+                                threading.Event(), engine.lease_time)
+            require(winner == SECOND, "TLS fallback did not choose the trusted alternate")
+        print("PASS: installed TLS scheduler bypasses refused and silent first peers", flush=True)
         verify_tls(SECOND, HEALTHY, CLIENT_ADDR)
         try:
             with socket.create_connection((FIRST, 443), timeout=3):
@@ -969,6 +999,66 @@ def desktop_check(profile):
     paths("desktop cleanup")
 
 
+def dual_stack(profile, domains, apps):
+    """Selected AAAA, /128 literals, application marks and cross-family cleanup."""
+    ip("-6", "addr", "add", CLIENT_ADDR6 + "/64", "dev", CLIENT_IF, "nodad")
+    for addr in FIRST6, SECOND6:
+        ip("-6", "route", "add", addr + "/128", "via", SERVER_ADDR6,
+           "dev", CLIENT_IF, "src", CLIENT_ADDR6)
+
+    def check6(address, tunneled):
+        expected = WG_CLIENT6 if tunneled else CLIENT_ADDR6
+        iface = WG_IF if tunneled else CLIENT_IF
+        require(json.loads(ip("-j", "-6", "route", "get", address))[0]["dev"] == iface,
+                "unexpected IPv6 route")
+        udp_echo(address, PORT, expected, WG_PEER if tunneled else SERVER_IF)
+        token = secrets.token_hex(12) + "\n"
+        with socket.create_connection((address, PORT), timeout=5) as tcp:
+            tcp.sendall(token.encode())
+            require(json.loads(tcp_line(tcp)) == [expected, token], "unexpected IPv6 TCP path")
+
+    def state():
+        return snapshot(), ip("-6", "rule", "show"), ip("-6", "route", "show", "table", "all")
+
+    check6(FIRST6, False)
+    check6(SECOND6, False)
+    before = state()
+    dual = profile.replace(f"{WG_CLIENT}/32", f"{WG_CLIENT}/32, {WG_CLIENT6}/128")
+    dual = dual.replace("0.0.0.0/0", "0.0.0.0/0, ::/0")
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        reader = Events(worker.stdout)
+        send(worker.stdin, {"op": "connect", "apps": False, "profile": dual,
+                            "rules": rules(FIRST6, SECOND6)})
+        expect_ready(reader, None, expected={FIRST6: "tunnel", SECOND6: "direct"})
+        check6(FIRST6, True)
+        check6(SECOND6, False)
+        if apps:
+            path = Path(__file__).resolve().with_name("apps_integration.py")
+            runpy.run_path(str(path))["probe_apps"](
+                endpoint=SERVER_ADDR, address=WG_CLIENT, direct=CLIENT_ADDR, destination=None,
+                port=PORT, destination6=SECOND6, address6=WG_CLIENT6, direct6=CLIENT_ADDR6)
+        if domains:
+            send(worker.stdin, {"op": "update", "rules": rules(DUAL, SECOND6)})
+            ready = expect_ready(reader, None, expected={DUAL: "tunnel", SECOND6: "direct"})
+            require(ready["routes"] == 2, "A and AAAA routes not both present")
+            paths("dual-stack domain", FIRST)
+            check6(FIRST6, True)
+            send(worker.stdin, {"op": "update", "rules": rules(DUAL, FIRST6)})
+            expect_ready(reader, None, expected={DUAL: "conflict", FIRST6: "direct"})
+            check6(FIRST6, False)
+            paths("direct AAAA exclusion protects shared domain")
+        worker.stdin.close()
+        require(worker.wait(timeout=12) == 0, "dual-stack EOF cleanup failed")
+        require(state() == before, "dual-stack cleanup changed network state")
+        check6(FIRST6, False)
+        print("PASS: selected IPv6 TCP/UDP, direct controls and dual-stack cleanup", flush=True)
+    finally:
+        terminate(worker)
+        worker.stdin.close()
+        worker.stdout.close()
+
+
 def main(domains, auto):
     require(Path(HELPER).is_file(), "install the .deb first")
     parent_ns = os.stat("/proc/self/ns/net").st_ino
@@ -1013,6 +1103,7 @@ def main(domains, auto):
             learning_check(profile)
         if "--desktop" in sys.argv:
             desktop_check(profile)
+        dual_stack(profile, domains, "--apps" in sys.argv)
         remote.stdin.close()
         require(remote.wait(timeout=5) == 0, "peer failed")
         print("PASS: installed helper, real WireGuard, policy changes, reset, disconnect and EOF")

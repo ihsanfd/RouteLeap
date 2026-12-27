@@ -39,6 +39,30 @@ def _up(flags):
     return int(flags, 16) & 0x201 == 1
 
 
+def resolver_scope():
+    """Capture only local resolver context in memory, with a bounded read."""
+    servers, suffixes = set(), set()
+    for path in ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"):
+        try:
+            with Path(path).open("rb") as data:
+                raw = data.read(65537)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return (), ("",)
+        if len(raw) > 65536:
+            return (), ("",)
+        for line in raw.decode("ascii", "replace").lower().splitlines():
+            fields = line.partition("#")[0].partition(";")[0].split()
+            if len(fields) < 2:
+                continue
+            if fields[0] == "nameserver":
+                servers.add(fields[1])
+            if fields[0] in ("search", "domain"):
+                suffixes.update(v.rstrip(".") for v in fields[1:] if v != ".")
+    return tuple(sorted(servers)), tuple(sorted(suffixes))
+
+
 def _snapshot():
     v4 = _best([
         (int(r[6]), r[0], r[2]) for r in _rows("route")
@@ -55,7 +79,7 @@ def _snapshot():
     global_v6 = [(r[5], r[0], int(r[4], 16)) for r in _rows("if_inet6")
                  if len(r) == 6 and r[5] in devices and r[3] == "00" and not int(r[4], 16) & 0x48]
     stable = tuple(sorted((dev, addr) for dev, addr, flags in global_v6 if not flags & 1))
-    return tuple((dev, via, _address(dev)) for dev, via in v4), v6, stable, bool(global_v6)
+    return tuple((dev, via, _address(dev)) for dev, via in v4), v6, stable, resolver_scope(), bool(global_v6)
 
 
 def _sample():

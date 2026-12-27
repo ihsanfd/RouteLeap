@@ -60,6 +60,20 @@ class AssociationTests(unittest.TestCase):
             self.table.write_text("header\n" + row)
             self.assertEqual(assoc.snapshot({"1.2.3.4", "127.0.0.1"}), [])
 
+    def test_dual_stack_ownership_and_bounded_scan(self):
+        ip = "2606:4700:4700::1112"
+        key = "00470626000000470000000012110000"
+        table6 = self.table.with_name("tcp6")
+        table6.write_text("header\n" + self.row(key, 101))
+        self.table.write_text("header\n" + self.row())
+        self.assertEqual(assoc.snapshot([ip, "1.2.3.4"]),
+                         [(str(self.app), "1.2.3.4"), (str(self.app), ip)])
+        self.assertEqual(assoc.snapshot([ip + "%test", "::ffff:1.2.3.4", "fc00::1"]), [])
+        with patch.object(assoc, "_MAX_ROWS", 1):
+            self.assertEqual(assoc.snapshot([ip, "1.2.3.4"]), [])
+        table6.write_text("header\n" + self.row(key, 100))
+        self.assertEqual(assoc.snapshot([ip, "1.2.3.4"]), [])
+
     def test_interpreters_browsers_tools_and_scripts(self):
         for name in ("bash", "curl", "Firefox", "chrome", "brave-browser", "python3.11",
                      "nodejs", "systemd", "ssh", "electron", "wine64", "ld-linux.so", "steamwebhelper"):

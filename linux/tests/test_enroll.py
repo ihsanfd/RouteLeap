@@ -146,6 +146,17 @@ class TestEnrollment(unittest.TestCase):
         failed.close.assert_called_once()
         self.connect.assert_called_once()
 
+    def test_dual_stack_profile_from_provider(self):
+        item = config()
+        addresses = item["config"]["interface"]["addresses"]
+        addresses["v6"] = "2606:4700::1234/128"
+        self.connect.return_value = reply(item)
+        self.assertEqual(parse_profile(enroll.register(accepted=True)).address6, "2606:4700::1234")
+        for invalid in ("::1", "fe80::1%eth0", "2001:db8::1", "2606:4700::1/64", "2606::1\nDNS=8.8.8.8"):
+            addresses["v6"] = invalid
+            self.connect.return_value = reply(item)
+            self.reject()
+
     def test_bad_shape_bad_keys_body_and_private_endpoint(self):
         duplicate = b'{"enabled":false,' + json.dumps(config()).encode()[1:]
         oversized = json.dumps(config()).encode() + b" " * 65536

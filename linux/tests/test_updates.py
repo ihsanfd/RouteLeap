@@ -17,12 +17,12 @@ def check(*rows):
 
 class ReleaseTest(unittest.TestCase):
     def test_numeric_order_and_platform(self):
-        self.assertEqual(check(release('v1.0.0'), release('linux-v0.1.0-preview.2'),
-                               release('linux-v0.1.0-preview.10'), release('linux-v9.9.9', draft=True)),
-                         'linux-v0.1.0-preview.10')
-        self.assertEqual(check(release('linux-v0.1.0-preview.9'), release('linux-v0.1.0')),
-                         'linux-v0.1.0')
-        self.assertIsNone(check(release(updates.CURRENT), release('linux-v0.0.9')))
+        self.assertEqual(check(release('v1.0.0'), release('linux-v0.3.6-preview.2'),
+                               release('linux-v0.3.6-preview.10'), release('linux-v9.9.9', draft=True)),
+                         'linux-v0.3.6-preview.10')
+        self.assertEqual(check(release('linux-v0.3.6-preview.9'), release('linux-v0.3.6')),
+                         'linux-v0.3.6')
+        self.assertIsNone(check(release(updates.CURRENT), release('linux-v0.1.0-preview.4'), release('v0.3.6')))
 
     def test_no_linux_release_is_not_up_to_date(self):
         for blob in (b'[]', b'{}', b'{', b'null', b' ' * (updates.MAX_BYTES + 1)):
@@ -30,7 +30,7 @@ class ReleaseTest(unittest.TestCase):
                 updates.newer(blob)
         with self.assertRaises(ValueError):
             check(release('v1.1.0'), release('linux-v1.0.0-preview.1', prerelease=False),
-                  release('linux-v0.1.0', html_url='https://other.example/'))
+                  release('linux-v0.3.6', html_url='https://other.example/'))
 
     def test_constructs_only_canonical_release_links(self):
         for tag in ('linux-v1.0.0/../../file', 'linux-v1.2.3%20', 'linux-v01.0.0',

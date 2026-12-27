@@ -33,6 +33,7 @@ _lock = threading.Lock()
 _cache = OrderedDict()
 _pending = {}
 _evidence = OrderedDict()
+_winners = OrderedDict()
 _retries = deque()
 # src/automatic.rs::known_block_page. Never reinterpret private DNS or ad sinkholes.
 BLOCK_PAGE = "195.175.254.2"
@@ -47,6 +48,7 @@ class _Policy(NamedTuple):
     recover: bool = False
     prefer_ipv4: bool = False
     filters: object = None
+    local_suffixes: tuple = ()
 
 
 _policy = _Policy()
@@ -72,11 +74,14 @@ def configure(enabled, rules, scopes, *, recover=False, prefer_ipv4=False, filte
         if scopes:
             from .discovery import valid_scopes
             children = valid_scopes(scopes, rules) & exact
+    from .monitor import resolver_scope
+    suffixes = resolver_scope()[1]
     with _lock:
         _policy = _Policy(frozenset(exact), frozenset(direct), frozenset(children),
-                          frozenset(known), enabled, recover, prefer_ipv4, filters)
+                          frozenset(known), enabled, recover, prefer_ipv4, filters, suffixes)
         _cache.clear()
         _evidence.clear()
+        _winners.clear()
         _retries.clear()
         for wait in _pending.values():
             wait.set()
@@ -87,6 +92,7 @@ def forget(host):
     global _policy
     with _lock:
         _cache.pop(host, None)
+        _winners.pop(host, None)
         _evidence.pop(host, None)
         if host in _policy.known:
             _policy = _policy._replace(known=_policy.known - {host})
@@ -95,8 +101,52 @@ def forget(host):
             _pending.clear()
 
 
+def remember_winner(host, values, until):
+    """Only the accepted generation can publish a validated direct TLS peer."""
+    winners = [a for a, state in values.items() if state == "direct"]
+    with _lock:
+        _winners.pop(host, None)
+        if (len(winners) != 1 or not all(v in ("direct", "untested") for v in values.values())
+                or until <= _now() or host in _policy.direct):
+            return
+        winner = winners[0]
+        # A and AAAA answers are delivered independently. Preference is local
+        # to the exact RRset that contains the winner, never cross-family.
+        addresses = frozenset(a for a in values if (":" in a) == (":" in winner))
+        if len(addresses) > 1:
+            _winners[host] = (winner, addresses, min(until, _now() + 60))
+            if len(_winners) > 192:
+                _winners.popitem(last=False)
+
+
+def preferred(host, addresses):
+    with _lock:
+        row = _winners.get(host)
+        if row is None:
+            return None
+        winner, expected, until = row
+        if addresses and (":" in winner) != (":" in addresses[0]):
+            return None
+        if until <= _now() or frozenset(addresses) != expected:
+            del _winners[host]
+            return None
+        return winner
+
+
+def clear_winner(host):
+    with _lock:
+        _winners.pop(host, None)
+
+
+def local_name(host, policy=None):
+    policy = policy or _policy
+    return (host == "wpad" or host.startswith("wpad.") or
+            any(not suffix or host == suffix or host.endswith("." + suffix)
+                for suffix in policy.local_suffixes))
+
+
 def _selected(host, policy):
-    if not public_name(host) or protected(host):
+    if not public_name(host) or protected(host) or local_name(host, policy):
         return False
     if policy.filters and policy.filters.blocked(host):
         return False

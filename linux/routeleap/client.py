@@ -139,7 +139,15 @@ class Session:
         self._enqueue(dict(op="stop_observation"))
         self.observed = None
 
-    def disconnect(self):
+    def disconnect(self, graceful=False):
+        if (graceful and self.approved and not self.closing and not self.outgoing
+                and self.child and not self.child.stdin.closed):
+            # A complete request fits in PIPE_BUF. Never block the UI on a
+            # busy helper or splice this command into a pending request.
+            try:
+                os.write(self.child.stdin.fileno(), b'{"op":"disconnect"}\n')
+            except OSError:
+                pass
         self.closing = True
         self.outgoing = b""
         if self.child and not self.child.stdin.closed:

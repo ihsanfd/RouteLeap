@@ -26,6 +26,7 @@ def entries(panel):
                 t("Learned", "Öğrenilen") if name not in manual else t("Site", "Site"))
         verdict = record.get('result')
         yield row(("site", name), name, mode, kind, verdict == "tunnel",
+                  t("Partial", "Kısmi") if record.get("partial") else
                   panel.name(verdict) if verdict else None, name not in manual)
 
     states = {(i["path"], i["match"], i["mode"]):i for i in s.get('applications', []) if 'path' in i}
@@ -53,14 +54,57 @@ def entries(panel):
                   bool(state.get('count')), names.get(state.get('state')), readonly=True)
 
 
+def grouped(rows, t):
+    """Pair base + www for display only. Keep each action bound to one identity."""
+    sites = {r["title"]: r for r in rows if r["key"][0] == "site"}
+    pairs = {base: (r, sites["www." + base]) for base, r in sites.items()
+             if "." in base and not base.startswith("www.") and "www." + base in sites}
+    for r in rows:
+        name = r["title"]
+        if r["key"][0] != "site":
+            yield r
+        elif name in pairs:
+            pair = pairs[name]
+            other = pair[1]
+            active = any(i["active"] for i in pair)
+            yield dict(r, title=name + " (+ www)", pair=pair, active=active,
+                       source=r["source"] if r["source"] == other["source"] else t("Two sources", "İki kaynak"),
+                       mode=r["mode"] if r["mode"] == other["mode"] else "mixed",
+                       result=r["result"] if r["result"] == other["result"] else t("Mixed", "Farklı"))
+        elif not (name.startswith("www.") and name[4:] in pairs):
+            yield r
+
+
+def action_target(panel):
+    from PyQt5.QtWidgets import QInputDialog
+    current = selected(panel)
+    if not current or "pair" not in current:
+        return current
+    names = [r["title"] for r in current["pair"]]
+    name, accepted = QInputDialog.getItem(
+        panel, panel.t("Choose a site", "Siteyi seçin"),
+        panel.t("Apply only to", "Yalnızca bu adres için uygula"), names, 0, False)
+    if not accepted or name not in names or panel.status["state"] not in ("offline", "ready"):
+        return None
+    # A status refresh during the dialog may replace the underlying row.
+    now = selected(panel)
+    if not now or now.get("pair") != current["pair"]:
+        return None
+    return current["pair"][names.index(name)]
+
+
 def refresh(panel):
     t, table = panel.t, panel.learned_view
     previous = selected(panel)
     query = panel.learned_search.text().strip().casefold()
     page = panel.route_filter.currentIndex()
-    rows = [r for r in entries(panel) if query in r['title'].casefold() and (
+    raw = list(entries(panel))
+    all_rows = list(grouped(raw, t))
+    active = sum(row["active"] for row in all_rows)
+    matching = [r for r in raw if query in r['title'].casefold() and (
         page == 0 or page == 1 and r['active'] or page == 2 and r['mode'] == "direct"
         or page == 3 and r['learned'])]
+    rows = list(grouped(matching, t))
     panel.route_rows = rows
     panel.showing = [r['title'] for r in rows]
     table.setRowCount(len(rows))
@@ -79,8 +123,10 @@ def refresh(panel):
     else:
         table.selectRow(keep)
     dns = panel.status.get('dns', {})
-    panel.dns_state.setText(t("Blocked", "Engellenen") + f"  {dns.get('blocked',0)} / {dns.get('seen',0)}"
-                            if dns else t("DNS observer off", "DNS izleme kapalı"))
+    panel.dns_state.setText(t("Active", "Etkin") + f" {active}/{len(all_rows)}" +
+                            ("  ·  " + t("Blocked", "Engellenen") + f" {dns.get('blocked',0)}" if dns else ""))
+    panel.dns_state.setToolTip(t("DNS requests", "DNS sorguları") + f" {dns.get('seen', 0)}"
+                               if dns else t("DNS observer off", "DNS izleme kapalı"))
     panel.enable_learned()
 
 

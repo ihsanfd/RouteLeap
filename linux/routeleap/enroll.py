@@ -132,8 +132,16 @@ def register(*, accepted=False):
         _key(key)
         if key in (public, private):
             raise ValueError()
-        text = (f"[Interface]\nPrivateKey={private}\nAddress={address}/32\nMTU=1280\n"
-                f"[Peer]\nPublicKey={key}\nAllowedIPs=0.0.0.0/0\n"
+        extra_address = extra_route = ""
+        v6 = cfg["interface"]["addresses"].get("v6")
+        if v6:
+            from .ipv6 import public as public6
+            if not isinstance(v6, str) or not public6(v6.removesuffix("/128")):
+                raise ValueError()
+            extra_address = f", {ipaddress.IPv6Address(v6.removesuffix('/128'))}/128"
+            extra_route = ", ::/0"
+        text = (f"[Interface]\nPrivateKey={private}\nAddress={address}/32{extra_address}\nMTU=1280\n"
+                f"[Peer]\nPublicKey={key}\nAllowedIPs=0.0.0.0/0{extra_route}\n"
                 f"Endpoint={_endpoint(peer['endpoint'])}\nPersistentKeepalive=25\n")
         parse_profile(text)
         return text
