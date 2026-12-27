@@ -23,7 +23,7 @@ if opts.check_profile:
         read_profile(opts.check_profile)
     except (OSError, ValueError) as err:
         parser.error(str(err) if isinstance(err, ValueError) else "Cannot open profile.")
-    print("Single-peer IPv4 configuration parsed. No connection was attempted.")
+    print("Single-peer WireGuard configuration parsed. No connection was attempted.")
 else:
     if not os.getuid() or not os.geteuid():
         parser.error("Start RouteLeap as your desktop user.")

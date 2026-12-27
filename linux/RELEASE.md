@@ -1,43 +1,27 @@
-## RouteLeap for Linux · Preview 4
+## RouteLeap Linux 0.3.6 Preview 1
 
-[Download the .deb](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.4/routeleap_0.1.0-preview.4_amd64.deb) · [Setup and recovery](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.1.0-preview.4/linux/README.md) · [Windows comparison](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.1.0-preview.4/linux/docs/parity.md)
+[Download for Ubuntu Desktop 24.04 x64](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.3.6-preview.1/routeleap_0.3.6-preview.1_amd64.deb) · [Setup and recovery](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.3.6-preview.1/linux/README.md) · [Windows 0.3.6 comparison](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.3.6-preview.1/linux/docs/parity.md)
 
-**Ubuntu Desktop 24.04 x86-64**. This preview leaves Windows 0.3.0 as the stable release.
+- Choose IPv6 sites and applications on compatible dual-stack profiles. WireGuard still needs an IPv4 peer endpoint and an IPv4 profile address.
+- Try another address if the first TLS handshake stalls. Revalidate learned destinations when the network changes.
+- Keep rules for a site and its www name independent. A shared IP conflict can leave a verified alternative available.
+- Check tagged UDP returns when a different application reuses a port. Allow a short grace period for return traffic on normal disconnect. Emergency stop remains immediate.
 
-- Opt into application learning. RouteLeap looks for two learned destinations on separate addresses observed within 20 seconds while both routes remain active. A learned application can send its other new connections through the tunnel too. Review learned paths in **Routes**. Clearing learned data preserves manual choices.
-- Route individual applications sharing a systemd group, including their first new TCP or UDP connection. The optional socket matcher uses kernel BTF and libbpf. Dedicated groups and the built-in launcher remain available on fallback.
-- Import a WireGuard profile from **First connection**. If the initial handshake fails, RouteLeap can try up to three other public IPv4 addresses for the same hostname and peer.
-- Choose failed DNS retries through Cloudflare or prefer IPv4 for eligible selected sites. Both options start off.
-- Check public responses from Discord Gateway or the Roblox home page in **Connection Doctor**. No credentials are sent. A public response cannot confirm sign-in, voice, streaming or a game session.
-- Request disconnection from the desktop launcher or assign a shortcut to `routeleap --emergency-stop`. Supported Wayland desktops can also offer a session shortcut.
+### Install or upgrade
 
-### Install or update
-
-Disconnect and quit RouteLeap before installing manually. From the download directory run
+Disconnect and quit before installing manually. Run these commands from your download folder.
 
 ```sh
-sudo apt install ./routeleap_0.1.0-preview.4_amd64.deb
+sudo apt install ./routeleap_0.3.6-preview.1_amd64.deb
 routeleap
 ```
 
-Use a regular desktop account, a Polkit agent and an unlocked Secret Service keyring. Preview 3 can also check for this update in the panel with preview releases enabled. In-app installation requires approval, a current GitHub CLI and verified build attestations. The source archive, checksums, screenshots and provenance bundle are attached.
+Run the panel as a regular user. A graphical Polkit agent and an unlocked Secret Service keyring are recommended. Updates from 0.1.0 Preview 4 use the Linux channel. The attached GitHub provenance bundle belongs to the Debian package. The SHA256SUMS file on this page covers the Linux assets.
 
-### Test coverage
+### Türkçe
 
-The Ubuntu VM exercises kernel WireGuard, initial peer failure, shared-group selection, DNS, X11, Wayland rendering, emergency stop, recovery on process exit, the public Preview 3 upgrade transaction and rollback after a deliberately broken update. UDP timing uses an isolated local peer. Debian 13 receives a separate package and startup test only. The virtual desktop does not test interactive Polkit approval or a specific desktop's shortcut permission dialog.
+Ubuntu 24.04 x64 için hazırlanan bu ön sürümde uyumlu profillerle seçici IPv6, yanıt vermeyen adreslere alternatif deneme, ağ değişiminde yeniden doğrulama ve geciken UDP paketleri için uygulama denetimi var. Elle güncellemeden önce bağlantıyı kesin ve uygulamadan çıkın. Yukarıdaki komutları indirme klasöründe çalıştırın. Önceki sürümü kaldırmanız gerekmez.
 
-Only IPv4 is routed. Applications with independent DNS, sandboxing, shared interpreters or existing sockets can take another path. DNS features require the local systemd-resolved IPv4 stub. No kill switch. WARP registration is experimental and requires your acceptance of the provider's terms. Live registration, personal accounts, gameplay and real-world latency remain unverified.
+### Limits
 
-![RouteLeap Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.4/RouteLeap-Linux-en.png)
-
-## Türkçe
-
-**Ubuntu 24.04 x64 için dördüncü Linux ön sürümü.** Elle güncelleme yapacaksanız bağlantıyı kesip uygulamadan çıkın. Yukarıdaki komutları indirme klasöründe çalıştırın. Preview 3 kullanıyorsanız ön sürümler açıkken panelden de güncelleme isteyebilirsiniz.
-
-Uygulama öğrenme artık ayrı bir onayla açılabiliyor. Aynı uygulamanın iki ayrı öğrenilmiş hedefe en fazla 20 saniye arayla gözlenen bağlantıları aranıyor. Bu işlem yalnızca kendi kullanıcınızın bağlantılarına bakıyor. Yeni kural uygulamanın diğer bağlantılarını da tünele gönderebilir. **Yollar** sekmesinde sonucu inceleyebilir veya kuralı kaldırabilirsiniz.
-
-Aynı işlem grubunda çalışan uygulamalar desteklenen çekirdeklerde ayrı yönlendirilebiliyor. İlk bağlantı ekranı yenilendi. İlk el sıkışması başarısız olursa aynı sunucunun diğer adresleri denenebiliyor. DNS kurtarma ve seçili sitelerde IPv4 tercihi isteğe bağlı. **Bağlantı Doktoru** üzerinden Discord Gateway veya Roblox ana sayfası kontrol edilebiliyor. **Acil durdur** seçeneğine masaüstü menüsünden de ulaşabilirsiniz.
-
-Gerçek WireGuard trafiği yalıtılmış Ubuntu ortamında sınandı. İnternet gerektirmeyen kurtarma için gerekirse **Bağlantı Doktoru → Oturumu temizle** yolunu izleyin. WARP kaydı için sağlayıcının koşullarını kabul etmeniz gerekir. Gerçek hesapla giriş, sesli görüşme, ekran paylaşımı, oyun ve internet üzerindeki ping doğrulanmadı. IPv6 tünele alınmaz.
-
-![Türkçe Linux paneli](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.1.0-preview.4/RouteLeap-Linux-tr.png)
+The Linux build remains a preview. Some sites need a second visit. App matching depends on the kernel and the desktop. Shared destinations can conflict. No kill switch is provided. The checks do not establish live WARP registration, service sign-in, voice quality, game performance or long-session reliability. Windows and Linux have separate installation and update mechanisms.

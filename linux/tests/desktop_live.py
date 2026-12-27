@@ -179,7 +179,7 @@ def controls(use_tray):
         click(panel.lang)
         wait(lambda: panel.tabs.tabText(0) == 'Siteler', 'language change')
         require(panel.rules.item(0, 1).text() == 'Doğrudan' and panel.entry.accessibleName() ==
-                'Alan adı veya genel IPv4 adresi', 'Turkish accessible names or existing rows missing')
+                'Alan adı veya genel IP adresi', 'Turkish accessible names or existing rows missing')
         require(capture(panel) != english, 'Translation did not repaint')
         click(panel.game, C.QPoint(8, panel.game.height() // 2))
         wait(lambda: panel.config['game'] and not panel.app_mode.isEnabled(), 'Game mode')
