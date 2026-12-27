@@ -1,20 +1,66 @@
-name: Check public RouteLeap release for Linux
+name: Verify published Linux package against Windows 0.3.0
 on:
   push:
     branches: [linux/preview-0.1.0]
-    paths: ['.github/workflows/linux-preview.yml']
+    paths: ['linux/**', '.github/workflows/linux-preview.yml']
 permissions:
   contents: read
 jobs:
-  check:
-    if: github.repository == 'ihsanfd/RouteLeap' && github.event.before == 'a5f2a53c855bf9836adafe279b57c4dc846fb508'
+  verify:
+    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '4c50eead98edbb2475856751a91b249d2cefed21'
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 12
     steps:
-      - name: Read public release, tags and branch tips without modifying releases
+      - name: Get the exact public source revision
+        run: |
+          set -eu
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Ubuntu desktop and network prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pyqt5 desktop-file-utils wireguard-tools nftables pkexec python3-cryptography python3-dnspython libsecret-tools dbus-x11 gnome-keyring xvfb xauth xdotool openbox fonts-dejavu-core clang-18 libbpf-dev linux-libc-dev gcc libc6-dev qtwayland5 weston python3-gi gir1.2-glib-2.0
+          if apt-cache show trayer >/dev/null 2>&1; then sudo apt-get install -y --no-install-recommends trayer; fi
+          rustc --version
+      - name: Check public sources and actual release bytes
         run: |
           set -euo pipefail
-          repo="https://api.github.com/repos/$GITHUB_REPOSITORY"
-          curl -fsSL "$repo/releases/latest" | jq -c '{tag_name,immutable,id,published_at,assets:[.assets[].name]}' | sed 's/^/LIVE_RELEASE /'
-          curl -fsSL "$repo/releases?per_page=20" | jq -c '[.[]|{id,tag_name,published_at}]' | sed 's/^/LIVE_TAGS /'
-          git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" 'refs/heads/main' 'refs/tags/v*' | sed 's/^/LIVE_REF /'
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/linux-v0.1.0-preview.4"
+          test "$(git rev-parse FETCH_HEAD)" = f28d3ce9f931bce6ec5d4a1a32bd5f1292b561f0
+          git diff --exit-code FETCH_HEAD HEAD -- linux src/client_hello.rs src/public-suffixes.txt
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/v0.3.0"
+          test "$(git rev-parse FETCH_HEAD)" = 87c3886a0ad009a29398769d4cf1abbca54ab821
+          git diff --exit-code FETCH_HEAD HEAD -- src/client_hello.rs src/public-suffixes.txt
+          mkdir -p original
+          cd original
+          for file in RouteLeap-linux-0.1.0-preview.4.tar.gz RouteLeap-Linux-en.png RouteLeap-Linux-tr.png routeleap.deb.sigstore.json routeleap_0.1.0-preview.4_amd64.deb SHA256SUMS; do
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 60 -o "$file" "https://github.com/$GITHUB_REPOSITORY/releases/download/linux-v0.1.0-preview.4/$file"
+          done
+          sha256sum --check - <<'CHECKSUMS'
+          223ac987437e16b777cf303a01e7d915840a4fe3cb8c9deab0a06f36067e8088  RouteLeap-linux-0.1.0-preview.4.tar.gz
+          d7465ca067284a75469cb3caf8b22777c832da447ff3ddb21816f49a5f3a8e53  RouteLeap-Linux-en.png
+          f3968b38102e52c52847c8c278e75a6ef400fde1cfdbd7ff69e998c126703644  RouteLeap-Linux-tr.png
+          502816699447066bba3d7033f6d2d4770b3fec708c144e0c39acfc3397418ca3  routeleap.deb.sigstore.json
+          afbd1c229379eafa0cf0726c56775587985232e7f793aed6dd34735c47a36dd8  routeleap_0.1.0-preview.4_amd64.deb
+          8eca15fe8e5ac3f4f677e0f6a08d8f1ef42d633ea22b377328ad27a542775bdb  SHA256SUMS
+          CHECKSUMS
+          sha256sum --check SHA256SUMS
+          cd ..
+          cd linux
+          mkdir dist
+          cp ../original/*.deb ../original/routeleap.deb.sigstore.json dist/
+          (cd dist && sha256sum *.deb > SHA256SUMS)
+          bash tests/upgrade_integration.sh --verify dist/*.deb dist/routeleap.deb.sigstore.json
+      - name: Test installed public package, isolated WireGuard and desktop
+        run: |
+          set -euo pipefail
+          cd linux
+          test "$(grep -xc 'sh packaging/build.sh' tests/check.sh)" = 1
+          sed '/^sh packaging\/build.sh$/d' tests/check.sh > tests/from-public.sh
+          bash tests/from-public.sh
+      - name: Exercise Preview 3 upgrade to the public Preview 4 package
+        run: sudo /usr/bin/python3 -IB linux/tests/previous_upgrade.py --ubuntu-vm
+      - name: Check installed public package on Debian 13
+        run: bash linux/tests/debian_smoke.sh
