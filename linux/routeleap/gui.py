@@ -14,6 +14,7 @@ from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 from . import vault, preferences, profiles_ui, __version__
 
 from .controls import Controls
+from .intent import Reconnect
 from . import updates, update_ui, autolearn
 
 _VERSION_LABEL = 'Linux ' + __version__.replace('-preview.', ' Preview ')
@@ -22,6 +23,9 @@ MAX_RULES = 64
 NAMES = {
     'offline': ('Disconnected', 'Bağlantı yok'),
     'connecting': ('Connecting…', 'Bağlanıyor…'),
+    'waiting': ('Waiting for network', 'Ağ bekleniyor'),
+    'retrying': ('Reconnecting', 'Yeniden bağlanıyor'),
+    'attention': ('Action required', 'İşlem gerekiyor'),
     'ready': ('Interface ready', 'Arayüz hazır'),
     'disconnecting': ('Disconnecting…', 'Bağlantı kesiliyor…'),
     'tunnel': ('Tunnel', 'Tünel'),
@@ -275,7 +279,7 @@ def table(n):
     return t
 
 
-class Panel(Controls, W.QWidget):
+class Panel(Reconnect, Controls, W.QWidget):
     def __init__(self, session, path=None, enable_tray=True):
         super().__init__()
         self.session, self.path = session, path or config_file()
@@ -287,6 +291,7 @@ class Panel(Controls, W.QWidget):
             self.config = dict(**preferences.defaults(), _vault=None, profile='', rules=[], apps=[], app_mode=False, game=False,
                                language='tr' if C.QLocale.system().name().startswith('tr') else 'en')
         self.status = {'state': 'offline'}
+        self.setup_intent()
         self.app_learner = autolearn.Learner(self)
         self.cache_timer = C.QTimer(self)
         self.cache_timer.setSingleShot(True)
@@ -326,7 +331,8 @@ class Panel(Controls, W.QWidget):
         self.profile.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
         self.connect_button = button(self.toggle, 'connect')
         self.connect_button.setMinimumWidth(160)
-        row(area, self.state, None, self.connect_button)
+        self.try_button = button(self.try_now, 'choose')
+        row(area, self.state, None, self.try_button, self.connect_button)
         self.manage_profiles = button(lambda: profiles_ui.manage(self), 'choose')
         row(area, self.choose, (self.profile, 1), self.manage_profiles)
         self.metrics = []
@@ -390,9 +396,14 @@ class Panel(Controls, W.QWidget):
         self.observation = label()
         self.observation.setWordWrap(True)
         diagnostics.addWidget(self.observation)
+        self.report_line = label()
+        self.report_line.setWordWrap(True)
+        diagnostics.addWidget(self.report_line)
         self.history = W.QPlainTextEdit()
         self.history.setReadOnly(True)
-        self.history.setMaximumBlockCount(75)
+        self.history.setMaximumBlockCount(192)
+        if self.recent_events():
+            self.history.setPlainText(self.recent_events())
         self.clear = button(self.clear_log)
         diagnostics.addWidget(self.history, 1)
         self.diagnose = button(lambda: self.call(self.session.diagnose), 'primary')
@@ -481,8 +492,8 @@ class Panel(Controls, W.QWidget):
             'Profil 0.0.0.0/0 ağına izin vermelidir. Yeni bağlantılar ortak grupta bile uygulamaya göre ayrılabilir. Destek yoksa uygulamayı buradan ayrı bir grupta başlatın.'))
         self.launch.setText(t('Launch in tunnel', 'Tünelde başlat'))
         self.forget.setText(t('Remove from list', 'Listeden kaldır'))
-        self.observation.setText(t('A WireGuard handshake confirms peer contact. It does not verify a specific site, call or game. Events stay in memory while this panel is open.',
-                                   'WireGuard el sıkışması karşı uca ulaşıldığını gösterir. Site, arama veya oyun başarısı ayrıca kontrol edilir. Olaylar panel açıkken bellekte kalır.'))
+        self.observation.setText(t('A WireGuard handshake confirms peer contact. It does not verify a specific site, call or game. The local encrypted report retains up to 192 connection events.',
+                                   'WireGuard el sıkışması karşı uca ulaşıldığını gösterir. Site, arama veya oyun başarısı ayrıca kontrol edilir. Şifreli yerel raporda en fazla 192 bağlantı olayı tutulur.'))
         self.history.setPlaceholderText(t('Session events will appear here.', 'Oturum olayları burada görünecek.'))
         self.clear.setText(t('Clear events', 'Olayları temizle'))
         self.shortcut_switch.setText(t('Emergency shortcut for this session', 'Bu oturum için acil durdurma kısayolu'))
@@ -516,8 +527,9 @@ class Panel(Controls, W.QWidget):
             self.message.setText(self.fontMetrics().elidedText(text, C.Qt.ElideRight, max(350, self.width() - 56)))
 
     def clear_log(self):
-        self.history.clear()
-        self.hint()
+        if not self.config['session_events'] or self.save(session_events=[]):
+            self.history.clear()
+            self.hint()
 
     def ensure_vault(self):
         if self.readonly:
@@ -537,10 +549,18 @@ class Panel(Controls, W.QWidget):
             try:
                 write_config(self.path, self.config)
             except (OSError, ValueError):
-                self.log(self.t("Learned sites are only in memory.", "Öğrenilen siteler yalnızca bellekte."), True)
+                self.log(self.t("New events or learned sites could not be saved.", "Yeni olaylar veya siteler kaydedilemedi."), True)
 
     def save(self, **change):
         new = dict(self.config, **change)
+        # Selection edits cannot transfer a previous connection request.
+        if self.config['last_request'] and ('profile' in change or 'active' in change or 'slots' in change):
+            def selected(data):
+                idx = data['active']
+                return idx, data['slots'][idx] if idx >= 0 else data['profile']
+            if selected(new) != selected(self.config):
+                new['last_request'] = ''
+                self.action_needed = False
         if not self.readonly:
             try:
                 write_config(self.path, new)
@@ -638,17 +658,11 @@ class Panel(Controls, W.QWidget):
             if not self.config['profile'] and self.config['active'] == -1:
                 profiles_ui.first_connection(self)
                 return
-            try:
-                self.session.options = preferences.options(self.config)
-                idx = self.config['active']
-                self.session.managed = self.config['slots'][idx]['text'] if idx >= 0 else None
-            except ValueError as exc:
-                self.log(str(exc), True)
+            self.begin_connection()
+        elif self.status['state'] != 'disconnecting':
+            self.cancel_request('emergency' if emergency else 'disconnect')
+            if not self.call(self.session.disconnect, not emergency and self.status['state'] == 'ready'):
                 return
-            if self.call(self.session.connect, self.config['profile'], self.config['rules'], self.config['app_mode'], self.config['game']):
-                self.status = {'state': 'connecting'}
-                self.render()
-        elif self.call(self.session.disconnect, not emergency and self.status['state'] == 'ready'):
             if self.status['state'] == 'connecting':
                 self.log(self.t('If the system authorization dialog is still open, cancel it too.',
                                 'Sistem yetkilendirme penceresi hâlâ açıksa orada da iptal edin.'))
@@ -859,11 +873,21 @@ class Panel(Controls, W.QWidget):
         t, s = self.t, self.status
         state = s['state']
         self.state.setText(t('Tunnel verified', 'Tünel doğrulandı') if s.get('verified') is True else self.name(state))
-        self.connect_button.setEnabled(state != 'disconnecting')
+        if state == 'offline' and self.action_needed:
+            self.state.setText(self.name('attention'))
+        self.report_line.setText(self.recovery_summary())
+        self.try_button.setText(t('Try now', 'Şimdi dene'))
+        self.try_button.setVisible(state == 'retrying')
+        self.try_button.setEnabled(state == 'retrying')
+        self.refresh_retry()
+        if self.tray:
+            self.tray.setToolTip('RouteLeap · ' + self.state.text())
+        self.connect_button.setEnabled(state != 'disconnecting' and self.cleanup_task is None)
         start = (t('Connect', 'Bağlan') if self.config['profile'] or self.config['active'] >= 0
                  else t('First connection…', 'İlk bağlantı…'))
         self.connect_button.setText({'ready': t('Disconnect', 'Bağlantıyı kes'),
                                      'connecting': t('Cancel', 'İptal'),
+                                     'retrying': t('Disconnect', 'Bağlantıyı kes'),
                                      'disconnecting': self.name('disconnecting')}.get(
                                       state, start))
         path = self.config['profile']
@@ -896,13 +920,15 @@ class Panel(Controls, W.QWidget):
         except Exception as exc:
             self.log(str(exc), True)
             return
+        self.refresh_retry()
         for event in events:
-            if event.get('event') == 'status' and event.get('state') in ('ready', 'offline', 'connecting'):
+            if event.get('event') == 'status' and event.get('state') in ('ready', 'offline', 'connecting', 'retrying'):
                 if self.status['state'] == 'disconnecting' and event['state'] != 'offline':
                     continue
                 if self.status['state'] != event['state']:
                     self.history.appendPlainText(C.QTime.currentTime().toString('HH:mm:ss') + '   ' + self.name(event['state']))
                 self.status = event
+                self.track_session(event)
                 saved = list(self.config['cached'])
                 explicit = {r["target"] for r in self.config["rules"]}
                 for item in event.get('items', []):
@@ -959,9 +985,10 @@ class Panel(Controls, W.QWidget):
         if reason in (W.QSystemTrayIcon.Trigger, W.QSystemTrayIcon.DoubleClick):
             self.restore()
 
-    def quit(self):
+    def quit(self, *, preserve_request=False):
         if self.upgrading:
             return
+        self.shutting_down = self.shutting_down or preserve_request
         self.quitting = True
         self.close()
         W.QApplication.quit()
@@ -975,6 +1002,11 @@ class Panel(Controls, W.QWidget):
             self.hide()
             return
         if not self.closed:
+            if self.shutting_down or W.QApplication.instance().isSavingSession():
+                if self.resume_requested:
+                    self.record('shutdown')
+            elif not self.readonly or self.resume_requested:
+                self.cancel_request('quit')
             self.closed = True
             self.app_learner.clear()
             self.toggle_shortcut(False)
@@ -1000,7 +1032,7 @@ def main(login=False):
     app.setApplicationName('RouteLeap')
     try:
         instance = preferences.PanelInstance()
-        if not instance.claim():
+        if not instance.claim(login=login):
             return 0
     except OSError:
         W.QMessageBox.warning(None, 'RouteLeap', 'Cannot access the private desktop runtime directory.')
@@ -1009,8 +1041,9 @@ def main(login=False):
     try:
         session = Session()
         window = Panel(session)
+        app.commitDataRequest.connect(lambda manager: setattr(window, 'shutting_down', True))
         window.show()
-        instance.bind(window.restore)
+        instance.bind(window.restore, window.connect_at_login)
         try:
             stop_endpoint = Endpoint(instance.runtime, window)
         except OSError:

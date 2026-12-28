@@ -128,7 +128,7 @@ class Controls:
             (self.learned_direct, "Always direct", "Her zaman doğrudan"),
             (self.learned_remove, "Forget", "Unut"),
             (self.startup, "Open at login", "Oturum açınca başlat"),
-            (self.connect_login, "Connect at login", "Oturum açınca bağlan"),
+            (self.connect_login, "Resume last connection request", "Son bağlantı isteğini sürdür"),
             (self.night, "Dark theme", "Koyu tema"),
             (self.beta, "Include previews", "Ön sürümleri dahil et"),
             (self.doh, "Cloudflare HTTPS DNS for selected Smart and Tunnel sites · system DNS fallback",
@@ -146,8 +146,8 @@ class Controls:
                                         ("Tunnel · same name","Tünel · aynı ad"),("Direct · same name","Doğrudan · aynı ad"))):
             self.app_choice.setItemText(idx, t(en,tr))
         self.connect_login.setToolTip(t(
-            "Use the selected profile at login. Desktop authorization may be required.",
-            "Oturum açıldığında seçili profili kullanır. Masaüstü yetkilendirmesi gerekebilir."))
+            "Reconnect the same profile at sign-in unless you disconnected or quit. Desktop authorization may be required.",
+            "Elle kesmediyseniz veya çıkmadıysanız aynı profille bağlanır. Masaüstü yetkilendirmesi gerekebilir."))
         self.learn.setToolTip(t("Observe your local DNS responses and compare TLS paths in the background. Encrypted DNS can bypass discovery.",
                                 "Yerel DNS yanıtlarını izler ve TLS yollarını arka planda karşılaştırır. Şifreli DNS keşfi atlayabilir."))
         self.learn_apps.setToolTip(t(
@@ -202,13 +202,15 @@ class Controls:
         state = self.status["state"]
         action = {"connecting": t("Cancel", "İptal"),
                   "ready": t("Disconnect", "Bağlantıyı kes"),
+                  "retrying": t("Disconnect", "Bağlantıyı kes"),
                   "disconnecting": t("Disconnecting…", "Bağlantı kesiliyor…")}
         first = not self.config["profile"] and self.config["active"] < 0
         fallback = t("Choose profile…", "Profil seç…") if first else t("Connect", "Bağlan")
         self.tray_toggle.setText(action.get(state, fallback))
         self.tray_toggle.setEnabled(state != "disconnecting" and not self.upgrading)
         self.tray_stop.setText(t("Emergency stop", "Acil durdur"))
-        self.tray_stop.setEnabled(state in ("ready", "connecting"))
+        self.tray_stop.setEnabled(state in ("ready", "connecting", "retrying")
+                                  or state == "offline" and bool(self.config["last_request"]))
         self.tray_cleanup.setText(self.cleanup.text())
         self.tray_cleanup.setEnabled(state == "offline" and not self.cleanup_task and not self.upgrading)
         self.tray_report.setText(t("Session report", "Oturum raporu"))
@@ -225,7 +227,10 @@ class Controls:
     def emergency_stop(self):
         # Existing disconnect closes the helper's pipe, triggering its own
         # session-scoped cleanup. Never kill it or flush other network rules.
-        if self.status["state"] in ("ready", "connecting"):
+        if self.status["state"] == "offline":
+            self.cancel_request("emergency")
+            self.render()
+        elif self.status["state"] in ("ready", "connecting", "retrying"):
             self.toggle(emergency=True)
             self.show_report()
 
@@ -268,10 +273,17 @@ class Controls:
         self.tabs.setCurrentIndex(2)
 
     def connect_at_login(self):
-        if (preferences.login_connect() and not self.readonly and not self.closed
+        if self.readonly and preferences.login_connect():
+            self.action_needed = True
+            self.log(self.t("Unlock the keyring and reopen RouteLeap.",
+                            "Anahtarlığın kilidini açıp RouteLeap’i tekrar başlatın."), True)
+            self.render()
+            return
+        if (preferences.login_connect() and not self.login_handled and not self.closed
+                and self.config["last_request"] != ""
                 and not self.upgrading and self.status["state"] == "offline"
                 and (self.config["profile"] or self.config["active"] >= 0)):
-            self.toggle()
+            self.begin_connection(resume=True)
 
     def toggle_login_connection(self, value):
         try:
@@ -425,6 +437,7 @@ class Controls:
         erase.state(self)
         service_ui.state(self)
         self.cleanup.setEnabled(self.status["state"] == "offline" and self.cleanup_task is None and not self.upgrading)
+        self.connect_button.setEnabled(self.status["state"] != "disconnecting" and self.cleanup_task is None)
         offline = self.status['state'] == 'offline'
         ready = self.status['state'] == 'ready'
         self.tray_state()
@@ -517,7 +530,7 @@ class Controls:
             f"DNS observer {flag(dns.get('active', False))} · blocked {dns.get('blocked', 0)}",
             f"WireGuard handshake {flag(status.get('handshake'))} · TLS {flag(status.get('verified'))}",
             f"Apps {flag(status.get('apps'))} · learned {status.get('learned', 0)}",
-            getattr(self, "last_report", ""))).strip()
+            getattr(self, "last_report", ""), self.recovery_summary(), self.recent_events())).strip()
         W.QApplication.clipboard().setText(text)
         self.log(self.t("Summary copied without destinations or keys.", "Özet adres ve anahtar içermeden kopyalandı."))
 

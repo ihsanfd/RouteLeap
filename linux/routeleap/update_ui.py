@@ -89,7 +89,7 @@ def install(panel, tag):
             notify(panel, 'RouteLeap', message)
         panel.upgrading = False
         if code in (0, upgrade.BROKEN):
-            panel.quit()
+            panel.quit(preserve_request=True)
 
     task.finished.connect(finish)
     task.errorOccurred.connect(lambda error: finish(upgrade.BLOCKED) if error == C.QProcess.FailedToStart else None)

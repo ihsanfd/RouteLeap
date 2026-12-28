@@ -9,7 +9,10 @@ import sys
 import time
 
 from .features import Features
-from .engine import Decisions, peer_candidates, validate
+from .engine import Decisions, DirectUnavailable, lease_time, peer_candidates, validate
+from .monitor import Monitor
+from .reconnect import Health, Backoff
+from .route_evidence import Evidence
 from .network import Network, NetworkError
 from .profile import parse_profile
 
@@ -65,6 +68,44 @@ def main():
 
     revision = 0
     observed = None
+    profile = evidence = health = None
+    startup_retry = Backoff()
+    startup_monitor = None
+    rechecked = {}
+    next_dns = 0
+    replacements = ()
+    resume_reason = "peer_dns"
+
+    def release():
+        # Never stack an unverified second session on a failed cleanup.
+        nonlocal net, engine, features, observed, evidence, health
+        old = (features, engine, net)
+        net = engine = features = observed = evidence = health = None
+        rechecked.clear()
+        failed = False
+        for obj in old:
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    failed = True
+        if failed:
+            raise NetworkError("RouteLeap cleanup incomplete. Check the route tables.")
+
+    def suspend(reason):
+        nonlocal rules, options, resume_reason, startup_monitor
+        rules = engine.rules
+        options.update(scopes=list(features.discovery.scopes), learning=features.discovery.enabled,
+                       cached=list(features.discovery.known), app_rules=features.app_rules)
+        release()
+        resume_reason = reason
+        startup_monitor = Monitor()
+        startup_retry.failed(lease_time())
+        waiting()
+
+    def waiting():
+        send("status", state="retrying", reason=resume_reason, revision=revision,
+             retry_in=startup_retry.remaining(lease_time()), apps=False, items=[], routes=0)
 
     def stop_observation():
         nonlocal observed
@@ -76,6 +117,7 @@ def main():
                 send("error", message="Could not remove the observation counters. Disconnect to clean up.")
 
     def status():
+        nonlocal next_dns, replacements
         sample = None
         if observed and net.apps:
             try:
@@ -89,8 +131,37 @@ def main():
         counters = net.counters()
         if net.endpoint != previous:
             send("info", message="Trying another IPv4 address for the same WireGuard peer.")
-        send("status", state="ready", revision=revision, routes=len(net.routes), learned=engine.learned,
-             apps=bool(net.app_started), observation=sample, items=engine.items, **features.status(), **counters)
+        now = lease_time()
+        retry = health.update(net, counters, now)
+        details = features.status()
+        if retry:
+            details["verified"] = None
+            features.verified = None
+        items = evidence.items(engine)
+        if evidence.resets and not retry:
+            for name in sorted(evidence.resets)[:4]:
+                if now >= rechecked.get(name, 0):
+                    if len(rechecked) >= 128:
+                        rechecked.pop(next(iter(rechecked)))
+                    rechecked[name] = now + 30
+                    features.discovery.recheck_reset(name)
+        send("status", state="retrying" if retry else "ready", revision=revision,
+             routes=len(net.routes), learned=engine.learned, apps=bool(net.app_started),
+             observation=sample, items=items, **details, **counters, **retry)
+        if (health.refresh_endpoint(now) and now >= next_dns and not engine.pending
+                and profile.endpoint_host != net.endpoint):
+            # A hostname can acquire new addresses during a long outage.
+            # Rebuild only on changed DNS plus a still silent authenticated path.
+            next_dns = now + 60
+            candidates = peer_candidates(profile)
+            if candidates and (net.endpoint not in candidates or
+                               (len(candidates) > 1 and not health.authenticated)):
+                fresh = net.counters()
+                if fresh["rx"] == counters["rx"] and not fresh["handshake"]:
+                    replacements = tuple(ip for ip in candidates if ip != net.endpoint)
+                    if net.endpoint in candidates:
+                        replacements += (net.endpoint,)
+
 
     if polkit:
         send("authorized")
@@ -100,7 +171,7 @@ def main():
     rc = 0
     try:
         while not stopped:
-            if net is None and time.monotonic() - start > 30:
+            if profile is None and time.monotonic() - start > 30:
                 raise ValueError("Initial request timed out.")
             if select.select([0], [], [], 0.15)[0]:
                 data = os.read(0, 65536)
@@ -121,23 +192,39 @@ def main():
                         if net is not None:
                             settle_returns(net, lambda: stopped)
                         stopped = True
-                    elif op == "connect" and net is None:
+                    elif op == "connect" and profile is None:
                         rules = validate(msg.get("rules"))
                         if type(msg.get("apps")) is not bool:
                             raise ValueError("Invalid app setting.")
                         profile = parse_profile(msg.get("profile"))
-                        peer = peer_candidates(profile)
-                        if not peer:
-                            raise ValueError("No usable public IPv4 address for the WireGuard hostname.")
-                        net = Network(uid, profile, peer[0], alternatives=peer[1:])
-                        net.start(msg["apps"], msg.get("game", False))
-                        engine = Decisions(net, net.endpoints)
+                        use_apps, game = msg["apps"], msg.get("game", False)
                         options = msg.get("options", {})
-                        features = Features(engine, options, send)
-                        features.begin(rules, options.get("scopes", []))
-                        features.start(options)
-                    elif engine is None:
+                        if not isinstance(options, dict) or type(game) is not bool or (use_apps and game):
+                            raise ValueError("Invalid session settings.")
+                        startup_monitor = Monitor()
+                    elif profile is None:
                         raise ValueError("Connect first.")
+                    elif op == "try_now":
+                        if health is not None:
+                            health.expedite()
+                        startup_retry.due = next_status = 0
+                    elif engine is None:
+                        # A UI edit can already be in the pipe when an exclusion
+                        # becomes unavailable. Keep its revision and exact intent.
+                        if op == "update":
+                            rules = validate(msg.get("rules"))
+                            options.update(scopes=msg.get("scopes", []),
+                                           learning=msg.get("learning", options.get("learning", False)))
+                        elif op == "apps":
+                            options["app_rules"] = msg.get("rules")
+                        elif op == "forget":
+                            options["cached"] = [n for n in options.get("cached", []) if n != msg.get("host")]
+                        elif op == "reset":
+                            options["cached"] = []
+                        elif op not in ("diagnose", "status", "cancel_check", "stop_observation",
+                                       "repair", "check_tunnel", "observe"):
+                            raise ValueError("Unsupported operation.")
+                        waiting()
                     elif op == "update":
                         rules = msg.get("rules")
                         scopes = msg.get("scopes", [])
@@ -193,17 +280,54 @@ def main():
                     else:
                         raise ValueError("Unsupported operation.")
                     del msg, raw
-            if stopped or engine is None:
+            if stopped or profile is None:
                 continue
+            if replacements and engine is not None:
+                suspend("tunnel")
+            if engine is None:
+                if startup_monitor.poll():
+                    replacements = ()
+                    startup_retry.due = 0
+                if lease_time() < startup_retry.due:
+                    continue
+                peer = replacements or peer_candidates(profile)
+                if not peer:
+                    resume_reason = "peer_dns"
+                    startup_retry.failed(lease_time())
+                    waiting()
+                    continue
+                if stopped:
+                    break
+                replacements = ()
+                net = Network(uid, profile, peer[0], alternatives=peer[1:])
+                net.start(use_apps, game)
+                engine = Decisions(net, net.endpoints)
+                features = Features(engine, options, send)
+                evidence = Evidence(net)
+                health = Health()
+                features.begin(rules, options.get("scopes", []))
+                features.start(options)
+                next_status = 0
             now = time.monotonic()
-            features.poll_network()
+            if features.poll_network():
+                health.expedite()
+                evidence.invalidate()
+                rechecked.clear()
+                next_status = 0
             changed = features.tick()
-            if engine.finish():
+            try:
+                finished = engine.finish()
+            except DirectUnavailable:
+                # No selective policy is safe until exclusions can be applied.
+                suspend("network")
+                continue
+            if finished:
+                startup_retry.reset()
                 features.tick()
                 changed = True
             if changed or (now >= next_status and (not engine.pending or observed)):
                 status()
-                next_status = now + (1 if observed else 3)
+                next_status = now + (1 if observed or health.reason else 3)
             if not engine.pending and now >= engine.next_refresh:
                 engine.begin(engine.rules, refresh=True)
     except BrokenPipeError:
@@ -218,20 +342,12 @@ def main():
         except BrokenPipeError:
             pass
     finally:
-        if features:
+        try:
+            release()
+        except NetworkError as exc:
+            rc = 1
             try:
-                features.close()
-            except Exception:
-                rc = 1
-        if engine:
-            engine.close()
-        if net:
-            try:
-                net.close()
-            except Exception:
-                rc = 1
-                try:
-                    send("error", message="RouteLeap cleanup incomplete. Check the route tables.")
-                except BrokenPipeError:
-                    pass
+                send("error", message=str(exc))
+            except BrokenPipeError:
+                pass
     return rc

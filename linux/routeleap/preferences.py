@@ -5,6 +5,7 @@ import os
 import stat
 from pathlib import Path
 import tempfile
+import time
 from .appwatch import validate_app_rules
 from .discovery import valid_scopes
 from .filters import Filters, public_name, protected
@@ -16,16 +17,19 @@ FLAGS = ("doh", "recover", "prefer_ipv4", "learning", "learn_apps", "ads", "trac
 
 def defaults():
     return {**{k: k == "preview_updates" for k in FLAGS}, "last_check": 0,
+            "last_request": None, "session_events": [],
             "cached": [], "scopes": [], "custom": "", "app_choices": {}, "learned_apps": [],
             "slots": [None]*8, "active": -1}
 
 
 def validate(d):
+    from .intent import valid_history, valid_request
     extra = defaults()
     for k in extra:
         if k in d:
             extra[k] = d[k]
-    if (any(type(extra[k]) is not bool for k in FLAGS)
+    if (not valid_request(extra["last_request"]) or not valid_history(extra["session_events"])
+            or any(type(extra[k]) is not bool for k in FLAGS)
             or type(extra["last_check"]) is not int or extra["last_check"] < 0
             or type(extra["active"]) is not int or not -1 <= extra["active"] < 8
             or type(extra["slots"]) is not list or len(extra["slots"]) != 8
@@ -186,16 +190,16 @@ def startup(active, connect=False):
 
 
 class PanelInstance:
-    """Per-user lock. A second launch may only bring the first panel forward."""
+    """Per-user lock. A late --login can request the normal opt-in check."""
     def __init__(self):
         runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
         if not runtime.is_absolute():
             runtime = Path.home() / ".cache"
         self.runtime = runtime / "routeleap-runtime"
-        self.lock = self.watcher = self.restore = None
+        self.lock = self.watcher = self.restore = self.resume = None
         self.waiting = False
 
-    def claim(self):
+    def claim(self, login=False):
         from PyQt5.QtCore import QFileSystemWatcher
         if self.lock is not None:
             return True
@@ -219,7 +223,12 @@ class PanelInstance:
             except BlockingIOError:
                 # Signal the owner using only metadata. No network listener,
                 # process ID, command payload or user-provided file contents.
-                os.utime(fd)
+                # Zero access time signals --login. The owner must still
+                # verify its startup entry, intent, profile and session state.
+                if login and login_connect():
+                    os.utime(fd, ns=(0, time.time_ns()))
+                else:
+                    os.utime(fd)
                 return False
             watcher = QFileSystemWatcher()
             if not watcher.addPath(str(path)):
@@ -231,14 +240,16 @@ class PanelInstance:
             if self.lock is None:
                 os.close(fd)
 
-    def bind(self, restore):
-        self.restore = restore
+    def bind(self, restore, resume=None):
+        self.restore, self.resume = restore, resume
         if self.waiting:
             self.waiting = False
-            restore()
+            self._raise()
 
     def _raise(self):
-        if self.restore:
+        if self.resume and self.lock is not None and os.fstat(self.lock).st_atime_ns == 0:
+            self.resume()
+        elif self.restore:
             self.restore()
         else:
             self.waiting = True
@@ -251,4 +262,4 @@ class PanelInstance:
         if self.lock is not None:
             os.close(self.lock)
             self.lock = None
-        self.restore = None
+        self.restore = self.resume = None

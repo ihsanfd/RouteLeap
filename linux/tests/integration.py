@@ -703,6 +703,27 @@ def learning_check(profile):
                     "unexpected DNS learning result")
             route(FIRST, WG_IF)
             route(SECOND, CLIENT_IF)
+            # Open new sockets from the same desktop UID, with cached IPs.
+            # The stub grants 90 s and the engine grants at most 60 s. Test
+            # both boundaries without issuing another browser DNS query.
+            code = """
+import socket, ssl, sys
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+""" + __import__("inspect").getsource(verify_tls) + """
+verify_tls(*sys.argv[1:4])
+verify_tls(*sys.argv[4:7])
+"""
+            started = time.monotonic()
+            for seconds in (0, 59, 62, 95):
+                while time.monotonic() - started < seconds:
+                    event = reader.read(started + seconds + 12)
+                    require(event["event"] != "error", "connection lost during cached test")
+                subprocess.run([sys.executable, "-IB", "-c", code, FIRST, DOMAIN, WG_CLIENT,
+                                SECOND, HEALTHY, CLIENT_ADDR],
+                               user=user, group=user, extra_groups=(), cwd="/", check=True, timeout=14)
+            print("PASS: new cached TLS/HTTP sockets across 60s and 90s with direct control", flush=True)
             # Root is not part of the selected UID.
             paths("DNS learning scoped to desktop UID")
             send(worker.stdin, {"op": "update", "rules": [], "learning": False})
@@ -786,6 +807,61 @@ def session(profile, abrupt_eof, apps=False, domains=False, auto=False):
         terminate(worker)
         worker.stdin.close()
         worker.stdout.close()
+
+
+def retry_recovery(profile):
+    """One authorization, late peer DNS, repeat route loss, no profile substitutions."""
+    before = snapshot()
+    hosts = Path("/dev/shm/routeleap-hosts")
+    require(hosts.samefile("/etc/hosts"), "not using isolated hosts")
+    saved = hosts.read_text()
+    alias = "late-peer.routeleap.net"
+    profile = profile.replace(SERVER_ADDR + ":51820", alias + ":51820").replace(
+        "PersistentKeepalive = 2", "PersistentKeepalive = 0")
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    reader = Events(worker.stdout)
+    def retrying(reason):
+        end = time.monotonic() + 15
+        while True:
+            event = reader.read(end)
+            require(event["event"] != "error", "unexpected session error during recovery")
+            if event.get("state") == "retrying":
+                require(event.get("reason") == reason and 0 <= event["retry_in"] <= 60,
+                        "incorrect recovery state")
+                return
+    try:
+        hosts.write_text(saved + f"127.0.0.1 {alias}\n")
+        send(worker.stdin, {"op":"connect", "profile":profile, "rules":rules(FIRST, SECOND), "apps":False})
+        retrying("peer_dns")
+        require(snapshot() == before, "failed DNS created routing state")
+        send(worker.stdin, {"op":"try_now"})
+        retrying("peer_dns")
+        hosts.write_text(saved + f"{PEER_ADDRESSES[0]} {alias}\n")
+        expect_ready(reader, FIRST, check_handshake=True)
+        paths("automatic recovery after missing peer DNS", FIRST)
+        keepalive = run("wg", "show", WG_IF, "persistent-keepalive").split()[-1]
+        require(keepalive in ("off", "0"), "keepalive not restored")
+        index = socket.if_nametoindex(WG_IF)
+        for pause in (16, 0):
+            ip("route", "add", "unreachable", PEER_ADDRESSES[0]+"/32")
+            try:
+                retrying("network")
+                udp_echo(CONTROL, PORT, CLIENT_ADDR, SERVER_IF)
+                time.sleep(pause)
+            finally:
+                ip("route", "del", "unreachable", PEER_ADDRESSES[0]+"/32")
+            expect_ready(reader, FIRST)
+            paths("recovered without restarting panel", FIRST)
+            require(socket.if_nametoindex(WG_IF) == index, "unnecessary interface restart")
+        send(worker.stdin, {"op":"disconnect"})
+        require(worker.wait(timeout=10) == 0, "disconnect after retry failed")
+    finally:
+        hosts.write_text(saved)
+        terminate(worker)
+        worker.stdin.close()
+        worker.stdout.close()
+    require(snapshot() == before, "recovery left network state behind")
+    print("PASS: peer DNS restored, two transport outages, direct control, same WireGuard link", flush=True)
 
 
 def alternate_peer_check(profile):
@@ -1099,6 +1175,7 @@ def main(domains, auto):
         session(profile, abrupt_eof=False, apps="--apps" in sys.argv, domains=domains, auto=auto)
         session(profile, abrupt_eof=True)
         if auto:
+            retry_recovery(profile)
             alternate_peer_check(profile)
             doctor_check(profile)
             game_check(profile)

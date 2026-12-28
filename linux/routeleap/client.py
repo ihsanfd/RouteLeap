@@ -29,6 +29,8 @@ def read_profile(path):
 class Session:
     def __init__(self):
         self.child = None
+        self.confirm_profile = None
+        self.authorization_cancelled = False
         self.active_apps = False
         self.outgoing = self.incoming = b""
         self.approved = self.closing = False
@@ -61,6 +63,8 @@ class Session:
         parse_profile(profile)
         self.scopes = {}
         self.revision = 0
+        if self.confirm_profile is not None:
+            self.confirm_profile(profile)
         if apps_enabled:
             apps.prepare_slice()
         self.child = subprocess.Popen(
@@ -69,6 +73,7 @@ class Session:
             bufsize=0, close_fds=True)
         os.set_blocking(self.child.stdout.fileno(), False)
         os.set_blocking(self.child.stdin.fileno(), False)
+        self.authorization_cancelled = False
         self.approved = self.closing = self.reported = self.active_apps = False
         self.outgoing = self.incoming = b""
         payload = dict(op="connect", profile=profile, rules=rules, apps=apps_enabled, game=game)
@@ -98,6 +103,9 @@ class Session:
 
     def cancel_check(self):
         self._enqueue(dict(op="cancel_check"))
+
+    def try_now(self):
+        self._enqueue(dict(op="try_now"))
 
     def check_tunnel(self):
         self._enqueue(dict(op="check_tunnel"))
@@ -195,6 +203,7 @@ class Session:
                     self.reported = True
                 events.append(event)
         if code is not None:
+            self.authorization_cancelled = code == 126 and not self.approved and not self.closing
             if code != 0 and not self.reported and not self.closing:
                 events.append(dict(event="error", message="Authorization cancelled or helper unavailable. "
                                    "Check the desktop Polkit agent." if not self.approved else "Session stopped."))
