@@ -10,7 +10,7 @@ Built in Rust for Windows x64 · No analytics · [Türkçe](README.tr.md) · [AG
 
 **[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.8/RouteLeap-0.3.8-Setup.exe)** · 6.07 MB · [v0.3.8](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.8) · [Verify your download](#verify-your-download)
 
-[Linux preview for Ubuntu Desktop 24.04 x64](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.3.6-preview.1) · [Linux setup and recovery](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.3.6-preview.1/linux/README.md)
+[Linux preview for Ubuntu Desktop 24.04 x64](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.3.8-preview.1) · [Linux setup and recovery](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.3.8-preview.1/linux/README.md)
 
 Suppose a site needs the tunnel while you're playing a game. Add the site in RouteLeap and keep the game on your direct connection. You can change either rule without disconnecting everything else.
 
