@@ -146,6 +146,36 @@ static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
 });
 static VIEW: RwLock<(Option<Instant>, Vec<Route>)> = RwLock::new((None, Vec::new()));
 
+// Last observed client path, independent of preferences and probe success.
+// No new browsing history: names are represented by process-local keyed tags.
+#[derive(Default)]
+struct FlowView {
+    salt: std::hash::RandomState,
+    rows: BTreeMap<u64, ((u64, u64), &'static str)>,
+}
+static FLOWS: LazyLock<RwLock<FlowView>> = LazyLock::new(Default::default);
+
+pub fn flow_status(name: &str) -> Option<&'static str> {
+    use std::hash::BuildHasher;
+    let flows = FLOWS.read().unwrap_or_else(|e| e.into_inner());
+    let &(epoch, status) = flows.rows.get(&flows.salt.hash_one(name))?;
+    (epoch == revisions()).then_some(status)
+}
+
+pub(crate) fn observe_flow(epoch: (u64, u64), name: &str, status: &'static str) {
+    use std::hash::BuildHasher;
+    let mut flows = FLOWS.write().unwrap_or_else(|e| e.into_inner());
+    if epoch != revisions() { return; }
+    let id = flows.salt.hash_one(name);
+    if flows.rows.len() >= 2048 && !flows.rows.contains_key(&id) {
+        flows.rows.pop_first();
+    }
+    if flows.rows.insert(id, (epoch, status)) != Some((epoch, status)) {
+        VIEW_ID.fetch_add(1, Ordering::Release);
+        request_sample();
+    }
+}
+
 pub fn view_id() -> u64 { VIEW_ID.load(Ordering::Acquire) }
 
 pub fn verified() -> bool {
@@ -193,6 +223,9 @@ impl Route {
 }
 
 pub(crate) fn publish(proof: Option<Instant>, routes: Vec<Route>) {
+    if proof.is_none() && routes.is_empty() {
+        FLOWS.write().unwrap_or_else(|e| e.into_inner()).rows.clear();
+    }
     *VIEW.write().unwrap_or_else(|e| e.into_inner()) = (proof, routes);
     VIEW_ID.fetch_add(1, Ordering::Release);
 }
@@ -627,17 +660,33 @@ pub fn synchronized(epoch: u64) -> bool {
     ACKNOWLEDGED.load(Ordering::Acquire) >= epoch
 }
 
+impl State {
+    fn saved(&self, name: &str) -> bool {
+        self.sites.contains(name) && !is_direct(self, name, false)
+    }
+
+    // Only the speculative queue is capped. First DNS use consults the full
+    // index even when learning is off and the name has never been warmed.
+    fn cached_names(&self) -> Vec<String> {
+        const WARM: usize = 16;
+        let mut routes: Vec<_> = self.learned.values()
+            .filter(|r| !r.app && !is_direct(self, &r.name, false)).collect();
+        let recent = |a: &&Route, b: &&Route| b.last_seen.cmp(&a.last_seen).then_with(|| a.name.cmp(&b.name));
+        if routes.len() > WARM {
+            routes.select_nth_unstable_by(WARM, recent);
+            routes.truncate(WARM);
+        }
+        routes.sort_unstable_by(recent);
+        routes.into_iter().map(|r| r.name.clone()).collect()
+    }
+}
+
 pub(crate) fn cached_names() -> Vec<String> {
-    let state = STATE.read().unwrap_or_else(|e| e.into_inner());
-    let mut routes: Vec<_> = state.learned.values()
-        .filter(|r| !r.app && !is_direct(&state, &r.name, false)).collect();
-    routes.sort_unstable_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.name.cmp(&b.name)));
-    routes.into_iter().map(|r| r.name.clone()).collect()
+    STATE.read().unwrap_or_else(|e| e.into_inner()).cached_names()
 }
 
 pub(crate) fn saved(name: &str) -> bool {
-    let state = STATE.read().unwrap_or_else(|e| e.into_inner());
-    state.sites.contains(name) && !is_direct(&state, name, false)
+    STATE.read().unwrap_or_else(|e| e.into_inner()).saved(name)
 }
 
 pub(crate) fn remember_verified(name: &str, reason: &'static str, reset_revision: u64) -> io::Result<()> {

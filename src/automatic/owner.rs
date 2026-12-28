@@ -507,6 +507,18 @@ pub(in crate::automatic) fn app_exception(name: String, blocked: bool) -> Vec<u6
     })
 }
 
+// Zero means no application-wide authority. A browser may use an exact
+// acknowledged DNS alias but visits cannot promote it to an app-wide rule.
+#[cfg(feature = "dev-live")]
+fn site_only(name: &str, system: bool, selected: bool, game: bool) -> bool {
+    system || (!selected && (game || matches!(name,
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe"
+        | "vivaldi.exe" | "iexplore.exe" | "msedgewebview2.exe" | "webviewhost.exe"
+        | "webview2.exe" | "curl.exe" | "powershell.exe" | "pwsh.exe" | "cmd.exe"
+        | "wscript.exe" | "cscript.exe")))
+}
+
+
 #[cfg(feature = "dev-live")]
 pub(in crate::automatic) fn application(identity: (u32, u64, u32)) -> Option<u64> {
     use std::{
@@ -563,26 +575,6 @@ pub(in crate::automatic) fn application(identity: (u32, u64, u32)) -> Option<u64
         || normalized
             .strip_prefix(&system)
             .is_some_and(|rest| rest.starts_with('\\'));
-    let excluded = system_image
-        || matches!(
-            name.as_str(),
-            "chrome.exe"
-                | "msedge.exe"
-                | "firefox.exe"
-                | "brave.exe"
-                | "opera.exe"
-                | "vivaldi.exe"
-                | "iexplore.exe"
-                | "msedgewebview2.exe"
-                | "webviewhost.exe"
-                | "webview2.exe"
-                | "curl.exe"
-                | "powershell.exe"
-                | "pwsh.exe"
-                | "cmd.exe"
-                | "wscript.exe"
-                | "cscript.exe"
-        );
     if image()?.ne(&path)
         || authentication(&token(handle)?)? != *PANEL_LOGON.get()?
         || creation(handle) != Some(identity.1)
@@ -599,7 +591,7 @@ pub(in crate::automatic) fn application(identity: (u32, u64, u32)) -> Option<u64
         return None;
     }
     let selected = digest.is_some_and(|hash| MANUAL.with_borrow(|apps| apps.contains(&hash)));
-    if system_image || (!selected && (excluded || routing.is_some_and(|rules| rules.game))) {
+    if site_only(&name, system_image, selected, routing.is_some_and(|rules| rules.game)) {
         return Some(0);
     }
     let path = HASHER.hash_one(&normalized);
@@ -710,7 +702,9 @@ pub(super) fn identify(tuple: Tuple) -> Option<(u32, u64, u32)> {
             return None;
         }
         let started = creation(handle)?;
-        if authentication(&token(handle)?)? != *PANEL_LOGON.get()? {
+        let process_token = token(handle)?;
+        if authentication(&process_token)? != *PANEL_LOGON.get()?
+            || information::<u32>(&process_token, TokenSessionId)? != *PANEL_SESSION.get()? {
             return None;
         }
         // Hold the original process open and require a second consistent table

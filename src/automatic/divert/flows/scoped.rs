@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A cached answer identifies one name, never a reusable public-IP permission.
+//! Only new openers can wait for revalidation. Existing flows retain their own
+//! translation across DNS rotation. All state belongs to one serial packet loop.
+use super::{Decision, Owner, Tuple};
+use crate::automatic::bridge::{FlowEvent, SLOTS};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::{BuildHasher, RandomState},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
+
+const HOLD_MS: u64 = 2_500;
+const WAITERS: usize = 64;
+const HISTORY: usize = 128;
+const MAX_ALIASES: usize = SLOTS * 4;
+
+// Use only benchmarking space, never a routable address. An existing specific
+// route (on-link lab, VPN, another resolver) takes precedence over allocation.
+pub(super) fn available(ip: IpAddr) -> bool {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2},
+        Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET},
+    };
+    let mut dst = SOCKADDR_INET::default();
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut src = SOCKADDR_INET::default();
+    // SAFETY: populate only the active sockaddr variant. IP Helper reads and
+    // writes these stack objects synchronously; no traffic or route changes.
+    unsafe {
+        match ip {
+            IpAddr::V4(addr) => {
+                dst.Ipv4.sin_family = AF_INET;
+                dst.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(addr.octets());
+            }
+            IpAddr::V6(addr) => {
+                dst.Ipv6.sin6_family = AF_INET6;
+                std::ptr::copy_nonoverlapping(addr.octets().as_ptr(),
+                    std::ptr::addr_of_mut!(dst.Ipv6.sin6_addr).cast::<u8>(), 16);
+            }
+        }
+        GetBestRoute2(std::ptr::null(), 0, std::ptr::null(), &dst, 0, &mut route, &mut src) == 0
+            && route.DestinationPrefix.PrefixLength == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Lease {
+    slot: u16,
+    tag: u64,
+    peer: IpAddr,
+    until: u64,
+    source: u8,
+}
+
+pub(in crate::automatic::divert) struct Held {
+    pub packet: Box<[u8]>,
+    pub iface: (u32, u32),
+    pub tuple: Tuple,
+    pub owner: Owner,
+    end: u64,
+    event: FlowEvent,
+    requested: bool,
+}
+
+pub(super) struct Translation<A> {
+    pub peer: A,
+    pub port: u16,
+    event: FlowEvent,
+    replied: bool,
+    reused: bool,
+}
+
+impl<A> Translation<A> {
+    pub fn response(&mut self, scope: &mut Scope, reset: bool) {
+        if reset || !self.replied {
+            self.replied = true;
+            self.event.code = if reset { FlowEvent::RESET } else { FlowEvent::RESPONSE };
+            scope.record(self.event);
+        }
+    }
+
+    pub fn reuse(&mut self, scope: &mut Scope) {
+        if self.replied && !self.reused && self.event.code != FlowEvent::RESET {
+            self.reused = true;
+            self.event.code = FlowEvent::REUSED;
+            scope.record(self.event);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Scope {
+    // Tombstones prevent a cached answer from changing meaning on slot reuse.
+    aliases: HashMap<IpAddr, Option<Lease>>,
+    slots: HashMap<(u16, bool), IpAddr>,
+    pending: VecDeque<Held>,
+    resumable: bool,
+    history: VecDeque<FlowEvent>,
+    unanswered: VecDeque<(FlowEvent, u64)>,
+    direct: HashMap<Tuple, (FlowEvent, u64)>,
+    direct_history: VecDeque<FlowEvent>,
+    salt: RandomState,
+    sequence: u16,
+}
+
+impl Scope {
+    pub fn install(&mut self, slot: u16, peer: IpAddr, until: u64, tag: u64, source: u8,
+                   now: u64, free: impl FnOnce(IpAddr) -> bool) -> Option<IpAddr> {
+        if tag == 0 || until <= now || until - now > 60_000 || !crate::client_hello::public(peer)
+            || crate::automatic::known_block_page(peer) {
+            return None;
+        }
+        let key = (slot, peer.is_ipv6());
+        if let Some(other) = self.slots.get(&(slot, !peer.is_ipv6()))
+            && self.aliases[other]?.tag != tag {
+            return None;
+        }
+        let alias = if let Some(&ip) = self.slots.get(&key) {
+            if self.aliases[&ip]?.tag != tag || !free(ip) { return None; }
+            ip
+        } else {
+            if self.aliases.len() >= MAX_ALIASES { return None; }
+            let ip = (0..32).find_map(|probe| {
+                let bits = self.salt.hash_one((tag, probe));
+                let ip = if peer.is_ipv4() {
+                    let address = Ipv4Addr::from_bits(0xc612_0000 | (bits as u32 & 0x1_ffff));
+                    if matches!(address.octets()[3], 0 | 255) { return None; }
+                    IpAddr::V4(address)
+                } else {
+                    IpAddr::V6(Ipv6Addr::from_bits((0x2001_0002u128 << 96) | u128::from(bits)))
+                };
+                (!self.aliases.contains_key(&ip)).then_some(ip)
+            })?;
+            if !free(ip) { return None; }
+            self.slots.insert(key, ip);
+            ip
+        };
+        self.aliases.insert(alias, Some(Lease { slot, tag, peer, until, source }));
+        self.resumable |= !self.pending.is_empty();
+        Some(alias)
+    }
+
+    pub fn slot(&self, ip: IpAddr) -> Option<u16> {
+        self.aliases.get(&ip)?.map(|lease| lease.slot)
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(addr) if !matches!(addr.octets(), [198, 18..=19, ..]) => false,
+            IpAddr::V6(addr) if addr.to_bits() >> 80 != 0x2001_0002_0000 => false,
+            _ => self.aliases.contains_key(&ip),
+        }
+    }
+
+    pub fn active(&self, now: u64, mask: &mut crate::automatic::bridge::SlotMask) {
+        for held in &self.pending {
+            if held.end > now { mask.insert(usize::from(held.event.slot)); }
+        }
+    }
+
+    pub fn forget(&mut self, slot: Option<u16>) {
+        self.slots.retain(|&(id, _), ip| {
+            if slot.is_some_and(|s| s != id) { return true; }
+            self.aliases.insert(*ip, None);
+            false
+        });
+        self.pending.retain(|p| slot.is_some_and(|s| p.event.slot != s));
+        self.history.retain(|e| slot.is_some_and(|s| e.slot != s));
+        self.unanswered.retain(|(e, _)| slot.is_some_and(|s| e.slot != s));
+        if slot.is_none() {
+            self.direct.clear();
+            self.direct_history.clear();
+        }
+    }
+
+    fn record(&mut self, event: FlowEvent) {
+        if matches!(event.code, FlowEvent::RESPONSE | FlowEvent::RESET) {
+            self.unanswered.retain(|(e, _)| e.tag != event.tag || e.detail != event.detail);
+        }
+        if self.history.len() == HISTORY { self.history.pop_front(); }
+        self.history.push_back(event);
+    }
+
+    // Never infer a name from a public IP, even when there is one matching
+    // target today. Keep direct observations separate from the renewal queue.
+    pub fn direct_open(&mut self, now: u64, tuple: Tuple, owner: Owner) {
+        if self.direct.len() == HISTORY {
+            self.direct.retain(|_, (_, until)| now < *until);
+            if self.direct.len() == HISTORY { return; }
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let token = (self.salt.hash_one(owner) as u16).max(1);
+        let event = FlowEvent {
+            code: FlowEvent::DIRECT, slot: 0,
+            tag: self.salt.hash_one((tuple, owner, self.sequence)).max(1),
+            detail: u64::from(tuple.protocol) | ((if tuple.remote.is_ipv6() { 6 } else { 4 }) << 8)
+                | (4 << 24) | (u64::from(token) << 32) | (u64::from(self.sequence) << 48),
+        };
+        self.direct.insert(tuple, (event, now.saturating_add(30_000)));
+        if self.direct_history.len() == HISTORY { self.direct_history.pop_front(); }
+        self.direct_history.push_back(event);
+    }
+
+    pub fn direct_packet(&mut self, now: u64, tuple: Tuple, inbound: bool, reset: bool) {
+        if self.direct.is_empty() { return; }
+        let Some((event, until)) = self.direct.get_mut(&tuple) else { return };
+        if *until <= now {
+            self.direct.remove(&tuple);
+            return;
+        }
+        event.code = match (event.code, inbound, reset) {
+            (_, _, true) => FlowEvent::DIRECT_RESET,
+            (FlowEvent::DIRECT, true, _) => FlowEvent::DIRECT_RESPONSE,
+            (FlowEvent::DIRECT_RESPONSE, false, _) => FlowEvent::DIRECT_REUSE,
+            _ => return,
+        };
+        if self.direct_history.len() == HISTORY { self.direct_history.pop_front(); }
+        self.direct_history.push_back(*event);
+        if reset || !inbound { self.direct.remove(&tuple); }
+    }
+
+    pub fn poll(&mut self, now: u64) -> Option<FlowEvent> {
+        while self.unanswered.front().is_some_and(|(_, end)| now >= *end) {
+            let (mut event, _) = self.unanswered.pop_front()?;
+            event.code = FlowEvent::UNVERIFIED;
+            self.record(event);
+        }
+        while self.pending.front().is_some_and(|p| p.end <= now) {
+            let mut event = self.pending.pop_front()?.event;
+            event.code = FlowEvent::UNVERIFIED;
+            self.record(event);
+        }
+        // The control request is independent of the lossy diagnostic ring.
+        if let Some(first) = self.pending.iter().find(|p| !p.requested) {
+            let event = first.event;
+            let alias = first.tuple.remote.ip();
+            for p in &mut self.pending {
+                if p.tuple.remote.ip() == alias { p.requested = true; }
+            }
+            return Some(event);
+        }
+        self.history.pop_front().or_else(|| self.direct_history.pop_front())
+    }
+
+    pub fn take_ready(&mut self, now: u64) -> Option<Held> {
+        if !self.resumable { return None; }
+        let Some(index) = self.pending.iter().position(|p| p.end > now && self.aliases
+            .get(&p.tuple.remote.ip()).is_some_and(|v| v.is_some_and(|lease|
+                lease.tag == p.event.tag && lease.slot == p.event.slot && lease.until > now))) else {
+            self.resumable = false;
+            return None;
+        };
+        self.pending.remove(index)
+    }
+
+    pub fn admit<A>(&mut self, now: u64, iface: (u32, u32), tuple: Tuple, packet: &[u8],
+                    owner: Option<Owner>, convert: impl FnOnce(IpAddr) -> Option<A>,
+                    mut occupied: impl FnMut(A, u16) -> bool) -> Result<(u16, Translation<A>), Decision>
+    where A: Copy {
+        let alias = tuple.remote.ip();
+        let Some(lease) = self.aliases.get(&alias).copied().flatten() else { return Err(Decision::Drop) };
+        let Some(peer) = convert(lease.peer) else { return Err(Decision::Drop) };
+        if let Some(index) = self.pending.iter().position(|p|
+            p.end > now && p.tuple == tuple && p.iface == iface) {
+            let cached = &self.pending[index];
+            let seq = if alias.is_ipv4() { 24..28 } else { 44..48 };
+            if Some(cached.owner) == owner && (tuple.protocol != 6
+                || cached.packet.get(seq.clone()) == packet.get(seq)) {
+                return Err(Decision::Held);
+            }
+            self.pending.remove(index);
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let token = owner.map_or(0, |id| (self.salt.hash_one(id) as u16).max(1));
+        let detail = u64::from(tuple.protocol) | ((if alias.is_ipv4() { 4 } else { 6 }) << 8)
+            | (lease.until.saturating_sub(now).div_ceil(1000) << 16)
+            | (u64::from(lease.source) << 24) | (u64::from(token) << 32) | (u64::from(self.sequence) << 48);
+        let mut event = FlowEvent { code: FlowEvent::AMBIGUOUS, slot: lease.slot, tag: lease.tag, detail };
+        let Some(owner) = owner else {
+            self.record(event);
+            return Err(Decision::Drop);
+        };
+        if now >= lease.until {
+            if self.pending.len() == WAITERS {
+                event.code = FlowEvent::UNVERIFIED;
+                self.record(event);
+                return Err(Decision::Drop);
+            }
+            event.code = FlowEvent::RENEW;
+            let requested = self.pending.iter().any(|p| p.end > now && p.tuple.remote.ip() == alias && p.requested);
+            self.pending.push_back(Held { packet: packet.into(), iface, tuple, owner,
+                end: now.saturating_add(HOLD_MS), event, requested });
+            return Err(Decision::Held);
+        }
+        // Distinct peers can share a local UDP port. Never route a late return
+        // for the last owner to its replacement on a recycled browser socket.
+        // Stay below the Windows default ephemeral range used by TLS probes.
+        let offset = (self.salt.hash_one(lease.tag) as u16).wrapping_add(self.sequence);
+        let Some(port) = (0..64u16).map(|i| 16384 + (offset.wrapping_add(i) & 0x7fff))
+            .find(|port| !occupied(peer, *port)) else {
+            self.record(event);
+            return Err(Decision::Drop);
+        };
+        event.code = FlowEvent::NEW;
+        if self.unanswered.len() == HISTORY { self.unanswered.pop_front(); }
+        self.unanswered.push_back((event, now.saturating_add(15_000)));
+        self.record(event);
+        Ok((lease.slot, Translation { peer, port, event, replied: false, reused: false }))
+    }
+}

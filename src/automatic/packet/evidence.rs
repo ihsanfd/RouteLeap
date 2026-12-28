@@ -35,6 +35,14 @@ struct Prefix {
     size: usize,
     bytes: Vec<u8>,
 }
+#[derive(PartialEq, Eq)]
+enum Path {
+    Direct,
+    Mapped,
+    // An outer name matched an installed rule, not a scoped DNS answer.
+    // Only an ACK-bound reset is useful; never feed this back into discovery.
+    Unscoped,
+}
 struct Attempt {
     tuple: Tuple,
     interface: u64,
@@ -46,7 +54,7 @@ struct Attempt {
     at: u64,
     last: u64,
     reported: bool,
-    mapped: bool,
+    path: Path,
 }
 // A passive transport attempt is only admitted after an unambiguous DNS
 // answer and an identified application. It never changes packet handling.
@@ -120,6 +128,10 @@ impl Evidence {
         if self.rules.len() <= index {
             self.rules.resize_with(index + 1, || None);
         }
+        if let Some(old) = self.rules[index].as_deref() && Some(old) != name {
+            self.attempts.retain(|a| a.path != Path::Unscoped || a.name != old);
+            self.signals.retain(|s| !matches!(s.reason, 4 | Signal::PUBLIC_RESET) || s.name != old);
+        }
         self.rules[index] = name.map(str::to_owned);
     }
 
@@ -142,7 +154,8 @@ impl Evidence {
         self.answers.retain(|a| now < a.until);
         self.transports.retain(|a| now.saturating_sub(a.at) < LIFE);
         self.attempts.retain(|a| {
-            now.saturating_sub(a.at) < LIFE && (!a.reported || now.saturating_sub(a.last) < 2000)
+            let limit = if a.path == Path::Unscoped { STALL } else { LIFE };
+            now.saturating_sub(a.at) < limit && (!a.reported || now.saturating_sub(a.last) < 2000)
         });
         self.seen.retain(|s| now < s.until);
         self.signals.retain(|s| now.saturating_sub(s.at) < LIFE);
@@ -250,6 +263,7 @@ impl Evidence {
         bytes: &[u8],
         controller: u32,
         learning: bool,
+        scoped: Option<u16>,
     ) {
         let Some(packet) = ip(bytes) else { return };
         if packet.protocol != 6 {
@@ -257,7 +271,7 @@ impl Evidence {
         }
         let Some(tuple) = tuple(&packet, true) else { return };
         let IpAddr::V4(addr) = tuple.remote.ip() else { return };
-        if tuple.remote.port() != 443 || !crate::client_hello::public(tuple.remote.ip()) {
+        if tuple.remote.port() != 443 || (scoped.is_none() && !crate::client_hello::public(tuple.remote.ip())) {
             return;
         }
         let Some(tcp) = packet.packet.get(packet.header..) else { return };
@@ -276,7 +290,11 @@ impl Evidence {
             return;
         }
         let Some(app) = owner::application(who) else { return };
-        let rule = self.rules.iter().flatten().any(|rule| rule == &name);
+        if let Some(slot) = scoped
+            && self.rules.get(usize::from(slot)).and_then(Option::as_deref) != Some(name.as_str()) {
+            return;
+        }
+        let rule = scoped.is_some() || self.rules.iter().flatten().any(|rule| rule == &name);
         if !rule && !owner::manual_selected(app) { return; }
         self.expire(now);
         // Already mapped browser traffic needs neither association nor a DoH refresh.
@@ -288,7 +306,7 @@ impl Evidence {
                 tuple, interface, name, app,
                 end: number(&tcp[4..8]).wrapping_add((tcp.len() - header) as u32),
                 server_next: number(&tcp[8..12]), prefix: Default::default(),
-                at: now, last: now, reported: false, mapped: true,
+                at: now, last: now, reported: false, path: Path::Mapped,
             });
         }
     }
@@ -302,7 +320,7 @@ impl Evidence {
         let header = usize::from(tcp[12] >> 4) * 4;
         if header < 20 || header > tcp.len() { return; }
         let Some(index) = self.attempts.iter().position(|a|
-            a.mapped && a.tuple == tuple && a.interface == interface && now.saturating_sub(a.at) < LIFE
+            a.path == Path::Mapped && a.tuple == tuple && a.interface == interface && now.saturating_sub(a.at) < LIFE
         ) else { return };
         let flags = tcp[13];
         let reason = if flags & 0x04 != 0 && flags & 0x10 != 0
@@ -413,6 +431,19 @@ impl Evidence {
         }
     }
 
+    fn direct_hello(&mut self, now: u64, addr: Ipv4Addr, mut attempt: Attempt) {
+        if known_block_page(IpAddr::V4(addr)) {
+            self.emit(now, &attempt.name, attempt.app, addr, 1);
+        } else if self.rules.iter().flatten().any(|rule| rule == &attempt.name) {
+            self.emit(now, &attempt.name, attempt.app, addr, 4);
+            if attempt.app != 0 { return; }
+            attempt.path = Path::Unscoped;
+        }
+        if self.attempts.len() < LIMIT {
+            self.attempts.push(attempt);
+        }
+    }
+
     fn tcp(
         &mut self,
         now: u64,
@@ -446,12 +477,22 @@ impl Evidence {
         let index = self
             .attempts
             .iter()
-            .position(|a| a.tuple == tuple && a.interface == interface
+            .position(|a| a.tuple == tuple && a.interface == interface && a.path != Path::Mapped
                 && now.saturating_sub(a.at) < LIFE
                 && (!a.reported || now.saturating_sub(a.last) < 2000));
         let IpAddr::V4(addr) = tuple.remote.ip() else {
             return;
         };
+        if let Some(i) = index && self.attempts[i].path == Path::Unscoped {
+            if !outbound && (flags & 0x05 != 0 || tcp.len() > header) {
+                let a = self.attempts.swap_remove(i);
+                if now.saturating_sub(a.at) < STALL && flags & 0x17 == 0x14
+                    && number(&tcp[8..12]) == a.end && number(&tcp[4..8]) == a.server_next {
+                    self.emit(now, &a.name, 0, addr, Signal::PUBLIC_RESET);
+                }
+            }
+            return;
+        }
         if outbound {
             let payload = &tcp[header..];
             // A visible TLS alert after ClientHello is a hint only, never
@@ -537,27 +578,13 @@ impl Evidence {
             let Some(app) = owner::application(who) else {
                 return;
             };
-            if known_block_page(IpAddr::V4(addr)) {
-                self.emit(now, &name, app, addr, 1);
-            } else if self.rules.iter().flatten().any(|rule| rule == &name) {
-                self.emit(now, &name, app, addr, 4);
-                return;
-            }
-            if self.attempts.len() < LIMIT {
-                self.attempts.push(Attempt {
-                    tuple,
-                    interface,
-                    name,
-                    app,
-                    end: start.wrapping_add(payload.len() as u32),
-                    server_next: number(&tcp[8..12]),
-                    prefix: Default::default(),
-                    at: now,
-                    last: now,
-                    reported: false,
-                    mapped: false,
-                });
-            }
+            self.direct_hello(now, addr, Attempt {
+                tuple, interface, name, app,
+                end: start.wrapping_add(payload.len() as u32),
+                server_next: number(&tcp[8..12]),
+                prefix: Default::default(),
+                at: now, last: now, reported: false, path: Path::Direct,
+            });
         } else if let Some(i) = index {
             let a = &mut self.attempts[i];
             let payload = &tcp[header..];
@@ -682,7 +709,7 @@ impl Evidence {
                 a.reported = true;
                 a.last = now;
                 if let IpAddr::V4(ip) = a.tuple.remote.ip() {
-                    stalled.push((a.name.clone(), a.app, ip, if a.mapped { 10 } else { 3 }));
+                    stalled.push((a.name.clone(), a.app, ip, if a.path == Path::Mapped { 10 } else { 3 }));
                 }
             }
         }

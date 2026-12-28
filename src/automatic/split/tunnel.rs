@@ -6,7 +6,7 @@ use super::{
 };
 use crate::automatic::{
     bridge::{Counts, DIRECT_OUT, Spec},
-    split::SessionStats,
+    split::{DesktopIssue, SessionStats},
 };
 use crate::tunnel::dns::{self, DnsCheck};
 use std::sync::{Arc, RwLock};
@@ -178,6 +178,8 @@ enum Request {
 }
 
 struct Panel<'a> {
+    #[cfg(feature = "desktop")]
+    target: crate::tunnel::profiles::Target,
     filters: crate::tunnel::filters::Rules,
     peer_addresses: fn(&str) -> io::Result<Vec<std::net::IpAddr>>,
     fallback: dns::Fallback,
@@ -237,8 +239,11 @@ fn selective_session(
     let routes = RwLock::new(learning::Routes::default());
     let dynamic = learning.is_some();
     let (send, requests) = mpsc::sync_channel(64);
+    let (renew, renewals) = mpsc::sync_channel(64);
     let send = Arc::new(send);
     if let Some(policy) = &mut learning {
+        policy.on_renew(renew);
+        policy.on_lookup(panel.map(|p| p.fallback));
         // The controller must not keep its own request channel alive.
         let wake = Arc::downgrade(&send);
         policy.on_preflight(move || {
@@ -274,6 +279,7 @@ fn selective_session(
         })?;
     }
     let stop = AtomicBool::new(false);
+    let release = panel.map(|_| Release::open()).transpose().map_err(super::cleanup_error)?;
     thread::scope(|scope| {
         let cancel = &stop;
         let table = &routes;
@@ -291,16 +297,15 @@ fn selective_session(
                         let policy = decision::Policy {
                             managed: !crate::routing::external_allowed(name) && !crate::routing::forced(name),
                             excluded: crate::routing::direct(name),
-                            // Saved automatic rules start as hints on a new network.
-                            required: panel.is_some() && (crate::routing::forced(name)
-                                || (!crate::routing::learning() && crate::routing::saved(name))),
+                            // Request fresh verification on demand, including names outside the warm set.
+                            required: panel.is_some() && (crate::routing::forced(name) || crate::routing::saved(name)),
                             available: true,
                             learning: crate::routing::learning(),
                         };
                         policy.path(table.read().is_ok_and(|r| r.contains(name))) == decision::Path::Tunnel
                     },
                     |check| send.try_send(Request::Check(check)).is_ok(),
-                    (v6, |check| send.try_send(Request::Family(check)).is_ok()),
+                    (v6, |check| send.try_send(Request::Family(check)).is_ok(), &renewals),
                 );
             }
             dns::run(local, upstream, cancel, |ip, ttl| {
@@ -317,6 +322,7 @@ fn selective_session(
             let mut check = 0;
             let publish_deadline = now().saturating_add(2_000);
             let mut published = false;
+            let mut published_proof = None;
             #[cfg(feature = "desktop")]
             let mut seen_verified = false;
             let mut next_publish = 0;
@@ -343,10 +349,7 @@ fn selective_session(
                         }
                         seen_verified = true;
                     }
-                    let repair = crate::doctor::take_reconnect();
-                    if port_recovery.is_some()
-                        && (repair || (!seen_verified && matches!(health, "tls-failed" | "no-path")))
-                    {
+                    if crate::doctor::take_reconnect() {
                         return Err(io::Error::other(PortReconnect));
                     }
                 }
@@ -361,16 +364,20 @@ fn selective_session(
                         next_publish = 0;
                     }
                     publish_interval = interval;
+                    let bytes = counters.bytes();
+                    let proof = learning.as_mut().and_then(|policy| policy.heartbeat(bytes));
                     if let (Some(p), Some(policy)) = (panel, &learning)
-                        && (published || !policy.restoring() || now() >= publish_deadline)
-                        && (now() >= next_publish || crate::routing::take_sample_request())
+                        && (proof != published_proof || !policy.restoring() || published || now() >= publish_deadline)
+                        && (proof != published_proof || now() >= next_publish || crate::routing::take_sample_request())
                     {
                         published = true;
+                        published_proof = proof;
                         next_publish = now().saturating_add(interval);
                         let c = tick.bridge.ok_or(io::ErrorKind::InvalidData)?;
-                        let [tx, rx] = counters.bytes();
+                        let [tx, rx] = bytes;
                         let [drops, errors, rekeys] = counters.health();
                         (p.publish)(Some(SessionStats {
+                            proof,
                             rules: policy.active_count(),
                             tx,
                             rx,
@@ -448,8 +455,11 @@ fn selective_session(
         drop(learning);
         let drain = if dynamic {
             let drain = worker.drain_bridge();
-            let removed = wait_policy_release();
-            drain.and(removed)
+            let removed = match release {
+                Some(marker) => marker.confirm(),
+                None => wait_policy_release(),
+            };
+            drain.and(removed).map_err(super::cleanup_error)
         } else {
             Ok(())
         };
@@ -459,6 +469,30 @@ fn selective_session(
             .map_err(|_| io::Error::other("resolver panic"))?;
         drain.and(dns_result).and(result)
     })
+}
+
+// Retain the specific guardian's event through teardown; another session's
+// marker (or a handle disappearing on crash) cannot certify this rollback.
+struct Release(std::os::windows::io::OwnedHandle);
+
+impl Release {
+    fn open() -> io::Result<Self> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::OpenEventW;
+        let handle = unsafe { OpenEventW(0x0010_0000, 0, windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive")) };
+        if handle.is_null() { return Err(io::Error::last_os_error()); }
+        Ok(Self(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) }))
+    }
+
+    fn confirm(self) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 32_000) } {
+            0 => Ok(()),
+            windows_sys::Win32::Foundation::WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 fn wait_policy_release() -> io::Result<()> {
@@ -531,16 +565,13 @@ pub fn tunnel_test(command: &str, options: &[String], resolve: Resolve) -> io::R
     run(selective, endurance, automatic, resolve, None, 0)
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Debug)]
 struct PortReconnect;
-#[cfg(feature = "desktop")]
 impl std::fmt::Display for PortReconnect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("tunnel health check failed")
     }
 }
-#[cfg(feature = "desktop")]
 impl std::error::Error for PortReconnect {}
 
 #[derive(Debug)]
@@ -558,58 +589,64 @@ fn is_port_error<T: std::error::Error + 'static>(error: &io::Error) -> bool {
 }
 
 #[cfg(feature = "desktop")]
-pub fn run_desktop(
-    resolve: fn(&str) -> io::Result<Ipv4Addr>,
-    peer_addresses: fn(&str) -> io::Result<Vec<std::net::IpAddr>>,
-    fallback: dns::Fallback,
-    prewarm: fn(),
-    stop: &AtomicBool,
-    resumes: &AtomicU64,
-    publish: &(dyn Fn(Option<SessionStats>) + Sync),
-) -> io::Result<()> {
+pub struct Desktop<'a> {
+    pub target: crate::tunnel::profiles::Target,
+    pub port: usize,
+    pub resolve: Resolve,
+    pub peer_addresses: ResolveAll,
+    pub fallback: dns::Fallback,
+    pub prewarm: fn(),
+    pub stop: &'a AtomicBool,
+    pub resumes: &'a AtomicU64,
+    pub publish: &'a (dyn Fn(Option<SessionStats>) + Sync),
+}
+
+#[cfg(feature = "desktop")]
+pub fn desktop_ready() -> io::Result<()> {
+    require_wiresock_closed()?;
+    launch::prepare(true, true)?;
+    crate::routing::readiness()?;
+    crate::tunnel::filters::Rules::load()?;
+    crate::automatic::service_health()
+}
+
+#[cfg(feature = "desktop")]
+pub fn cleanup_ready() -> io::Result<()> {
+    wait_policy_release()?;
+    super::divert::require_absent()?;
+    crate::automatic::nrpt::require_clear()
+}
+
+#[cfg(feature = "desktop")]
+pub fn reconcile() -> io::Result<()> {
+    wait_policy_release()?;
+    super::divert::require_absent()?;
+    // The service takes the worker lock and validates the exact namespace,
+    // comment and resolver of every owned rule before removing any of them.
+    crate::automatic::repair_dns()
+}
+
+#[cfg(feature = "desktop")]
+pub fn run_desktop(attempt: Desktop<'_>) -> io::Result<()> {
+    let Desktop { target, port, resolve, peer_addresses, fallback, prewarm, stop, resumes, publish } = attempt;
     crate::routing::reload()?;
-    let mut panel = Panel {
-        filters: crate::tunnel::filters::Rules::load()?,
-        stop,
-        resumes,
-        resume_at_start: resumes.load(Ordering::Acquire),
-        peer_addresses,
-        fallback,
-        prewarm,
-        publish,
+    let panel = Panel {
+        target, filters: crate::tunnel::filters::Rules::load()?, stop, resumes,
+        resume_at_start: resumes.load(Ordering::Acquire), peer_addresses, fallback, prewarm, publish,
     };
-    let mut last_restart: Option<Instant> = None;
-    let mut port = 0;
-    loop {
-        crate::routing::set_internet("pending");
-        let options = AutoOptions { interval: None, controls: false, resolve };
-        let result = run(true, false, Some(options), resolve, Some(&panel), port);
-        crate::routing::publish(None, Vec::new());
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if result.as_ref().is_err_and(|e| is_port_error::<PortHandshake>(e) || is_port_error::<PortReconnect>(e)) {
-            if port < 3 {
-                port += 1;
-                crate::doctor::port_status("trying");
-                continue;
-            }
-            crate::doctor::port_status("failed");
-            return Err(io::Error::other("No compatible WARP UDP port passed the connection health check"));
-        }
-        if !result.as_ref().is_err_and(bridge::NetworkChanged::matches)
-            || last_restart.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-        {
-            return result;
-        }
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        // Never retry a failed cleanup or a flapping interface.
-        last_restart = Some(Instant::now());
-        panel.resume_at_start = resumes.load(Ordering::Acquire);
-        prewarm();
-    }
+    crate::routing::set_internet("pending");
+    let options = AutoOptions { interval: None, controls: false, resolve };
+    let result = run(true, false, Some(options), resolve, Some(&panel), port);
+    crate::routing::network_changed();
+    crate::routing::set_internet("pending");
+    result.map_err(|e| {
+        if is_port_error::<PortHandshake>(&e) || is_port_error::<PortReconnect>(&e) {
+            crate::doctor::port_status(if port == 3 { "failed" } else { "trying" });
+            io::Error::new(io::ErrorKind::TimedOut, DesktopIssue::Port)
+        } else if bridge::NetworkChanged::matches(&e) {
+            io::Error::new(io::ErrorKind::NetworkUnreachable, DesktopIssue::Network)
+        } else { e }
+    })
 }
 
 fn run(
@@ -623,7 +660,7 @@ fn run(
     if !standard_user() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let cancelled = || panel.is_some_and(|p| p.stop.load(Ordering::Acquire));
+    let cancelled = || panel.map_or_else(super::cancelled, |p| p.stop.load(Ordering::Acquire));
     if cancelled() {
         return Ok(());
     }
@@ -635,9 +672,7 @@ fn run(
     let servers: Arc<[(u32, Ipv4Addr)]> = if automatic.is_some() {
         let servers = probe::servers();
         if servers.is_empty() {
-            return Err(io::Error::other(
-                "No physical IPv4 DNS server; NRPT not attempted",
-            ));
+            return Err(io::ErrorKind::NetworkUnreachable.into());
         }
         servers.into()
     } else {
@@ -646,7 +681,11 @@ fn run(
     let _locks = launch::prepare(true, true)?;
     let _handler = panel.is_none().then(console::handler).transpose()?;
     let mut profile = if let Some(desktop) = panel {
-        crate::tunnel::profiles::load(desktop.peer_addresses)?
+        #[cfg(feature = "desktop")]
+        let profile = crate::tunnel::profiles::load_target(desktop.target, desktop.peer_addresses)?;
+        #[cfg(not(feature = "desktop"))]
+        let profile = crate::tunnel::profiles::load(desktop.peer_addresses)?;
+        profile
     } else {
         let path = std::env::var_os("ROUTELEAP_TUNNEL_PROFILE").ok_or(io::ErrorKind::NotFound)?;
         let config = TunnelConfig::load(Path::new(&path), |name| resolve(name).map(Into::into))?;
@@ -718,7 +757,11 @@ fn run(
         (false, _) => now() + 60_000,
     };
     let counters = Counters::default();
-    let result = session(trial, |worker| {
+    let result = session(trial, &cancelled, |worker| {
+        #[cfg(feature = "desktop")]
+        if panel.is_some() {
+            crate::tunnel::events::current(crate::tunnel::events::Event::WorkerReady, 1);
+        }
         require_wiresock_closed()?;
         let mut pipe = worker.data.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let stop = AtomicBool::new(false);
@@ -729,6 +772,9 @@ fn run(
                 crate::routing::network_changed();
             }
             (panel.prewarm)();
+            #[cfg(feature = "desktop")]
+            let refreshed = crate::tunnel::profiles::load_target(panel.target, panel.peer_addresses)?;
+            #[cfg(not(feature = "desktop"))]
             let refreshed = crate::tunnel::profiles::load(panel.peer_addresses)?;
             let same = refreshed.endpoint() == original_endpoint;
             if same {
@@ -771,13 +817,17 @@ fn run(
             drop(halt);
             let pump_result = pump.join()
                 .map_err(|_| io::Error::other("tunnel pump failed"))?;
+            if probes.as_ref().is_err_and(|e| e.get_ref().is_some_and(|c| c.is::<DesktopIssue>())) {
+                return probes;
+            }
             if worker.emergency_requested() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if panel.is_some_and(|p| p.stop.load(Ordering::Acquire)) {
-                return Ok(());
-            }
+            if cancelled() { return Ok(()); }
             pump_result?;
+            if !compatible && probes.as_ref().is_err_and(|e| e.get_ref().is_some_and(|c| c.is::<PortReconnect>())) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             probes
         });
         if panel.is_none() {
@@ -792,17 +842,17 @@ fn run(
         result
     });
     if selective {
-        wait_policy_release()?;
+        wait_policy_release().map_err(super::cleanup_error)?;
+        #[cfg(feature = "desktop")]
+        if panel.is_some() && !result.as_ref().is_err_and(|e| {
+            e.get_ref().and_then(|source| source.downcast_ref::<super::super::DesktopIssue>())
+                == Some(&super::super::DesktopIssue::Cleanup)
+        }) {
+            crate::tunnel::events::current(crate::tunnel::events::Event::Cleanup, 1);
+        }
     }
     if panel.is_none() {
         counters.report();
-    }
-    if let Some(panel) = panel
-        && result.as_ref().is_err_and(bridge::NetworkChanged::matches)
-    {
-        (panel.publish)(None);
-        crate::routing::publish(None, Vec::new());
-        bridge::wait_for_route(profile.endpoint(), panel.stop)?;
     }
     result.map(drop)
 }

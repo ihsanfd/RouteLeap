@@ -22,6 +22,8 @@ mod host;
 #[cfg(all(windows, not(routeleap_setup)))]
 mod product;
 #[cfg(all(windows, not(routeleap_setup)))]
+mod recovery;
+#[cfg(all(windows, not(routeleap_setup)))]
 mod update;
 #[cfg(windows)]
 mod startup;
@@ -37,23 +39,47 @@ fn main() -> std::io::Result<()> {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     use std::os::windows::fs::OpenOptionsExt;
-    let _running = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
-        .open(std::env::current_exe()?)?;
     let mut args = std::env::args_os().skip(1);
     let arg = args.next();
     if args.next().is_some() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    match arg.as_deref().map(|s| s.to_str().unwrap_or_default()) {
-        None | Some("panel") => product::run(product::Launch::Panel),
-        Some("first-connection") => product::run(product::Launch::Connect),
-        Some("auto-login") if daily::startup(None)? => product::run(product::Launch::Login),
-        Some(value) if value.starts_with("--first-launch=") => product::run(product::Launch::Panel),
-        _ => Err(std::io::ErrorKind::InvalidInput.into()),
+    let argument = arg.as_deref().map(|s| s.to_str().unwrap_or_default());
+    if let Some(value) = argument.filter(|s| s.starts_with("watch-panel=")) {
+        return recovery::watch(value);
     }
+    let _running = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(std::env::current_exe()?)?;
+    let launch = match argument {
+        None | Some("panel") => product::Launch::Panel,
+        Some("first-connection") => product::Launch::Connect,
+        Some(value @ ("auto-login" | "login" | "recover-panel")) => {
+            match daily::status() {
+                Ok(mode) if startup_allowed(value, mode) => product::Launch::Login,
+                Ok(_) => return Ok(()),
+                // Show an error rather than silently abandoning the session.
+                // Only the controller may authorize a delayed login.
+                Err(_) => product::Launch::Login,
+            }
+        }
+        Some(value) if value.starts_with("--first-launch=") => product::Launch::Panel,
+        _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+    };
+    let result = product::run(launch);
+    let _ = recovery::register(false);
+    result
 }
+
+#[cfg(all(windows, not(routeleap_setup)))]
+fn startup_allowed(argument: &str, mode: startup::Status) -> bool {
+    matches!((argument, mode),
+        ("auto-login" | "recover-panel", startup::Status::Automatic)
+        | ("login" | "recover-panel", startup::Status::Legacy))
+}
+
+#[cfg(all(windows, test, not(routeleap_setup)))]
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {

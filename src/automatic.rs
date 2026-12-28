@@ -32,11 +32,12 @@ mod approval;
 #[cfg(windows)]
 mod launch;
 
+// Fixed public controls, independent of saved rules and field trials.
 pub const DIAGNOSTIC_HOSTS: [&str; 4] = [
-    "updates.discord.com",
-    "discord.com",
-    "gateway.discord.gg",
-    "pastebin.com",
+    "www.mozilla.org",
+    "www.microsoft.com",
+    "www.cloudflare.com",
+    "www.iana.org",
 ];
 
 /// The resolver transport and the packet filters must agree on these endpoints.
@@ -103,6 +104,17 @@ pub fn resume_event() -> io::Result<OwnedHandle> {
 #[cfg(all(windows, feature = "desktop"))]
 pub fn repair_dns() -> io::Result<()> {
     launch::repair_dns()
+}
+
+#[cfg(all(windows, feature = "desktop"))]
+pub fn network_ready() -> io::Result<()> {
+    watchdog::require_network(true)
+}
+
+/// Read SCM state without opening a session, starting the service or waiting for boot.
+#[cfg(all(windows, feature = "desktop"))]
+pub fn service_ready() -> io::Result<()> {
+    service::service_pid().map(drop)
 }
 
 /// Verify the authenticated panel-to-SCM request channel without changing state.
@@ -182,7 +194,7 @@ pub struct Stats {
     pub reset_hops: Option<[u8; 2]>,
 }
 
-const WORKER_VERSION: u32 = 0x524c_0009;
+const WORKER_VERSION: u32 = 0x524c_000a;
 const HOPS: usize = 14 * size_of::<u32>();
 type WorkerFrame = [u8; HOPS + 2];
 

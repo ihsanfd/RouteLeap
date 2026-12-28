@@ -88,6 +88,17 @@ impl Journal {
     }
 }
 
+fn valid_service_state(state: [u8; 6]) -> bool {
+    match state[0] {
+        0 => state == [0; 6],
+        1 => state[5] <= 1 && matches!(u32::from_le_bytes(state[1..5].try_into().unwrap()), 2..=4),
+        // Only a running auto-start registration can acquire a new policy.
+        2 => state == [2, 2, 0, 0, 0, 1],
+        _ => false,
+    }
+}
+
+
 // A recovery never retries the update. It either finishes an already committed
 // transaction or restores the pinned previous installation, then returns an
 // error asking the caller to invoke setup again deliberately.
@@ -157,15 +168,7 @@ pub(super) fn recover(root: &Path, dir: &Path, previous: &Path) -> io::Result<bo
     let record = fs::read(&state_path)?;
     let state: [u8; 6] = record[..6].try_into().unwrap();
     let expected: [u8; 32] = record[6..].try_into().unwrap();
-    if state[0] > 1
-        || state[5] > 1
-        || (state[0] == 0 && state != [0; 6])
-        || (state[0] == 1
-            && !matches!(
-                u32::from_le_bytes(state[1..5].try_into().unwrap()),
-                2 | 3 | 4
-            ))
-    {
+    if !valid_service_state(state) {
         return Err(invalid("Kurtarma durumu geçersiz / Invalid recovery state"));
     }
     if candidate.try_exists()? {

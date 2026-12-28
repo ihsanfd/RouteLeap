@@ -22,7 +22,8 @@ use windows_sys::Win32::{
     Foundation::{
         DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, ERROR_NO_DATA, ERROR_PIPE_BUSY,
         ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, ERROR_REVISION_MISMATCH,
-        ERROR_SERVICE_ALREADY_RUNNING, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
+        ERROR_PROCESS_ABORTED, ERROR_SERVICE_NEVER_STARTED, ERROR_SERVICE_NOT_ACTIVE, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
     },
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
@@ -146,50 +147,56 @@ impl Drop for Service {
         }
     }
 }
-fn service_pid() -> io::Result<u32> {
+fn ready_pid(start: u32, status: &SERVICE_STATUS_PROCESS) -> io::Result<u32> {
+    // An auto-start service may not have run yet at login, or SCM may have
+    // queued a restart after losing the process. Never start it from here.
+    if start != SERVICE_DISABLED {
+        match status.dwCurrentState {
+            SERVICE_RUNNING if status.dwProcessId != 0 => return Ok(status.dwProcessId),
+            SERVICE_START_PENDING => return Err(io::ErrorKind::WouldBlock.into()),
+            SERVICE_STOPPED
+                if start == SERVICE_AUTO_START
+                    && matches!(
+                        status.dwWin32ExitCode,
+                        ERROR_SERVICE_NEVER_STARTED | ERROR_PROCESS_ABORTED
+                    ) =>
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            _ => {}
+        }
+    }
+    Err(io::Error::from_raw_os_error(ERROR_SERVICE_NOT_ACTIVE as i32))
+}
+
+pub(super) fn service_pid() -> io::Result<u32> {
     unsafe {
         let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
             return Err(io::Error::last_os_error());
         }
         let manager = Service(scm);
-        let raw = OpenServiceW(manager.0, NAME, SERVICE_QUERY_STATUS | SERVICE_START);
+        let raw = OpenServiceW(manager.0, NAME, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
         let service = Service(raw);
-        let until = Instant::now() + MAX_WAIT;
-        let mut start = true;
-        loop {
-            let mut status = SERVICE_STATUS_PROCESS::default();
-            let mut size = 0;
-            if QueryServiceStatusEx(
+        let mut config = [0u64; 1024]; // QueryServiceConfigW's aligned 8 KiB maximum.
+        let raw = config.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        let mut size = 0;
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        if QueryServiceConfigW(service.0, raw, size_of_val(&config) as u32, &mut size) == 0
+            || QueryServiceStatusEx(
                 service.0,
                 SC_STATUS_PROCESS_INFO,
                 (&raw mut status).cast(),
                 size_of_val(&status) as u32,
                 &mut size,
             ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            match status.dwCurrentState {
-                SERVICE_RUNNING if status.dwProcessId != 0 => return Ok(status.dwProcessId),
-                SERVICE_STOPPED if start => {
-                    start = false;
-                    if StartServiceW(service.0, 0, null()) == 0 {
-                        let error = io::Error::last_os_error();
-                        if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
-                            return Err(error);
-                        }
-                    }
-                }
-                SERVICE_START_PENDING if Instant::now() < until => {
-                    std::thread::sleep(Duration::from_millis(80))
-                }
-                _ => return Err(io::Error::other("RouteLeap service unavailable")),
-            }
+        {
+            return Err(io::Error::last_os_error());
         }
+        ready_pid((*raw).dwStartType, &status)
     }
 }
 
@@ -462,7 +469,7 @@ impl Session {
         }
         Ok(remote as usize)
     }
-    fn supervise(&self, events: &Events) {
+    fn service_stopping(&self, events: &Events) -> bool {
         let handles = [
             events.stop.as_raw_handle(),
             self.panel.as_raw_handle(),
@@ -472,7 +479,7 @@ impl Session {
         loop {
             let wake = unsafe { WaitForMultipleObjects(4, handles.as_ptr(), 0, INFINITE) };
             if wake != 3 {
-                break;
+                return wake == 0;
             }
             let resume = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, RESUME) };
             if !resume.is_null() {
@@ -551,13 +558,16 @@ fn receive(pipe: &mut File, buf: &mut [u8]) -> io::Result<usize> {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
-fn admit(pipe: &mut File) -> Option<Session> {
+fn admit(pipe: &mut File, events: &Events) -> Option<Session> {
     let mut request = [0; HEADER + 1];
     let mut session = None;
     let answer = (|| -> Result<usize, u32> {
         let n = receive(pipe, &mut request).map_err(|_| ERROR_INVALID_DATA)?;
         let command = Request::decode(&request[..n])?;
         let panel = client(pipe.as_raw_handle()).map_err(|_| ERROR_ACCESS_DENIED)?;
+        if unsafe { WaitForSingleObject(events.stop.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+            return Err(ERROR_SERVICE_NOT_ACTIVE);
+        }
         let error = |e: io::Error| e.raw_os_error().unwrap_or(31) as u32;
         match command {
             Request::Health => Ok(0),
@@ -602,8 +612,14 @@ fn run(status_handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
         if unsafe { ConnectNamedPipe(raw, null_mut()) } == 0 {
             match io::Error::last_os_error().raw_os_error().map(|x| x as u32) {
                 Some(ERROR_PIPE_CONNECTED) => {
-                    if let Some(session) = admit(&mut pipe) {
-                        session.supervise(events);
+                    if let Some(session) = admit(&mut pipe, events)
+                        && session.service_stopping(events)
+                    {
+                        // Publish the operator's intent before Drop signals
+                        // the same drain event used by the guardian on faults.
+                        status(status_handle, SERVICE_STOP_PENDING, 0)?;
+                        drop(session);
+                        return cleanup();
                     }
                 }
                 Some(ERROR_PIPE_LISTENING) => {

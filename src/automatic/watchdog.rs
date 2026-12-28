@@ -489,6 +489,14 @@ pub(crate) fn watchdog() -> io::Result<()> {
         rules.cleanup()?;
     }
     #[cfg(feature = "dev-live")]
+    if let Some(marker) = &_nrpt_event {
+        // Disappearance alone is not proof: a crashed guardian also loses its handle.
+        // Only the owning guardian can acknowledge its exact tagged DNS rollback.
+        if unsafe { SetEvent(marker.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(feature = "dev-live")]
     drop(_nrpt_event);
     #[cfg(feature = "dev-live")]
     stopped?;

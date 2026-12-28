@@ -48,6 +48,20 @@ const V035: [&str; 9] = {
     hashes
 };
 
+const V036: [&str; 9] = {
+    let mut hashes = BETA2;
+    hashes[0] = "2670278c3f8bb764d9043030cd63d4c35644a2978163c2e25dcf0edd2eac519a";
+    hashes[1] = "4194f24b93fc305407c556b1b95ebb1690e5f95999a202a5b1ab5656fcb109aa";
+    hashes
+};
+
+const V037: [&str; 9] = {
+    let mut hashes = BETA2;
+    hashes[0] = "b0cac31ac90358cea4612c229d10c2a5c9b146ea70e8385734f260fb2aafda57";
+    hashes[1] = "0a179dcd1b34ae08fc96648b6257b19b72e715d1880340ebb1625efa2dfd7e7b";
+    hashes
+};
+
 pub(super) fn previous(record: &[u8]) -> Option<&'static str> {
     [
         ("0.3.0-beta.2", &BETA2),
@@ -56,6 +70,8 @@ pub(super) fn previous(record: &[u8]) -> Option<&'static str> {
         ("0.3.3", &V033),
         ("0.3.4", &V034),
         ("0.3.5", &V035),
+        ("0.3.6", &V036),
+        ("0.3.7", &V037),
     ]
     .into_iter()
     .find_map(|(version, hashes)| matches(record, hashes).then_some(version))

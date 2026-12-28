@@ -4,6 +4,8 @@ mod config;
 #[cfg(any(not(test), feature = "dev-live"))]
 pub mod profiles;
 #[cfg(all(windows, feature = "desktop"))]
+pub mod events;
+#[cfg(all(windows, feature = "desktop"))]
 pub mod enroll;
 #[cfg(all(windows, feature = "dev-live"))]
 pub(crate) mod dns;

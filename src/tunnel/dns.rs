@@ -12,7 +12,7 @@ mod book;
 mod forward;
 mod physical_tcp;
 mod tcp;
-pub(crate) use forward::{DnsCheck, DnsCheck6, DnsDecision, DirectFailure, Fallback, forward};
+pub(crate) use forward::{DnsCheck, DnsCheck6, DnsDecision, DirectFailure, Fallback, Renew, forward};
 
 const MAX_PACKET: usize = 4096;
 const MAX_TTL: u32 = 60;

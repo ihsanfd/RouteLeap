@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Fixed-size messages carried only by the authenticated supervisor pipes.
-use std::{io, net::{Ipv4Addr, Ipv6Addr}};
+use std::{io, net::{IpAddr, Ipv4Addr, Ipv6Addr}};
 
 pub(crate) const SLOTS: usize = 2048;
 const MAX_NAME: usize = 253;
@@ -11,7 +11,62 @@ const SIGNAL_START: usize = 2 * MASK_BYTES + 8;
 const LABEL_START: usize = SIGNAL_START + 21 + MAX_NAME;
 const HASH_START: usize = LABEL_START + MAX_NAME;
 const OBS_START: usize = HASH_START + 65;
-pub(crate) const FEEDBACK_LEN: usize = OBS_START + 25;
+const FLOW_START: usize = OBS_START + 25;
+const ALIAS_START: usize = FLOW_START + 19;
+pub(crate) const FEEDBACK_LEN: usize = ALIAS_START + 17;
+
+// No host, address, PID, process name or content in flow telemetry.
+// Bits 0..7: protocol, 8..15: family, 16..23: lease seconds, 24..27:
+// source, 28..31: rule (controller), 32..47: owner, 48..63: flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlowEvent {
+    pub code: u8,
+    pub slot: u16,
+    pub tag: u64,
+    pub detail: u64,
+}
+impl FlowEvent {
+    pub const NEW: u8 = 1;
+    pub const RESPONSE: u8 = 2;
+    pub const REUSED: u8 = 3;
+    pub const DIRECT: u8 = 4;
+    pub const RENEW: u8 = 5;
+    pub const AMBIGUOUS: u8 = 6;
+    pub const UNVERIFIED: u8 = 7;
+    pub const RESET: u8 = 8;
+    pub const DIRECT_RESPONSE: u8 = 9;
+    pub const DIRECT_REUSE: u8 = 10;
+    pub const DIRECT_RESET: u8 = 11;
+    // Local journal only: the controller binds these signals to a current rule.
+    pub const PUBLIC_ADDRESS: u8 = 12;
+    pub const PUBLIC_RESET: u8 = 13;
+
+    pub fn anonymous(&self) -> bool {
+        matches!(self.code, Self::DIRECT | Self::DIRECT_RESPONSE | Self::DIRECT_REUSE | Self::DIRECT_RESET)
+    }
+}
+
+fn put_ip(bytes: &mut [u8], ip: IpAddr) {
+    match ip {
+        IpAddr::V4(ip) => {
+            bytes[0] = 4;
+            bytes[1..5].copy_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            bytes[0] = 6;
+            bytes[1..17].copy_from_slice(&ip.octets());
+        }
+    }
+}
+
+fn get_ip(bytes: &[u8]) -> io::Result<IpAddr> {
+    match bytes[0] {
+        4 if bytes[5..17] == [0; 12] =>
+            Ok(Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[1..5]).unwrap()).into()),
+        6 => Ok(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[1..17]).unwrap()).into()),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
 
 // A lookup accelerator only: admission requires the canonical SHA-256 digest,
 // PID, process creation time and authenticated logon. No path crosses the pipe.
@@ -80,6 +135,10 @@ pub(crate) struct Signal {
     pub reason: u8,
     pub at: u64,
 }
+impl Signal {
+    // 12 is reserved for a controller-local comparison (early TLS EOF).
+    pub const PUBLIC_RESET: u8 = 13;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SlotMask([u64; SLOTS / 64]);
@@ -127,6 +186,8 @@ pub(crate) struct Feedback {
     pub app_hash: Option<[u8; 32]>,
     pub app_root: Option<[u8; 32]>,
     pub observation: Option<Observation>,
+    pub flow: Option<FlowEvent>,
+    pub alias: Option<IpAddr>,
     pub conflict: bool,
 }
 impl std::fmt::Debug for Feedback {
@@ -148,6 +209,16 @@ fn decode_name(bytes: &[u8]) -> io::Result<&str> {
 }
 impl Feedback {
     pub(crate) fn encode(&self, buf: &mut [u8]) -> io::Result<()> {
+        buf[FLOW_START..].fill(0);
+        if let Some(event) = self.flow {
+            buf[FLOW_START] = event.code;
+            buf[FLOW_START + 1..FLOW_START + 3].copy_from_slice(&event.slot.to_le_bytes());
+            buf[FLOW_START + 3..FLOW_START + 11].copy_from_slice(&event.tag.to_le_bytes());
+            buf[FLOW_START + 11..ALIAS_START].copy_from_slice(&event.detail.to_le_bytes());
+        }
+        if let Some(ip) = self.alias {
+            put_ip(&mut buf[ALIAS_START..], ip);
+        }
         self.active.encode(&mut buf[..MASK_BYTES]);
         self.installed.encode(&mut buf[MASK_BYTES..2 * MASK_BYTES]);
         buf[2 * MASK_BYTES..2 * MASK_BYTES + 4].copy_from_slice(&self.probes.to_le_bytes());
@@ -188,7 +259,7 @@ impl Feedback {
     pub(crate) fn decode(buf: &[u8]) -> io::Result<Self> {
         let signal = match buf[SIGNAL_START] {
             0 | 255 => None,
-            reason @ (1..=4 | 7 | 9..=11) => Some(Signal {
+            reason @ (1..=4 | 7 | 9..=11 | Signal::PUBLIC_RESET) => Some(Signal {
                 name: decode_name(&buf[SIGNAL_START + 21..LABEL_START])?.to_owned(),
                 reason,
                 app: u64::from_le_bytes(buf[SIGNAL_START + 1..SIGNAL_START + 9].try_into().unwrap()),
@@ -224,6 +295,20 @@ impl Feedback {
                     tcp_out: count(0), tcp_in: count(1), udp_out: count(2), udp_in: count(3),
                 }
             }),
+            flow: match buf[FLOW_START] {
+                0 => None,
+                code @ 1..=11 => {
+                    let slot = u16::from_le_bytes(buf[FLOW_START + 1..FLOW_START + 3].try_into().unwrap());
+                    let tag = u64::from_le_bytes(buf[FLOW_START + 3..FLOW_START + 11].try_into().unwrap());
+                    if usize::from(slot) >= SLOTS || tag == 0 {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    Some(FlowEvent { code, slot, tag,
+                        detail: u64::from_le_bytes(buf[FLOW_START + 11..ALIAS_START].try_into().unwrap()) })
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            },
+            alias: if buf[ALIAS_START] == 0 { None } else { Some(get_ip(&buf[ALIAS_START..])?) },
             conflict: buf[SIGNAL_START] == 255,
             active: SlotMask::decode(&buf[..MASK_BYTES]),
             installed: SlotMask::decode(&buf[MASK_BYTES..2 * MASK_BYTES]),
@@ -269,8 +354,8 @@ pub(crate) enum Change {
     Add(u16, String, u64),
     Associate(u16, u64),
     Map(u16, Ipv4Addr, u32, u64),
-    Answer(u16, Ipv4Addr, u32, u64),
-    Map6(u16, Ipv6Addr, u32, u64),
+    // Absolute GetTickCount64 deadline: IPC stalls cannot add to the proof TTL.
+    Answer(u16, IpAddr, u64, u64, u8),
     Remove(u16),
     Direct(Ipv4Addr, u32, u64),
     Direct6(Ipv6Addr, u32, u64),
@@ -352,17 +437,19 @@ impl Change {
                 (2, *slot, *app)
             }
             Self::Associate(slot, app) => (3, *slot, *app),
-            Self::Map(slot, ip, ttl, tag) | Self::Answer(slot, ip, ttl, tag) => {
+            Self::Map(slot, ip, ttl, tag) => {
                 b[12..20].copy_from_slice(&tag.to_le_bytes());
-                let op = if matches!(self, Self::Answer(..)) {19} else {4};
-                (op, *slot, u64::from(ip.to_bits()) | (u64::from(*ttl) << 32))
+                (4, *slot, u64::from(ip.to_bits()) | (u64::from(*ttl) << 32))
             }
-            Self::Map6(slot, ip, ttl, tag) => {
-                if !crate::client_hello::public((*ip).into()) || super::known_block_page((*ip).into())
-                    || !(1..=60).contains(ttl) { return Err(io::ErrorKind::InvalidInput.into()); }
-                b[12..28].copy_from_slice(&ip.octets());
-                b[28..36].copy_from_slice(&tag.to_le_bytes());
-                (16, *slot, u64::from(*ttl))
+            Self::Answer(slot, ip, until, tag, source) => {
+                if !crate::client_hello::public(*ip) || super::known_block_page(*ip)
+                    || *until == 0 || *tag == 0 || !matches!(source, 1 | 2 | 5) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                b[12..20].copy_from_slice(&tag.to_le_bytes());
+                put_ip(&mut b[20..37], *ip);
+                b[37] = *source;
+                (19, *slot, *until)
             }
             Self::Direct6(ip, ttl, tag) => {
                 if !crate::client_hello::public((*ip).into()) || super::known_block_page((*ip).into())
@@ -412,7 +499,6 @@ impl Change {
         let public6 = crate::client_hello::public(ip6.into()) && !super::known_block_page(ip6.into());
         let tag6 = u64::from_le_bytes(b[28..36].try_into().unwrap());
         match b[1] {
-            16 if public6 && (1..=60).contains(&value) => Ok(Self::Map6(slot, ip6, value as u32, tag6)),
             17 if slot == 0 && public6 && (1..=86_400).contains(&value) => Ok(Self::Direct6(ip6, value as u32, tag6)),
             18 if slot < 4 && value == 0 && ip6.is_unspecified() => Ok(Self::Probe6(slot as u8, None)),
             18 if slot < 4 && public6 && (1..=65535).contains(&value) =>
@@ -452,9 +538,7 @@ impl Change {
             }
             2 => Ok(Self::Add(slot, decode_name(&b[12..])?.to_owned(), value)),
             3 if value != 0 => Ok(Self::Associate(slot, value)),
-            19 if public && tag!=0 && (1..=60).contains(&(value >> 32)) => {
-                Ok(Self::Answer(slot, ip, (value >> 32) as u32, tag))
-            }
+            19 => Ok(Self::Answer(slot, get_ip(&b[20..37])?, value, tag, b[37])),
             4 if public && (1..=60).contains(&(value >> 32)) => {
                 Ok(Self::Map(slot, ip, (value >> 32) as u32, tag))
             }

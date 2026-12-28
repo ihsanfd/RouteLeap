@@ -614,6 +614,15 @@ impl<'a> Lane<'a> {
     }
 
     #[cfg(feature = "dev-live")]
+    pub(super) fn finalize_held(&self, bytes: &mut [u8]) -> io::Result<()> {
+        // The detached packet goes only to the tunnel, never to WinDivertSend.
+        if unsafe { (self.api.checksum)(bytes.as_mut_ptr(), bytes.len() as u32, null_mut(), 0) } == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "dev-live")]
     pub(super) fn deliver(&self, bytes: &mut [u8], (interface, sub): (u32, u32)) -> io::Result<()> {
         // Recreate only the NETWORK metadata learned on the matching outbound flow.
         // Inbound, impostor, no inherited checksum/offload bits or reserved fields.
@@ -712,6 +721,11 @@ impl<'a> Lane<'a> {
     // Stop receiving new packets first. Forward previously diverted packets
     // unchanged, including a completion racing pause, expiry or shutdown.
     pub(super) fn drain(&mut self) -> io::Result<()> {
+        self.drain_except(|_| false)
+    }
+
+    #[cfg_attr(not(feature = "dev-live"), allow(dead_code))]
+    pub(super) fn drain_except(&mut self, skip: impl Fn(&[u8]) -> bool) -> io::Result<()> {
         if unsafe { (self.api.shutdown)(self.handle.as_raw_handle(), 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -719,7 +733,9 @@ impl<'a> Lane<'a> {
         loop {
             let next = if self.pending { Ok(()) } else { self.arm() };
             match next.and_then(|()| self.complete()) {
-                Ok(packet) if !sniff => packet.pass()?,
+                Ok(packet) if !sniff => {
+                    if !skip(packet.bytes) { packet.pass()?; }
+                }
                 Ok(_) => return Ok(()),
                 Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => return Ok(()),
                 Err(e) => return Err(e),

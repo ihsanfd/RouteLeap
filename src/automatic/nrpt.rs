@@ -26,16 +26,27 @@ $p=[IO.Path]::Combine([Environment]::GetFolderPath('System'),'WindowsPowerShell\
 Import-Module -Name $p
 function Owned { Get-DnsClientNrptRule | Where-Object { $_.Comment -like 'RouteLeap-Temp-*' } }
 $rules=@(Owned)
-$devNames=@('pastebin.com','discord.com','.discord.com','.discord.gg','.discordapp.com','.discordapp.net','.discord.media')
+$devNames=@('www.mozilla.org','www.microsoft.com','www.cloudflare.com','www.iana.org')
+# Accept the complete legacy dev inventory for rollback only, never for installation.
+function Test-LegacyInventory([string[]]$Entries) {
+    if ($Entries.Count -ne 7 -or @($Entries -cnotmatch '\A[a-z.]+\z').Count) { return $false }
+    [Array]::Sort($Entries,[StringComparer]::Ordinal)
+    $bytes=[Text.Encoding]::ASCII.GetBytes([string]::Join([char]0,$Entries))
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {
+        [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','') -ceq 'C60EF34D5A579D190AC2173329027D5D870FD451BAD82D8D7F13E3D86CD4F185'
+    } finally { $sha.Dispose() }
+}
 foreach ($rule in $rules) {
     $names=@($rule.Namespace)
     $servers=@($rule.NameServers)
     $validServers=$servers.Count -eq 1 -and $servers[0] -ceq '127.0.0.1'
     $auto=$rule.Comment -ceq 'RouteLeap-Temp-auto-root' -and
         $names.Count -eq 1 -and $names[0] -ceq '.'
-    $dev=$rule.Comment -ceq 'RouteLeap-Temp-dev-live' -and
-        $names.Count -eq $devNames.Count -and
-        @(Compare-Object -ReferenceObject $devNames -DifferenceObject $names -CaseSensitive).Count -eq 0
+    $dev=$rule.Comment -ceq 'RouteLeap-Temp-dev-live' -and (
+        ($names.Count -eq $devNames.Count -and
+         @(Compare-Object -ReferenceObject $devNames -DifferenceObject $names -CaseSensitive).Count -eq 0) -or
+        (Test-LegacyInventory $names))
     if (-not $validServers -or -not ($auto -or $dev)) {
         throw 'Unrecognized RouteLeap-tagged NRPT rule; refusing removal'
     }
@@ -105,10 +116,9 @@ for ($i=0; $i -lt $baseline.Count; $i++) {
 }
 "#;
 const INSTALL: &str = r#"
-$names=@('pastebin.com','discord.com','.discord.com','.discord.gg','.discordapp.com','.discordapp.net','.discord.media')
-Add-DnsClientNrptRule -Namespace $names -NameServers '127.0.0.1' -Comment 'RouteLeap-Temp-dev-live'
+Add-DnsClientNrptRule -Namespace $devNames -NameServers '127.0.0.1' -Comment 'RouteLeap-Temp-dev-live'
 $rules=@(Owned)
-if ($rules.Count -ne 1 -or $rules[0].Namespace.Count -ne $names.Count) { throw 'NRPT installation incomplete' }
+if ($rules.Count -ne 1 -or $rules[0].Namespace.Count -ne $devNames.Count) { throw 'NRPT installation incomplete' }
 "#;
 
 fn system_dir() -> io::Result<PathBuf> {
@@ -121,6 +131,24 @@ fn system_dir() -> io::Result<PathBuf> {
 }
 
 fn command(script: &str, timeout: Duration) -> io::Result<()> {
+    let result = run(script, timeout);
+    let flushed = unsafe { DnsFlushResolverCache() } != 0;
+    result.and(if flushed { Ok(()) } else { Err(io::Error::other("DNS cache flush failed")) })
+}
+
+// Do not repeat a failed mutation in the background. A repaired installation
+// or a restarted SCM service can independently restore a clean state.
+#[cfg(feature = "desktop")]
+pub(super) fn require_clear() -> io::Result<()> {
+    run(r#"
+$ErrorActionPreference='Stop'
+$p=[IO.Path]::Combine([Environment]::GetFolderPath('System'),'WindowsPowerShell\v1.0\Modules\DnsClient\DnsClient.psd1')
+Import-Module -Name $p
+if (@(Get-DnsClientNrptRule | Where-Object { $_.Comment -like 'RouteLeap-Temp-*' }).Count) { exit 1 }
+"#, Duration::from_secs(5))
+}
+
+fn run(script: &str, timeout: Duration) -> io::Result<()> {
     let system = system_dir()?;
     let executable = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
     let modules = system.join(r"WindowsPowerShell\v1.0\Modules");
@@ -140,7 +168,7 @@ fn command(script: &str, timeout: Duration) -> io::Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + timeout;
-    let result = loop {
+    loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 break if status.success() {
@@ -161,13 +189,7 @@ fn command(script: &str, timeout: Duration) -> io::Result<()> {
                 break Err(error);
             }
         }
-    };
-    let flushed = unsafe { DnsFlushResolverCache() } != 0;
-    result.and(if flushed {
-        Ok(())
-    } else {
-        Err(io::Error::other("DNS cache flush failed"))
-    })
+    }
 }
 
 pub(super) fn repair() -> io::Result<()> {

@@ -1,31 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The UI never owns the driver, the DNS listener or any private key.
-use crate::{automatic, doh, paths, startup as login};
+//! One controller owns admission, cancellation, teardown and the next deadline.
+//! Window messages are commands, never the clock that drives connectivity.
+mod plan;
+mod wake;
+use crate::{automatic, doh, paths, recovery, startup as login};
+use automatic::split::{self, DesktopIssue, SessionStats as Stats};
+use plan::{Attempt, Fault, Gate, Plan};
+use routeleap::tunnel::{events::{self, Event, record}, profiles::{self, Target}};
+pub(crate) use events::timeline;
 use std::{
+    hash::{BuildHasher, RandomState},
     io,
     net::{IpAddr, Ipv4Addr},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, atomic::{AtomicU64, Ordering}},
     thread::{self, JoinHandle},
+    time::{Duration, SystemTime},
 };
-use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
+use windows_sys::Win32::{System::SystemInformation::GetTickCount64, UI::Shell::FOLDERID_ProgramFiles};
 
+fn now() -> u64 { unsafe { GetTickCount64() } }
 static RESUMES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn resumed() {
-    RESUMES.fetch_add(1, Ordering::AcqRel);
+    if wake::resume(now()) { RESUMES.fetch_add(1, Ordering::Release); }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
     #[default]
-    Off,
-    Starting,
-    Active,
-    Stopping,
-    Failed,
+    Off, Starting, Active, Stopping, Waiting, Retrying, Blocked, Failed,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -33,25 +36,33 @@ pub(crate) struct Snapshot {
     pub state: State,
     pub error: Option<io::ErrorKind>,
     pub failure: Failure,
-    pub session: automatic::split::SessionStats,
+    pub session: Stats,
+    pub wanted: bool,
+    pub generation: u64,
+    pub retry_secs: Option<u64>,
+    pub last_success: Option<SystemTime>,
+    pub outage_secs: u64,
+    pub manually_stopped: bool,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Failure {
     #[default]
-    Other,
-    WireSock,
-    Nrpt,
-    Busy,
-    Helper,
-    Protocol,
-    Driver,
+    Other, WireSock, Nrpt, Busy, Helper, Protocol, Driver, Cleanup, Profile, ServiceStopped, Storage,
+}
+
+fn issue(error: &io::Error) -> Option<DesktopIssue> {
+    error.get_ref()?.downcast_ref::<DesktopIssue>().copied()
 }
 
 pub(crate) fn classify(error: &io::Error) -> Failure {
+    if issue(error) == Some(DesktopIssue::Cleanup) { return Failure::Cleanup; }
     let message = error.to_string().to_ascii_lowercase();
     if error.raw_os_error() == Some(1306) {
         Failure::Protocol
+    } else if matches!(error.raw_os_error(), Some(1058 | 1062)) {
+        Failure::ServiceStopped
     } else if message.contains("wiresock") {
         Failure::WireSock
     } else if message.contains("nrpt") || message.contains("dns policy") {
@@ -69,132 +80,313 @@ pub(crate) fn classify(error: &io::Error) -> Failure {
     }
 }
 
+fn fault(error: io::Error) -> Fault {
+    use io::ErrorKind::*;
+    let failure = classify(&error);
+    let kind = error.kind();
+    let state = if matches!(failure, Failure::ServiceStopped | Failure::Protocol | Failure::WireSock | Failure::Driver | Failure::Nrpt | Failure::Cleanup)
+        || matches!(kind, PermissionDenied | InvalidInput | InvalidData | Unsupported)
+        || error.raw_os_error() == Some(1060) {
+        State::Blocked
+    } else if matches!(kind, NotConnected | NetworkUnreachable | NetworkDown | HostUnreachable | AddrNotAvailable) {
+        State::Waiting
+    } else { State::Retrying };
+    Fault { kind, failure, state, port: issue(&error) == Some(DesktopIssue::Port) }
+}
+
+fn profile_error(error: io::Error, elapsed: u64) -> Fault {
+    if matches!(error.raw_os_error(), Some(32 | 33)) || error.kind() == io::ErrorKind::WouldBlock
+        || (error.kind() == io::ErrorKind::NotFound && elapsed < 60) {
+        Fault { state: State::Retrying, failure: Failure::Profile, kind: error.kind(), port: false }
+    } else { Fault::blocked(error.kind(), Failure::Profile) }
+}
+
+fn peer_addresses(host: &str) -> io::Result<Vec<IpAddr>> {
+    // An invalid DNS response is a resolver failure, not a corrupt profile.
+    doh::lookup_v4(host).map(|a| a.addresses).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::NotFound => io::ErrorKind::AddrNotAvailable.into(),
+        _ => e,
+    })
+}
+
+fn resolve(host: &str) -> io::Result<Ipv4Addr> {
+    peer_addresses(host)?.into_iter().find_map(|ip| match ip {
+        IpAddr::V4(v4) if !automatic::known_block_page(ip) => Some(v4),
+        _ => None,
+    }).ok_or(io::ErrorKind::AddrNotAvailable.into())
+}
+
 #[derive(Default)]
-struct Connection {
-    stop: AtomicBool,
-    stats: Mutex<Snapshot>,
+struct Controller {
+    plan: Mutex<Plan>,
+    changed: Condvar,
+}
+
+impl Controller {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Plan> {
+        self.plan.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next(&self) -> Option<Attempt> {
+        let mut plan = self.lock();
+        let mut offline = false;
+        while !plan.exit {
+            let time = now();
+            if let Some(attempt) = plan.begin(time) { return Some(attempt); }
+            plan = match plan.due {
+                Some(due) => {
+                    let mut wait = due.saturating_sub(time);
+                    if plan.view.state == State::Waiting && wait > 1_000 {
+                        // Internet can return without changing the route (e.g. a
+                        // router's uplink). Query Windows' local hint, not a URL.
+                        let missing = automatic::network_ready().is_err();
+                        if offline && !missing && plan.wake(time, false) { continue; }
+                        offline = missing;
+                        if missing { wait = 1_000; }
+                    }
+                    self.changed.wait_timeout(plan, Duration::from_millis(wait))
+                        .unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => self.changed.wait(plan).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+        None
+    }
+
+    fn attempt(&self, a: &Attempt) -> Result<(), Fault> {
+        if a.gate == Gate::Reconcile {
+            let verify = || {
+                automatic::service_ready()?;
+                if a.repair { split::reconcile() } else { split::cleanup_ready() }
+            };
+            verify().map_err(|e| Fault::blocked(e.kind(), Failure::Cleanup))?;
+            record(Event::Cleanup, a.id, 1);
+        }
+        let profile_fault = |e| profile_error(e, self.lock().snapshot(now()).outage_secs);
+        let target = match a.target {
+            Some(target) => target,
+            None => {
+                let mode = status().map_err(fault)?;
+                if mode == login::Status::Off { return Ok(()); }
+                let intent = profiles::intent(mode == login::Status::Automatic).map_err(profile_fault)?;
+                let Some(target) = intent.target else { return Ok(()) };
+                target
+            }
+        };
+        if a.cancelled() { return Ok(()); }
+        profiles::target_ready(target).map_err(profile_fault)?;
+        automatic::service_ready().map_err(fault)?;
+        record(Event::ServiceReady, a.id, 1);
+        if a.gate == Gate::Check { split::desktop_ready().map_err(fault)?; }
+        if !self.lock().admitted(a, target) { return Ok(()); }
+        if a.target.is_none() {
+            // Late profile availability: the initial UI command could not arm
+            // the watcher. Do not let a completed Stop race a delayed spawn.
+            if recovery::arm_late(&a.stop).is_err() { record(Event::GuardFailed, a.id, 1); }
+            if a.cancelled() { return Ok(()); }
+        }
+        automatic::network_ready().map_err(fault)?;
+        doh::prewarm();
+        let result = split::run_desktop(split::Desktop {
+            target, port: a.port, resolve, peer_addresses, fallback: doh::fallback, prewarm: doh::prewarm,
+            stop: &a.stop, resumes: &RESUMES,
+            publish: &|sample| {
+                let stats = sample.unwrap_or_default();
+                let mut plan = self.lock();
+                let proof = if stats.proof == plan.view.session.proof && stats.proof.is_some() {
+                    plan.view.last_success
+                } else {
+                    stats.proof.and_then(|t| SystemTime::now().checked_sub(t.elapsed()))
+                };
+                let changed = stats.proof.is_some() && stats.proof != plan.view.session.proof;
+                let recovered = plan.publish(a, now(), proof, stats);
+                drop(plan);
+                if !a.cancelled() && (recovered || changed) {
+                    record(Event::Verified, a.id, u64::from(recovered));
+                }
+            },
+        });
+        if result.as_ref().is_err_and(|e| issue(e) == Some(DesktopIssue::Network)) {
+            record(Event::Network, a.id, 1);
+        }
+        // No desktop trial has a natural end. The guardian also signals the
+        // worker event on network/lease loss; only the panel cancels intent.
+        match result {
+            Ok(()) if a.cancelled() => Ok(()),
+            Ok(()) => Err(fault(io::ErrorKind::ConnectionAborted.into())),
+            Err(e) => Err(fault(e)),
+        }
+    }
+
+    fn run(self: Arc<Self>) {
+        let _watch = wake::Watch::new(&self);
+        let random = RandomState::new();
+        while let Some(attempt) = self.next() {
+            let id = attempt.id;
+            record(Event::Attempt, id, attempt.port as u64);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt(&attempt)));
+            let mut failure = result.unwrap_or_else(|_| Err(Fault::blocked(io::ErrorKind::Other, Failure::Cleanup))).err();
+            if failure.is_some_and(|f| f.failure == Failure::Cleanup) && attempt.gate != Gate::Reconcile {
+                record(Event::Cleanup, id, 0);
+                // On lost worker/guardian proof, reconcile once. Never cycle a
+                // failed cleanup or force-stop another consumer's driver.
+                if split::reconcile().is_ok() {
+                    record(Event::Cleanup, id, 1);
+                    failure = Some(fault(io::ErrorKind::BrokenPipe.into()));
+                }
+            }
+            if let Some(f) = failure {
+                record(Event::Failure, id, (f.failure as u64) << 32 | f.kind as u64);
+                if f.port { record(Event::Port, id, attempt.port as u64); }
+            }
+            let time = now();
+            let mut plan = self.lock();
+            plan.finish(&attempt, time, failure, random.hash_one(id));
+            let due = plan.due;
+            let view = plan.view;
+            drop(plan);
+            if attempt.cancelled() { record(Event::Cancelled, id, 1); }
+            if view.state == State::Blocked { record(Event::Blocked, id, view.failure as u64); }
+            if let Some(due) = due { record(Event::Retry, id, due.saturating_sub(time)); }
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Engine {
-    worker: Option<JoinHandle<io::Result<()>>>,
-    connection: Arc<Connection>,
-}
-
-fn peer_addresses(host: &str) -> io::Result<Vec<IpAddr>> {
-    Ok(doh::lookup_v4(host)?.addresses)
-}
-
-fn resolve(host: &str) -> io::Result<Ipv4Addr> {
-    peer_addresses(host)?
-        .into_iter()
-        .find_map(|ip| match ip {
-            IpAddr::V4(v4) if !automatic::known_block_page(ip) => Some(v4),
-            _ => None,
-        })
-        .ok_or(io::ErrorKind::AddrNotAvailable.into())
-}
-
-impl Connection {
-    fn stats(&self) -> std::sync::MutexGuard<'_, Snapshot> {
-        self.stats.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn run(&self) -> io::Result<()> {
-        automatic::split::run_desktop(resolve, peer_addresses, doh::fallback, doh::prewarm, &self.stop, &RESUMES, &|session| {
-            let mut view = self.stats();
-            if !self.stop.load(Ordering::Acquire) {
-                *view = Snapshot {
-                    state: if session.is_some() { State::Active } else { State::Starting },
-                    session: session.unwrap_or_default(),
-                    error: None,
-                    failure: Failure::Other,
-                };
-            }
-        })
-    }
+    thread: Option<JoinHandle<()>>,
+    controller: Arc<Controller>,
 }
 
 impl Engine {
-    pub(crate) fn start(&mut self) -> io::Result<()> {
-        self.snapshot();
-        if self.worker.is_some() {
-            return Err(io::ErrorKind::AlreadyExists.into());
+    fn request(&mut self, target: Option<Target>, origin: Event) -> io::Result<()> {
+        if self.thread.is_none() {
+            let controller = self.controller.clone();
+            self.thread = Some(thread::Builder::new().name("routeleap-controller".into()).spawn(move || controller.run())?);
         }
-        doh::prewarm();
-        let connection = Arc::new(Connection::default());
-        connection.stats().state = State::Starting;
-        let session = connection.clone();
-        self.worker = Some(
-            thread::Builder::new()
-                .name("routeleap-session".into())
-                .spawn(move || session.run())?,
-        );
-        self.connection = connection;
+        let mut plan = self.controller.lock();
+        if plan.view.generation == 0 {
+            plan.view.generation = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default().as_millis() as u64;
+        }
+        if !plan.request(now(), target, !matches!(origin, Event::Connect)) { return Ok(()); }
+        let id = plan.view.generation + 1;
+        record(origin, id, 1);
+        drop(plan);
+        self.controller.changed.notify_one();
+        if target.is_some() && recovery::register(startup(None).unwrap_or(false)).is_err() {
+            record(Event::GuardFailed, id, 1);
+        }
         Ok(())
     }
 
-    pub(crate) fn stop(&mut self) {
-        if self.worker.is_some() {
-            self.connection.stop.store(true, Ordering::Release);
-            self.connection.stats().state = State::Stopping;
+    pub(crate) fn start(&mut self) -> io::Result<()> {
+        if self.controller.lock().view.wanted { return Ok(()); }
+        let target = profiles::want_active()?;
+        self.request(Some(target), Event::Connect)
+    }
+
+    pub(crate) fn ensure_connected(&mut self) -> io::Result<()> {
+        let view = self.controller.lock().view;
+        if view.wanted || view.manually_stopped { return Ok(()); }
+        let mode = match status() {
+            Ok(login::Status::Off) => return Ok(()),
+            Ok(mode) => mode,
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => return self.request(None, Event::Login),
+            Err(e) => return Err(e),
+        };
+        let target = match profiles::intent(mode == login::Status::Automatic) {
+            Ok(intent) if intent.target.is_none() => {
+                self.controller.lock().view.manually_stopped = true;
+                record(Event::Disabled, view.generation, 0);
+                return Ok(());
+            }
+            Ok(intent) => intent.target,
+            Err(_) => None, // Profile store may not be mounted yet. The controller rechecks it.
+        };
+        let origin = match std::env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
+            Some("recover-panel") => Event::Recover,
+            Some(v) if v.starts_with("--first-launch=") => Event::Update,
+            _ => Event::Login,
+        };
+        self.request(target, origin)
+    }
+
+    pub(crate) fn stop(&mut self) -> io::Result<()> {
+        let mut plan = self.controller.lock();
+        plan.cancel(true);
+        let id = plan.view.generation;
+        drop(plan);
+        self.controller.changed.notify_one();
+        let saved = profiles::want_stopped();
+        record(Event::Stop, id, u64::from(saved.is_ok()));
+        if let Err(e) = &saved {
+            let mut plan = self.controller.lock();
+            plan.view.failure = Failure::Storage;
+            plan.view.error = Some(e.kind());
+            plan.view.state = State::Failed;
+            record(Event::Storage, id, 0);
+        }
+        let _ = recovery::register(false);
+        saved
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        let mut plan = self.controller.lock();
+        if plan.exit { return; }
+        plan.exit = true;
+        plan.cancel(false);
+        let id = plan.view.generation;
+        drop(plan);
+        self.controller.changed.notify_one();
+        if self.thread.is_some() { record(Event::Shutdown, id, 1); }
+    }
+
+    pub(crate) fn try_now(&mut self) {
+        let mut plan = self.controller.lock();
+        if plan.wake(now(), true) {
+            record(Event::RetryNow, plan.view.generation, 1);
+            self.controller.changed.notify_one();
         }
     }
 
-    pub(crate) fn snapshot(&mut self) -> Snapshot {
-        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            let outcome = self
-                .worker
-                .take()
-                .unwrap()
-                .join()
-                .unwrap_or_else(|_| Err(io::ErrorKind::Other.into()));
-            let mut view = self.connection.stats();
-            view.session.rules = 0;
-            if let Err(error) = outcome {
-                view.error = Some(error.kind());
-                view.failure = classify(&error);
-            } else {
-                view.error = None;
-                view.failure = Failure::Other;
-            }
-            view.state = if view.error.is_some() {
-                State::Failed
-            } else {
-                State::Off
-            };
-        }
-        *self.connection.stats()
-    }
+    pub(crate) fn snapshot(&mut self) -> Snapshot { self.controller.lock().snapshot(now()) }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        self.shutdown();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+            events::flush();
         }
     }
 }
 
-pub(crate) fn startup(enabled: Option<bool>) -> io::Result<bool> {
-    let installed = paths::folder(&FOLDERID_ProgramFiles)?
-        .join("RouteLeap")
-        .join("RouteLeap.exe");
-    if !std::env::current_exe()?
-        .as_os_str()
-        .eq_ignore_ascii_case(installed.as_os_str())
-    {
-        return if enabled.is_some() {
-            Err(io::ErrorKind::PermissionDenied.into())
-        } else {
-            Ok(false)
-        };
+fn installed() -> io::Result<std::path::PathBuf> {
+    Ok(paths::folder(&FOLDERID_ProgramFiles)?.join("RouteLeap").join("RouteLeap.exe"))
+}
+
+pub(crate) fn status() -> io::Result<login::Status> {
+    let path = installed()?;
+    if !std::env::current_exe()?.as_os_str().eq_ignore_ascii_case(path.as_os_str()) {
+        return Ok(login::Status::Off);
     }
-    let action = match enabled {
-        Some(true) => "on",
-        Some(false) => "off",
-        None => "status",
-    };
-    Ok(login::automatic(action, &installed)? == login::Status::Automatic)
+    login::automatic("status", &path)
+}
+
+pub(crate) fn startup(enabled: Option<bool>) -> io::Result<bool> {
+    let current = status()?;
+    let Some(on) = enabled else { return Ok(current != login::Status::Off) };
+    let path = installed()?;
+    if !std::env::current_exe()?.as_os_str().eq_ignore_ascii_case(path.as_os_str()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // Disabling the Run entry must remain possible with an unavailable
+    // profile store. Enabling must settle migration before editing that entry.
+    let guard = on && profiles::intent(current == login::Status::Automatic)?.target.is_some();
+    let new = login::automatic(if on { "on" } else { "off" }, &path)?;
+    if on && new == login::Status::Off { return Err(io::ErrorKind::PermissionDenied.into()); }
+    recovery::register(guard)?;
+    Ok(on)
 }

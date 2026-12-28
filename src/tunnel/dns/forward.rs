@@ -146,10 +146,19 @@ pub(crate) struct DnsCheck {
     pub notify: Notify,
 }
 
+// Never send the browser's packet or a cached public address to the resolver.
+// The controller resolves the worker's epoch-scoped tag back to an exact name.
+pub(crate) struct Renew {
+    pub name: String,
+    pub six: bool,
+    pub revisions: (u64, u64),
+}
+
 pub(crate) struct DnsCheck6 {
     pub name: String,
     pub clean: Vec<(Ipv6Addr, u32)>,
     pub direct: bool,
+    pub observed: Instant,
     pub no_v4_until: Option<Instant>,
     pub failure: Option<DirectFailure>,
     pub deadline: Instant,
@@ -245,8 +254,8 @@ enum Stage {
     Probe6 { id: u16, socket: UdpSocket, until: Instant },
     Tunnel6 { id: u16 },
     Observe6 { original: Vec<u8>, reply: Receiver<Vec<(Ipv6Addr, u32)>> },
-    Await6 { clean: Vec<(Ipv6Addr, u32)> },
-    Decision6 { clean: Vec<(Ipv6Addr, u32)>, reply: Receiver<Vec<(Ipv6Addr, u32)>> },
+    Await6 { clean: Vec<(Ipv6Addr, u32)>, observed: Instant },
+    Decision6 { reply: Receiver<Vec<(Ipv6Addr, u32)>> },
 }
 struct Pending {
     tested: Vec<(Ipv4Addr, Instant)>,
@@ -493,6 +502,11 @@ fn tunnel_question(p: &mut Pending, original: Vec<u8>, ip: Ipv4Addr, failure: Op
     if !p.domain.as_deref().is_some_and(crate::routing::external_allowed) {
         return Err(original);
     }
+    send_question(p, original, ip, failure, used, next, upstream)
+}
+
+fn send_question(p: &mut Pending, original: Vec<u8>, ip: Ipv4Addr, failure: Option<DirectFailure>,
+                 used: &mut Vec<u16>, next: &mut u16, upstream: &UdpSocket) -> Result<(),Vec<u8>> {
     let mut id=*next;
     while used.contains(&id) { id=id.wrapping_add(1); }
     *next=id.wrapping_add(1);
@@ -504,6 +518,26 @@ fn tunnel_question(p: &mut Pending, original: Vec<u8>, ip: Ipv4Addr, failure: Op
     Ok(())
 }
 
+// A public connection can finish verification while Windows is still waiting
+// for the same name. Keep the subscribers and their deadline, not the old
+// peer, physical response, pending TLS verdict or resolver transaction ID.
+fn adopt_route(p: &mut Pending, epoch: (u64, u64), at: Instant, used: &mut Vec<u16>,
+               next: &mut u16, upstream: &UdpSocket, permitted: impl FnOnce(&str) -> bool) {
+    if p.strict || p.kind != 1 || p.revisions != epoch || at >= p.deadline
+        || !p.domain.as_deref().is_some_and(permitted) {
+        return;
+    }
+    if !matches!(p.stage, Stage::Decision { .. }) {
+        if send_question(p, Vec::new(), Ipv4Addr::UNSPECIFIED, None, used, next, upstream).is_err() {
+            return;
+        }
+        p.tested.clear();
+        p.recovered = false;
+        p.recovery = Recovery::Due(at + ENCRYPTED_AFTER);
+    }
+    p.strict = true;
+}
+
 /// Runs on one resolver thread. `routed` is a fast lookup; `decide` must only
 /// enqueue the check and return immediately, never wait for the decision.
 pub(crate) fn forward(
@@ -513,7 +547,7 @@ pub(crate) fn forward(
     (filters, fallback): (&crate::tunnel::filters::Rules, Option<Fallback>),
     routed: impl Fn(&str) -> bool,
     decide: impl Fn(DnsCheck) -> bool,
-    family: (bool, impl Fn(DnsCheck6) -> bool),
+    family: (bool, impl Fn(DnsCheck6) -> bool, &Receiver<Renew>),
 ) -> io::Result<()> {
     super::physical_tcp::with_worker(stop, |physical_tcp| {
         super::tcp::with_listener(local, stop, |local, tcp_port| {
@@ -536,6 +570,36 @@ struct Workers<'a> {
     physical_tcp: &'a SyncSender<super::physical_tcp::Job>,
 }
 
+fn renewal(request: Renew, now: Instant, epoch: (u64, u64), pending: &[Pending], id: u16) -> Option<Pending> {
+    let kind = if request.six { 28u16 } else { 1u16 };
+    if request.revisions != epoch || pending.len() >= LIMIT || pending.iter().any(|p|
+        p.strict && p.kind == kind && p.revisions == epoch && p.deadline > now
+            && p.domain.as_deref() == Some(request.name.as_str())) {
+        return None;
+    }
+    let mut wire = Vec::with_capacity(request.name.len() + 2);
+    for label in request.name.split('.') {
+        wire.push(label.len() as u8);
+        wire.extend_from_slice(label.as_bytes());
+    }
+    wire.push(0);
+    let mut query = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    query[..2].copy_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&wire);
+    query.extend_from_slice(&kind.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    let deadline = now + DEADLINE;
+    let stage = if request.six { Stage::Tunnel6 { id } } else {
+        Stage::Tunnel { id, original: Vec::new(), ip: Ipv4Addr::UNSPECIFIED, failure: None }
+    };
+    Some(Pending {
+        tested: Vec::new(), query, wire, kind, domain: Some(request.name), clients: Vec::new(),
+        deadline, revisions: epoch, retry_at: deadline, next_server: 0, recovered: false, strict: true,
+        recovery: if request.six { Recovery::Off } else { Recovery::Due(now + ENCRYPTED_AFTER) },
+        observation6: None, poll_slot: usize::MAX, stage,
+    })
+}
+
 fn forward_udp(
     (local, upstream): (UdpSocket, UdpSocket),
     Workers { stop, tcp_port, physical_tcp }: Workers<'_>,
@@ -543,13 +607,12 @@ fn forward_udp(
     (filters, fallback): (&crate::tunnel::filters::Rules, Option<Fallback>),
     routed: impl Fn(&str) -> bool,
     decide: impl Fn(DnsCheck) -> bool,
-    family: (bool, impl Fn(DnsCheck6) -> bool),
+    family: (bool, impl Fn(DnsCheck6) -> bool, &Receiver<Renew>),
 ) -> io::Result<()> {
     local.set_nonblocking(true)?;
     upstream.set_nonblocking(true)?;
     let mut pending: Vec<Pending> = Vec::new();
     let mut negative_cache = Book::<u16>::default();
-    let mut positive_cache = Book::<Addresses>::default();
     let mut next_id = 0u16;
     let mut buf = [0u8; MAX_PACKET];
     // If the extra socket cannot be allocated, keep the bounded polling path.
@@ -622,6 +685,23 @@ fn forward_udp(
             let _ = bell.socket.recv(&mut [0]);
             bell.pending.store(false, Ordering::Release);
         }
+        // Share the existing authenticated socket, transaction table, DNS
+        // deadlines and probe budget. No second resolver or blocking wait.
+        for request in family.2.try_iter().take(8) {
+            if (request.six && !family.0) || !routed(&request.name)
+                || crate::routing::direct(&request.name) || !crate::routing::external_allowed(&request.name)
+                || filters.blocks(&request.name) || !crate::automatic::bridge::exact(&request.name) {
+                continue;
+            }
+            while pending.iter().any(|p| matches!(p.stage,
+                Stage::Tunnel { id, .. } | Stage::Tunnel6 { id } | Stage::Probe6 { id, .. } if id == next_id)) {
+                next_id = next_id.wrapping_add(1);
+            }
+            if let Some(p) = renewal(request, Instant::now(), crate::routing::revisions(), &pending, next_id) {
+                next_id = next_id.wrapping_add(1);
+                if upstream.send(&p.query).is_ok() { pending.push(p); }
+            }
+        }
         for _ in 0..batch(local_slot) {
             let (len, addr) = match local.recv_from(&mut buf) {
                 Ok(value) => value,
@@ -664,18 +744,16 @@ fn forward_udp(
                 continue;
             }
             let revisions = crate::routing::revisions();
-            if class == 1 && strict && let Some((ips, elapsed)) = positive_cache.get(&wire, kind, revisions, Instant::now()) {
-                let remaining: Addresses = ips.iter().map(|(ip, ttl)| (*ip, ttl.saturating_sub(elapsed))).collect();
-                let packet = response(query, &wire, kind, 0, &remaining);
-                deliver(&local, &[Client { addr, id, limit }], &packet);
-                continue;
-            }
             if class == 1 && !strict && let Some((code, _)) = negative_cache.get(&wire, kind, revisions, Instant::now()) {
                 let packet = response(query, &wire, kind, *code, &[]);
                 deliver(&local, &[Client { addr, id, limit }], &packet);
                 continue;
             }
-            if let Some(existing) = pending.iter_mut().find(|p| same_identity(p.revisions, p.strict, revisions, strict) && p.query[2..] == query[2..]) {
+            let started = Instant::now();
+            if let Some(existing) = pending.iter_mut().find(|p|
+                p.deadline > started && same_identity(p.revisions, p.strict, revisions, strict)
+                    && (p.query[2..] == query[2..] || (strict && matches!(kind, 1 | 28)
+                        && p.kind == kind && p.wire == wire && p.query[2..4] == query[2..4]))) {
                 if !subscribe(&mut existing.clients, Client {addr,id,limit}, |a,b| a.addr==b.addr && a.id==b.id) {
                     let packet = response(query, &wire, kind, 2, &[]);
                     deliver(&local, &[Client { addr, id, limit }], &packet);
@@ -687,7 +765,6 @@ fn forward_udp(
                 deliver(&local, &[Client { addr, id, limit }], &packet);
                 continue;
             }
-            let started = Instant::now();
             if kind == 28 && family.0 && strict && public_scope {
                 let mut id6 = next_id;
                 while pending.iter().any(|p| matches!(p.stage, Stage::Tunnel { id, .. } | Stage::Tunnel6 { id } | Stage::Probe6 { id, .. } if id == id6)) {
@@ -771,7 +848,7 @@ fn forward_udp(
                     p.clients.clear();
                     continue;
                 }
-                p.stage = Stage::Await6 { clean };
+                p.stage = Stage::Await6 { clean, observed: Instant::now() };
                 continue;
             }
             let Some((code, clean)) =
@@ -804,10 +881,9 @@ fn forward_udp(
             let p = &mut pending[i];
             let mut remove = false;
             let strict_now = p.domain.as_deref().is_some_and(|name| !crate::routing::direct(name) && routed(name));
-            // The worker publishes a new route before acknowledging its DNS
-            // decision. From then on accept only Mapped, never the old answer.
-            if strict_now && matches!(p.stage, Stage::Decision { .. }) {
-                p.strict = true;
+            if strict_now && !p.strict {
+                adopt_route(p, crate::routing::revisions(), Instant::now(), &mut used_ids,
+                    &mut next_id, &upstream, crate::routing::external_allowed);
             }
             if !same_identity(p.revisions, p.strict, crate::routing::revisions(), strict_now) {
                 let retry = response(&p.query, &p.wire, p.kind, 2, &[]);
@@ -850,6 +926,7 @@ fn forward_udp(
                         let (tx, rx) = mpsc::sync_channel(1);
                         if (family.1)(DnsCheck6 {
                             name: p.domain.clone().unwrap_or_default(), clean, direct: true,
+                            observed: Instant::now(),
                             no_v4_until: None, failure: None,
                             deadline: p.deadline, revisions: p.revisions, reply: tx,
                         }) {
@@ -928,6 +1005,7 @@ fn forward_udp(
                                 p.recovery = Recovery::Off;
                                 if let Stage::Tunnel { original, ip, failure, .. } = &mut p.stage {
                                     let (bytes, ip, failure) = (std::mem::take(original), *ip, *failure);
+                                    p.recovered = true;
                                     decide_clean(p, bytes, ip, failure, ips, &decide);
                                 } else {
                                     p.recovered = true;
@@ -952,6 +1030,7 @@ fn forward_udp(
                         } else { p.deadline };
                         if (family.1)(DnsCheck6 {
                             name:p.domain.clone().unwrap_or_default(), clean, direct:true,
+                            observed: now,
                             no_v4_until, failure: None, deadline, revisions:p.revisions, reply,
                         }) {
                             p.stage=Stage::Observe6 {original,reply:rx};
@@ -1112,11 +1191,10 @@ fn forward_udp(
                             deliver_direct(&local, &p.clients, &packet, (&p.query, &p.wire, p.kind), p.domain.as_deref(), p.revisions, &routed);
                             remove = true;
                         }
-                        Ok(DnsDecision::Mapped(clean)) if !clean.is_empty() && *revisions == crate::routing::revisions()
+                        Ok(DnsDecision::Mapped(clean)) if !clean.is_empty()
+                            && clean.iter().all(|(ip, ttl)| ip.to_bits() >> 17 == 0x6309 && (1..=60).contains(ttl))
+                            && *revisions == crate::routing::revisions()
                             && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
-                            if let Some(ttl) = clean.iter().map(|(_, ttl)| *ttl).min().filter(|ttl| *ttl > 0) {
-                                positive_cache.store(&p.wire, p.kind, p.revisions, Instant::now(), ttl, clean.clone());
-                            }
                             let packet = response(&p.query, &p.wire, 1, 0, &clean);
                             deliver(&local, &p.clients, &packet);
                             remove = true;
@@ -1144,7 +1222,7 @@ fn forward_udp(
                         }
                         Err(TryRecvError::Empty) => {}
                     },
-                    Stage::Await6 { clean } => {
+                    Stage::Await6 { clean, observed: at } => {
                         let observed = match p.observation6.as_ref().map(|rx| rx.try_recv()) {
                             None | Some(Ok(_)) => Some(true),
                             Some(Err(TryRecvError::Disconnected)) => Some(false),
@@ -1152,14 +1230,13 @@ fn forward_udp(
                         };
                         if let Some(ready) = observed {
                             if ready {
-                                let clean = clean.clone();
                                 let (tx, reply) = mpsc::sync_channel(1);
                                 if (family.1)(DnsCheck6 {
-                                    name: p.domain.clone().unwrap_or_default(), clean: clean.clone(),
-                                    direct: false, no_v4_until: None, failure: None,
+                                    name: p.domain.clone().unwrap_or_default(), clean: std::mem::take(clean),
+                                    direct: false, observed: *at, no_v4_until: None, failure: None,
                                     deadline: p.deadline, revisions: p.revisions, reply: tx,
                                 }) {
-                                    p.stage = Stage::Decision6 { clean, reply };
+                                    p.stage = Stage::Decision6 { reply };
                                 } else {
                                     let packet = response(&p.query, &p.wire, p.kind, 2, &[]);
                                     deliver(&local, &p.clients, &packet);
@@ -1172,17 +1249,16 @@ fn forward_udp(
                             }
                         }
                     },
-                    Stage::Decision6 { clean, reply } => match reply.try_recv() {
-                        Ok(selected) => {
-                            let verified: Vec<_> = selected.into_iter().filter_map(|(ip, ttl)| {
-                                clean.iter().find(|(candidate, _)| *candidate == ip)
-                                    .map(|(_, original_ttl)| (ip, ttl.min(*original_ttl)))
-                            }).collect();
-                            let packet = super::response6(&p.query, &p.wire, 0, &verified);
+                    Stage::Decision6 { reply } => match reply.try_recv() {
+                        Ok(mut selected) if p.revisions == crate::routing::revisions()
+                            && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
+                            // A strict response carries only worker-acknowledged aliases.
+                            selected.retain(|(ip, ttl)| ip.to_bits() >> 80 == 0x2001_0002_0000 && (1..=60).contains(ttl));
+                            let packet = super::response6(&p.query, &p.wire, 0, &selected);
                             deliver(&local, &p.clients, &packet);
                             remove = true;
                         }
-                        Err(TryRecvError::Disconnected) => {
+                        Ok(_) | Err(TryRecvError::Disconnected) => {
                             let packet = response(&p.query, &p.wire, p.kind, 2, &[]);
                             deliver(&local, &p.clients, &packet);
                             remove = true;

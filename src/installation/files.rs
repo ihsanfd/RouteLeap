@@ -343,7 +343,7 @@ impl Locations {
                 None
             };
             #[cfg(not(routeleap_install_fixture))]
-            service.pause(&self.dir)?;
+            service.pause(&self.dir, stage.is_some())?;
             #[cfg(routeleap_install_fixture)]
             if trusted_previous && stage.is_some() { fixture_failure(1)?; }
             if let Some(backup) = backup {
@@ -632,25 +632,39 @@ fn trial_directory(name: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn store_file(name: &str) -> bool {
-    if matches!(name, "profiles.dat" | "filters.dat" | "direct.dat" | "hints.dat" | "rules.dat" | "rules-v2.dat" | "profiles.lock"
-        | "profiles-enrolled-025.dat" | "profiles-before-025.dat" | "updates.json") {
+fn store_file(name: &str, erase: bool) -> bool {
+    // Even "keep profiles" ends this installation's session. Never restore
+    // an old connect request from disk after a later reinstall.
+    if matches!(name, "intent.lock" | "events.lock") {
         return true;
     }
-    let Some(stem) = name.strip_suffix(".tmp") else { return false };
-    let Some((prefix, sequence)) = stem.rsplit_once('-') else { return false };
-    let Some((file, process)) = prefix.rsplit_once('-') else { return false };
-    matches!(file, "profiles.dat" | "filters.dat" | "direct.dat" | "hints.dat" | "rules.dat" | "rules-v2.dat")
-        && process.parse::<u32>().is_ok()
-        && sequence.parse::<u64>().is_ok()
+    if erase && matches!(name, "profiles.lock" | "profiles-enrolled-025.dat"
+        | "profiles-before-025.dat" | "updates.json") {
+        return true;
+    }
+    let file = if let Some(stem) = name.strip_suffix(".tmp") {
+        let Some((prefix, sequence)) = stem.rsplit_once('-') else { return false };
+        let Some((file, process)) = prefix.rsplit_once('-') else { return false };
+        let decimal = |s: &str| {
+            (s == "0" || !s.starts_with('0')) && s.bytes().all(|b| b.is_ascii_digit())
+                && s.parse::<u32>().is_ok()
+        };
+        if process == "0" || !decimal(process) || !decimal(sequence) {
+            return false;
+        }
+        file
+    } else {
+        name
+    };
+    matches!(file, "intent.dat" | "events.dat")
+        || erase && matches!(file, "profiles.dat" | "filters.dat" | "direct.dat" | "hints.dat"
+            | "rules.dat" | "rules-v2.dat")
 }
+
 
 // Never recurse through the user-data root: it may contain an original import
 // or unrelated files. Only legacy per-run browser directories are disposable.
 pub(super) fn remove_user_data(erase: bool, base: &Path) -> io::Result<bool> {
-    if !erase {
-        return Ok(false);
-    }
     let _parents = lock_tree(base)?;
     let dir = base.join("RouteLeap");
     if !dir.try_exists()? {
@@ -664,9 +678,9 @@ pub(super) fn remove_user_data(erase: bool, base: &Path) -> io::Result<bool> {
         let filename = entry.file_name();
         let name = filename.to_str().unwrap_or_default();
         let path = entry.path();
-        if store_file(name) && regular(&path)? {
+        if store_file(name, erase) && regular(&path)? {
             owned.push((path, false));
-        } else if trial_directory(name) {
+        } else if erase && trial_directory(name) {
             lock_dir(&path)?;
             owned.push((path, true));
         } else {
@@ -681,10 +695,10 @@ pub(super) fn remove_user_data(erase: bool, base: &Path) -> io::Result<bool> {
         }
     }
     drop(guard);
-    if !retained {
+    if erase && !retained {
         fs::remove_dir(dir)?;
     }
-    Ok(!retained)
+    Ok(erase && !retained)
 }
 
 pub(super) fn desktop_shortcut(enable: bool, desktop: &Path, local_app_data: &Path) -> io::Result<()> {

@@ -455,13 +455,13 @@ fn discard_pending(pipe: &mut Pipe, counters: &Counters) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Only this error permits requesting a new worker after confirmed teardown.
+/// The current route is no longer valid for the authenticated session.
 #[derive(Debug)]
 pub(crate) struct NetworkChanged;
 
 impl std::fmt::Display for NetworkChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("network changed; reconnect requires consent")
+        f.write_str("network changed; drain the current session")
     }
 }
 
@@ -475,22 +475,6 @@ impl NetworkChanged {
     pub(crate) fn matches(error: &io::Error) -> bool {
         error.get_ref().is_some_and(|cause| cause.is::<Self>())
     }
-}
-
-pub(crate) fn wait_for_route(peer: std::net::SocketAddr, stop: &AtomicBool) -> io::Result<()> {
-    let mut previous = None;
-    for _ in 0..60 {
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let current = route(peer);
-        if current.is_some() && current == previous {
-            return Ok(());
-        }
-        previous = current;
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    Err(io::ErrorKind::NetworkUnreachable.into())
 }
 
 fn revalidate_peer(

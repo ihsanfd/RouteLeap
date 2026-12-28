@@ -133,7 +133,7 @@ pub(super) unsafe fn colors(app: &App, dc: HDC, child: HWND) -> LRESULT {
         SetBkColor(dc, bg);
         SetTextColor(
             dc,
-            color(if matches!(id, VERSION | HINT | DETAILS | STATS) {
+            color(if matches!(id, VERSION | HINT | DETAILS | TIMING | STATS) {
                 p.muted
             } else {
                 p.ink

@@ -114,13 +114,17 @@ fn restored(temporary: bool, since: Instant) -> io::Result<()> {
     }
 }
 
-fn session(trial: Trial, work: impl FnOnce(&mut Worker) -> io::Result<()>) -> io::Result<Stats> {
+fn cleanup_error(_: io::Error) -> io::Error {
+    io::Error::other(super::DesktopIssue::Cleanup)
+}
+
+fn session(trial: Trial, cancel: &dyn Fn() -> bool, work: impl FnOnce(&mut Worker) -> io::Result<()>) -> io::Result<Stats> {
     guard(trial.deadline)?;
-    let mut worker = match Worker::start(Some(trial)) {
+    let mut worker = match Worker::start(Some(trial), cancel) {
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("worker_start_failed={error}");
-            restored(trial.temporary, Instant::now())?;
+            restored(trial.temporary, Instant::now()).map_err(cleanup_error)?;
             return Err(error);
         }
     };
@@ -138,10 +142,10 @@ fn session(trial: Trial, work: impl FnOnce(&mut Worker) -> io::Result<()>) -> io
     let exited = worker.wait_for_exit();
     let drained = terminal.as_ref().is_ok_and(|r| r.finished);
     println!("worker_exited={exited} drained_and_wfp_released={drained}");
-    restored(trial.temporary, stop)?;
-    let report = terminal?;
+    restored(trial.temporary, stop).map_err(cleanup_error)?;
+    let report = terminal.map_err(cleanup_error)?;
     if !exited || !report.finished {
-        return Err(io::Error::other("worker cleanup not confirmed"));
+        return Err(io::Error::other(super::DesktopIssue::Cleanup));
     }
     if let Some(counts) = report.stats.bridge {
         tunnel::report(counts);
@@ -292,7 +296,7 @@ fn target(
 mod tunnel;
 pub use tunnel::tunnel_test;
 #[cfg(feature = "desktop")]
-pub use tunnel::run_desktop;
+pub use tunnel::{Desktop, cleanup_ready, desktop_ready, reconcile, run_desktop};
 
 pub fn compare(args: &[String], probes: Probes) -> io::Result<()> {
     let temporary = args.first().is_some_and(|s| s == "--temporary-driver");
@@ -361,7 +365,7 @@ pub fn compare(args: &[String], probes: Probes) -> io::Result<()> {
     let mut passive = Trial::new(30, 0, true)?;
     passive.temporary = temporary;
     passive.deadline = (now() + 30_000).min(end - 5000);
-    let stats = session(passive, |worker| {
+    let stats = session(passive, &cancelled, |worker| {
         let head = probes.head;
         let response = bounded(passive.deadline, Some(worker), move || {
             head("example.com", reference)
@@ -388,7 +392,7 @@ pub fn compare(args: &[String], probes: Probes) -> io::Result<()> {
         return Ok(());
     }
     trial.deadline = (now() + u64::from(trial.seconds) * 1000).min(end - 13_000);
-    let result = session(trial, |worker| {
+    let result = session(trial, &cancelled, |worker| {
         for (mask, name, ip) in targets {
             guard(trial.deadline)?;
             target(worker, strategy, mask, name, ip, trial.deadline - 1000)?;

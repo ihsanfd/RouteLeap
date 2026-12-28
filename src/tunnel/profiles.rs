@@ -15,9 +15,10 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use windows_sys::Win32::{
+    Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     },
     UI::Shell::FOLDERID_LocalAppData,
 };
@@ -38,6 +39,135 @@ fn index(slot: u8) -> io::Result<usize> {
             "profile slot must be 1..=8",
         ))
     }
+}
+
+/// Bind the user's choice to the exact profile, not a reusable slot or DNS answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub slot: u8,
+    digest: [u8; 32],
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target").field("slot", &self.slot).finish_non_exhaustive()
+    }
+}
+
+impl Target {
+    fn new(slot: u8, bytes: &[u8]) -> io::Result<Self> {
+        let mut digest = [0; 32];
+        // Hash the bounded plaintext in place, never its randomized DPAPI envelope.
+        if unsafe {
+            BCryptHash(
+                BCRYPT_SHA256_ALG_HANDLE,
+                std::ptr::null(),
+                0,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                digest.as_mut_ptr(),
+                32,
+            )
+        } != 0
+        {
+            return Err(invalid());
+        }
+        Ok(Self { slot, digest })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Intent {
+    pub target: Option<Target>,
+}
+
+const INTENT_SIZE: usize = 4 + 1 + 1 + 32;
+
+impl Intent {
+    fn encode(self) -> [u8; INTENT_SIZE] {
+        let mut bytes = [0; INTENT_SIZE];
+        bytes[..4].copy_from_slice(b"RLI1");
+        // RLI1 readers expect a boolean here. The target alone now carries
+        // the last Connect/Stop decision; Windows owns the only startup switch.
+        bytes[4] = u8::from(self.target.is_some());
+        if let Some(target) = self.target {
+            bytes[5] = target.slot;
+            bytes[6..].copy_from_slice(&target.digest);
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() != INTENT_SIZE || &bytes[..4] != b"RLI1" || bytes[4] > 1 {
+            return Err(invalid());
+        }
+        let digest = bytes[6..].try_into().unwrap();
+        let target = match bytes[5] {
+            0 if digest == [0; 32] => None,
+            slot @ 1..=8 if digest != [0; 32] => Some(Target { slot, digest }),
+            _ => return Err(invalid()),
+        };
+        Ok(Self { target })
+    }
+}
+
+enum Request {
+    Read { legacy_auto: bool },
+    Connect,
+    Stop,
+}
+
+impl Request {
+    fn next(
+        self,
+        saved: Option<Intent>,
+        active: impl FnOnce() -> io::Result<Option<Target>>,
+    ) -> io::Result<Intent> {
+        let target = match self {
+            Self::Read { legacy_auto: true } if saved.is_none() => active()?,
+            Self::Read { .. } => return Ok(saved.unwrap_or_default()),
+            Self::Connect => Some(active()?.ok_or(io::ErrorKind::NotFound)?),
+            Self::Stop => None,
+        };
+        Ok(Intent { target })
+    }
+
+    fn commit(self) -> io::Result<Intent> {
+        self.commit_at(&folder(&FOLDERID_LocalAppData)?)
+    }
+
+    fn commit_at(self, base: &Path) -> io::Result<Intent> {
+        // Never queue Stop behind enrollment or DNS. Only short local intent
+        // transactions wait for each other; profile access itself is fail-fast.
+        let locked = Locked::named(base, "intent.lock", true)?;
+        let previous = locked.read_data("intent.dat", INTENT_SIZE)?
+            .map(|bytes| Intent::decode(&bytes.0)).transpose()?;
+        let next = self.next(previous, || {
+            // A legacy profile may not yet be available at logon. Missing
+            // storage is not evidence of a manual disconnect.
+            let profiles = Locked::open_at(base)?;
+            let bytes = profiles.read_data("profiles.dat", MAX_STORE)?
+                .ok_or(io::ErrorKind::NotFound)?;
+            Store::decode(&bytes.0)?.target()
+        })?;
+        if previous != Some(next) {
+            locked.write_data("intent.dat", &mut next.encode(), INTENT_SIZE)?;
+        }
+        Ok(next)
+    }
+}
+
+/// Migrate only an exact, enabled old auto-login record, and only once.
+pub fn intent(legacy_auto: bool) -> io::Result<Intent> {
+    Request::Read { legacy_auto }.commit()
+}
+
+pub fn want_active() -> io::Result<Target> {
+    Request::Connect.commit()?.target.ok_or(io::ErrorKind::NotFound.into())
+}
+
+pub fn want_stopped() -> io::Result<()> {
+    Request::Stop.commit().map(drop)
 }
 
 struct Store {
@@ -81,6 +211,20 @@ impl Store {
         }
         Ok(Self { active, entries })
     }
+    fn selected(&self) -> io::Result<&[u8]> {
+        let slot = self.active.ok_or(io::ErrorKind::NotFound)?;
+        let bytes = self.entries[index(slot)?].as_ref().ok_or_else(invalid)?;
+        Ok(&bytes.0)
+    }
+    fn target(&self) -> io::Result<Option<Target>> {
+        self.active.map(|slot| Target::new(slot, self.selected()?)).transpose()
+    }
+    fn bound(&self, target: Target) -> io::Result<&[u8]> {
+        if self.target()? != Some(target) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        self.selected()
+    }
     fn encode(&self) -> Sensitive<Vec<u8>> {
         let capacity = 5
             + 8 * 4
@@ -112,7 +256,14 @@ impl Locked {
     pub(super) fn open() -> io::Result<Self> {
         Self::open_at(&folder(&FOLDERID_LocalAppData)?)
     }
+    #[cfg(feature = "desktop")]
+    pub(super) fn events() -> io::Result<Self> {
+        Self::named(&folder(&FOLDERID_LocalAppData)?, "events.lock", false)
+    }
     fn open_at(base: &Path) -> io::Result<Self> {
+        Self::named(base, "profiles.lock", false)
+    }
+    fn named(base: &Path, name: &str, wait: bool) -> io::Result<Self> {
         let mut dirs = lock_tree(base)?;
         let dir = base.join("RouteLeap");
         if let Err(e) = fs::create_dir(&dir) && e.kind() != io::ErrorKind::AlreadyExists {
@@ -123,13 +274,27 @@ impl Locked {
             .read(true)
             .write(true)
             .create(true)
-            .share_mode(0)
+            .truncate(false)
+            .share_mode(if wait { FILE_SHARE_READ | FILE_SHARE_WRITE } else { 0 })
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(dir.join("profiles.lock"))?;
-        if !lock.metadata()?.is_file()
-            || lock.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
+            .open(dir.join(name))?;
+        let meta = lock.metadata()?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(invalid());
+        }
+        if wait {
+            // The UI issues Stop synchronously. A stale or foreign handle to
+            // this file must not block its message loop indefinitely.
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < end => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         Ok(Self {
             dir,
@@ -271,13 +436,7 @@ pub(super) fn create_first(
 }
 
 fn save(locked: &Locked, store: &mut Store, idx: usize, bytes: Sensitive<Vec<u8>>) -> io::Result<()> {
-    let text = std::str::from_utf8(&bytes.0).map_err(|_| invalid())?;
-    // Validate hostname syntax offline; only resolve when starting the session.
-    let profile = TunnelConfig::parse(text, |_| Ok(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))))?;
-    if !profile.supported_peer() {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    profile.probe_source(Ipv4Addr::new(1, 1, 1, 1))?;
+    let profile = offline(&bytes.0)?;
     // Different serialized secrets can produce the same WireGuard identity.
     let identity = |config: &TunnelConfig| -> io::Result<_> {
         let secret = boringtun::x25519::StaticSecret::from(config.private.open()?.0);
@@ -390,13 +549,51 @@ pub fn slots() -> io::Result<(Option<u8>, [bool; 8])> {
     Ok((store.active, store.entries.each_ref().map(Option::is_some)))
 }
 
+fn offline(bytes: &[u8]) -> io::Result<TunnelConfig> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    // Validate hostname syntax offline; only resolve when starting the session.
+    eligible(TunnelConfig::parse(text, |_| Ok(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))))?)
+}
+
+fn eligible(profile: TunnelConfig) -> io::Result<TunnelConfig> {
+    if !profile.supported_peer() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    profile.probe_source(Ipv4Addr::new(1, 1, 1, 1))?;
+    Ok(profile)
+}
+
+pub fn target_ready(target: Target) -> io::Result<()> {
+    let store = Locked::open()?.read()?;
+    offline(store.bound(target)?).map(drop)
+}
+
+pub fn load_target(
+    target: Target,
+    resolve: fn(&str) -> io::Result<Vec<IpAddr>>,
+) -> io::Result<TunnelConfig> {
+    let store = Locked::open()?.read()?;
+    // The lock was dropped above. A selection may change during resolution.
+    let mut resolved = false;
+    let config = parse_profile(store.bound(target)?, |host| {
+        resolved = true;
+        resolve(host)
+    })?;
+    if resolved {
+        Locked::open()?.read()?.bound(target)?;
+    }
+    eligible(config)
+}
+
 pub fn load(resolve: fn(&str) -> io::Result<Vec<IpAddr>>) -> io::Result<TunnelConfig> {
     let store = Locked::open()?.read()?;
-    let slot = store.active.ok_or(io::ErrorKind::NotFound)?;
-    let bytes = &store.entries[usize::from(slot - 1)]
-        .as_ref()
-        .ok_or_else(invalid)?
-        .0;
+    parse_profile(store.selected()?, resolve)
+}
+
+fn parse_profile(
+    bytes: &[u8],
+    resolve: impl FnOnce(&str) -> io::Result<Vec<IpAddr>>,
+) -> io::Result<TunnelConfig> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
     let mut addresses = Vec::new();
     let mut config = TunnelConfig::parse(text, |host| {

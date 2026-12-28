@@ -105,10 +105,10 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn start(trial: Option<Trial>) -> io::Result<Self> {
+    pub(super) fn start(trial: Option<Trial>, cancelled: &dyn Fn() -> bool) -> io::Result<Self> {
         let live = trial.is_some_and(|t| t.live);
         let install = launch::prepare(live, trial.is_some_and(|t| t.temporary))?;
-        if trial.is_some() && super::split::cancelled() {
+        if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         // The standard-user panel owns the stop-only event. Reject a pre-existing
@@ -134,7 +134,7 @@ impl Worker {
         let listener = spec.map(|_| super::bridge::Pipe::server(_id)).transpose()?;
         if let Some(t) = trial.filter(|t| t.live) {
             let sent = now();
-            if super::split::cancelled() || sent >= t.deadline {
+            if cancelled() || sent >= t.deadline {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let mut start = [0; 19];
@@ -230,7 +230,7 @@ impl Worker {
                 }
             }
         })?;
-        if trial.is_some() && super::split::cancelled() {
+        if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         if live {

@@ -105,7 +105,8 @@ impl ShellUser {
             return Err(io::Error::last_os_error());
         }
         let current = unsafe { OwnedHandle::from_raw_handle(current) };
-        if token_session(&shell)? != token_session(&current)? {
+        let session = token_session(&shell)?;
+        if session == 0 || session != token_session(&current)? {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Kullanıcı kabuğu farklı bir oturumda"));
         }
         let mut raw = null_mut();
@@ -242,15 +243,24 @@ fn panel_path() -> io::Result<PathBuf> {
     Ok(folder(&FOLDERID_ProgramFiles)?.join("RouteLeap").join("RouteLeap.exe"))
 }
 
-fn startup(panel: &Path, enable: bool) -> io::Result<()> {
-    crate::startup::automatic(if enable { "on" } else { "off" }, panel).map(drop)
+fn startup(panel: &Path, action: &str) -> io::Result<bool> {
+    use crate::startup::Status;
+    match crate::startup::automatic(action, panel) {
+        Ok(Status::Off) if action == "install" => Err(io::ErrorKind::PermissionDenied.into()),
+        Ok(status) => Ok(status != Status::Off),
+        // An unrelated Run value is neither our startup setting nor a reason
+        // to prevent an upgrade/uninstall. Never replace it when enabling.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && action != "install" => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn remove_user(user: &ShellUser, panel: &Path, erase: bool) -> io::Result<bool> {
     user.with_user(|| {
-        startup(panel, false)?;
+        startup(panel, "off")?;
+        let removed = files::remove_user_data(erase, &user.local)?;
         files::desktop_shortcut(false, &user.desktop, &user.local)?;
-        files::remove_user_data(erase, &user.local)
+        Ok(removed)
     })
 }
 
@@ -259,7 +269,7 @@ fn interactive() -> io::Result<()> {
     let installed = panel.try_exists()?;
     let user = ShellUser::current()?;
     let (autostart, desktop) = user.with_user(|| {
-        let autostart = crate::startup::automatic("status", &panel)? != crate::startup::Status::Off;
+        let autostart = startup(&panel, "status")?;
         let desktop = user.local.join("RouteLeap.desktop.sha256").try_exists()?
             && user.desktop.join("RouteLeap.lnk").try_exists()?;
         Ok((autostart, desktop))
@@ -271,7 +281,9 @@ fn interactive() -> io::Result<()> {
                 if selected_desktop != desktop {
                     files::desktop_shortcut(selected_desktop, &user.desktop, &user.local)?;
                 }
-                if selected_startup != autostart { startup(&panel, selected_startup)?; }
+                if selected_startup != autostart {
+                    startup(&panel, if selected_startup { "install" } else { "off" })?;
+                }
                 Ok(())
             })?;
             if ui::finished()? && !VERIFIED_LAUNCH.load(std::sync::atomic::Ordering::Acquire) {

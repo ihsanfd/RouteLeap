@@ -82,6 +82,7 @@ impl Automatic {
                 }
             }
             Change::Poll => {
+                feedback.flow = flows.flow_event(now);
                 feedback.signal = self.evidence.pop(now);
                 if let Some((label, hash, root)) = feedback.signal.as_ref()
                     .filter(|signal| signal.app != 0)
@@ -129,16 +130,14 @@ impl Automatic {
             Change::Associate(slot, app) if self.installed.contains(usize::from(slot)) => {
                 flows.publish(slot, app)
             }
-            Change::Answer(slot, ip, ttl, tag) => {
-                feedback.conflict = !flows.answer(slot, ip, ttl, tag, now)?;
+            Change::Answer(slot, ip, until, tag, source) => {
+                feedback.alias = flows.answer(slot, ip, until, tag, source, now);
+                feedback.conflict = feedback.alias.is_none();
             }
             Change::Map(slot, ip, ttl, tag) => {
                 feedback.conflict = !flows.map(slot, ip, ttl, tag, now)?;
             }
             Change::Direct(ip, ttl, tag) => flows.direct(ip, ttl, tag, now),
-            Change::Map6(slot, ip, ttl, tag) => {
-                feedback.conflict = !flows.map6(slot, ip, ttl, tag, now)?;
-            }
             Change::Direct6(ip, ttl, tag) => flows.direct6(ip, ttl, tag, now),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
@@ -277,7 +276,7 @@ impl Bridge {
                     let frame = lane.complete()?;
                     let trial = commands.trial.ok_or(io::ErrorKind::InvalidData)?;
                     if !frame.outbound() || !current() || now() >= commands.cutoff {
-                        frame.pass()?;
+                        if !self.flows.synthetic(frame.bytes) { frame.pass()?; }
                     } else {
                         match self.flows.outbound(
                             now(),
@@ -309,17 +308,19 @@ impl Bridge {
                                     self.media.observe(now(), Path::DirectOut, frame.bytes);
                                 }
                             }
+                            Decision::Held => (),
                             Decision::Drop => self.drops += 1,
                             Decision::Forward(n) => {
                                 if let Some(auto) = policy.as_mut()
                                     && frame.bytes.get(9) == Some(&6)
                                 {
-                                    auto.evidence.observe_mapped(now(), frame.interface(), frame.bytes, controller, auto.learning);
+                                    auto.evidence.observe_mapped(now(), frame.interface(), frame.bytes, controller,
+                                        auto.learning, self.flows.mapped_slot(frame.bytes));
                                 }
                                 frame.finalize_ip(&mut buffer[..n])?;
                                 if stopping() {
                                     self.aborted += 1;
-                                    frame.pass()?;
+                                    if !self.flows.synthetic(frame.bytes) { frame.pass()?; }
                                     return Ok(());
                                 }
                                 match self.pipe.send(&buffer[..n]) {
@@ -349,6 +350,9 @@ impl Bridge {
                 4 => {
                     let lane = observer.as_mut().ok_or(io::ErrorKind::InvalidData)?;
                     let frame = lane.complete()?;
+                    if !frame.outbound() {
+                        self.flows.direct_reply(now(), frame.bytes);
+                    }
                     if !frame.outbound() && frame.bytes.get(9) == Some(&17) {
                         self.media.observe(now(), Path::DirectIn, frame.bytes);
                     }
@@ -365,6 +369,26 @@ impl Bridge {
                 _ => return Err(io::Error::last_os_error()),
             }
             wait_ms = 0;
+            // Resume only detached, never-sent openers. A response from another
+            // generation or reuse of a socket cannot authorize the held bytes.
+            for _ in 0..4 {
+                let Some(held) = self.flows.ready(now()) else { break };
+                if stopping() { return Ok(()); }
+                let trial = commands.trial.ok_or(io::ErrorKind::InvalidData)?;
+                if let Decision::Forward(n) = self.flows.resume(now(), trial, &held, &mut buffer) {
+                    lane.finalize_held(&mut buffer[..n])?;
+                    if stopping() { return Ok(()); }
+                    if !self.pipe.send(&buffer[..n])? {
+                        self.drops += 1;
+                        self.ipc_errors += 1;
+                    } else {
+                        if let Some(watch) = policy.as_mut().and_then(|auto| auto.observation.as_mut()) {
+                            watch.packet(now(), u64::from(held.iface.0), &held.packet, true, true);
+                        }
+                        self.media.observe(now(), Path::TunnelOut, &held.packet);
+                    }
+                }
+            }
             for _ in 0..16 {
                 if stopping() {
                     return Ok(());
@@ -508,7 +532,7 @@ pub(super) fn run(
         bridge.pump(&mut lane, commands, spec, observer.as_mut(), network)
     })();
     let stop = Instant::now();
-    let mut drain = lane.drain();
+    let mut drain = lane.drain_except(|bytes| bridge.flows.synthetic(bytes));
     if let Some(mut observer) = observer {
         drain = drain.and(observer.drain());
     }

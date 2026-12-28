@@ -3,6 +3,8 @@
 pub(super) mod media;
 pub(super) mod observation;
 mod ipv6;
+mod scoped;
+use scoped::{Scope, Translation};
 use crate::automatic::{bridge::{Spec, SlotMask, SLOTS}, owner, packet::Tuple, split::Trial};
 use std::{
     collections::HashMap,
@@ -20,6 +22,7 @@ const DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 
 pub(super) enum Decision {
     Pass,
+    Held,
     Drop,
     Forward(usize),
 }
@@ -276,11 +279,16 @@ struct Flow {
     quic_start: u64,
     quic_initials: u8,
     quic_answered: bool,
+    translation: Option<Translation<Ipv4Addr>>,
 }
 
 type ReverseKey = (u8, Ipv4Addr, u16, u16);
 
 impl Flow {
+    fn wire(&self) -> ReverseKey {
+        self.translation.as_ref().map_or_else(|| self.key(), |t|
+            (self.protocol, t.peer, self.remote_port, t.port))
+    }
     fn key(&self) -> ReverseKey {
         (
             self.protocol,
@@ -322,9 +330,7 @@ pub(super) struct Flows {
     published: SlotMask,
     associations: Vec<(u64, SlotMask)>,
     mappings: Vec<(u16, Ipv4Addr, u64, u64)>,
-    // Only a DNS response released after an authenticated tunnel probe can
-    // authorize a new TCP connection before a passive app association exists.
-    answers: HashMap<(u16, Ipv4Addr, u64), u64>,
+    scope: Scope,
     // Independent (expiry, name) leases. One proof cannot release another name.
     direct: HashMap<Ipv4Addr, Vec<(u64, u64)>>,
     direct_overflow: u64,
@@ -350,7 +356,7 @@ impl Flows {
             negative: HashMap::new(),
             direct_flows: HashMap::new(),
             direct_flows_overflow: 0,
-            answers: HashMap::new(),
+            scope: Scope::default(),
             published: SlotMask::default(),
             associations: Vec::new(),
             mappings: Vec::new(),
@@ -393,14 +399,17 @@ impl Flows {
         self.reverse.clear();
         for (index, flow) in self.flows.iter().enumerate() {
             self.reverse.insert(flow.key(), index);
+            if flow.translation.is_some() { self.reverse.insert(flow.wire(), index); }
         }
     }
 
     fn remove(&mut self, index: usize) {
         let removed = self.flows.swap_remove(index);
         self.reverse.remove(&removed.key());
+        if removed.translation.is_some() { self.reverse.remove(&removed.wire()); }
         if let Some(moved) = self.flows.get(index) {
             self.reverse.insert(moved.key(), index);
+            if moved.translation.is_some() { self.reverse.insert(moved.wire(), index); }
         }
     }
 
@@ -438,9 +447,6 @@ impl Flows {
         self.v6.probe(index, endpoint, now);
     }
 
-    pub(in crate::automatic) fn map6(&mut self, slot: u16, ip: std::net::Ipv6Addr, ttl: u32, tag: u64, now: u64) -> io::Result<bool> {
-        self.v6.map(self.published, slot, ip, ttl, tag, now)
-    }
 
     pub(in crate::automatic) fn direct6(&mut self, ip: std::net::Ipv6Addr, ttl: u32, tag: u64, now: u64) {
         self.v6.direct(ip, ttl, tag, now);
@@ -464,36 +470,56 @@ impl Flows {
         self.negative.clear();
     }
 
-    pub(in crate::automatic) fn answer(
-        &mut self,
-        slot: u16,
-        ip: Ipv4Addr,
-        ttl: u32,
-        tag: u64,
-        now: u64,
-    ) -> io::Result<bool> {
-        let key = (slot, ip, tag);
-        if self.answers.len() >= ALLOW_CAPACITY && !self.answers.contains_key(&key) {
-            self.answers.retain(|_, expiry| *expiry > now);
-            if self.answers.len() >= ALLOW_CAPACITY {
-                return Ok(false);
-            }
+    pub(super) fn answer(&mut self, slot: u16, ip: IpAddr, until: u64, tag: u64, source: u8, now: u64) -> Option<IpAddr> {
+        if !self.published.contains(usize::from(slot)) || (ip.is_ipv6() && self.spec.tunnel6.is_none()) {
+            return None;
         }
-        if !self.install_mapping(slot, ip, ttl, tag, now, true)? {
-            return Ok(false);
-        }
-        let until = now.saturating_add(u64::from(ttl.min(60)) * 1000);
-        self.answers
-            .entry(key)
-            .and_modify(|end| *end = (*end).max(until))
-            .or_insert(until);
-        Ok(true)
+        self.scope.install(slot, ip, until, tag, source, now, scoped::available)
     }
 
-    fn authorizes(&self, slot:u16, ip:Ipv4Addr, tag:u64, app:u64, opening:bool, now:u64) -> bool {
-        self.published.contains(usize::from(slot)) && !self.ambiguous(ip,now)
-            && ((opening && self.answers.get(&(slot,ip,tag)).is_some_and(|&end|now<end))
-                || self.app_slots(app).is_some_and(|bits|bits.contains(usize::from(slot))))
+    pub(super) fn flow_event(&mut self, now: u64) -> Option<crate::automatic::bridge::FlowEvent> {
+        self.scope.poll(now)
+    }
+
+    pub(super) fn ready(&mut self, now: u64) -> Option<scoped::Held> {
+        self.scope.take_ready(now)
+    }
+
+    pub(super) fn resume(&mut self, now: u64, trial: Trial, held: &scoped::Held,
+                         out: &mut [u8; crate::automatic::bridge::MAX_MTU]) -> Decision {
+        self.outbound_checked(now, trial, held.iface, &held.packet, out, |tuple|
+            (tuple == held.tuple).then(|| owner::identify(tuple)).flatten().filter(|id| *id == held.owner),
+            owner::application)
+    }
+
+    pub(super) fn direct_reply(&mut self, now: u64, packet: &[u8]) {
+        if let Some(p) = parse(packet) && p.source_port == 443
+            && (p.protocol == 17 || p.flags & 4 != 0 || packet.len() > p.header + p.tcp_header) {
+            let tuple = Tuple { local: (p.dst, p.destination_port).into(),
+                remote: (p.src, p.source_port).into(), protocol: p.protocol };
+            self.scope.direct_packet(now, tuple, true, p.flags & 4 != 0);
+        }
+    }
+
+    pub(super) fn mapped_slot(&self, packet: &[u8]) -> Option<u16> {
+        if packet.first()? >> 4 != 4 || packet.get(16) != Some(&198) { return None; }
+        let ip = Ipv4Addr::from(<[u8; 4]>::try_from(packet.get(16..20)?).ok()?);
+        self.scope.slot(ip.into())
+    }
+
+    pub(super) fn synthetic(&self, packet: &[u8]) -> bool {
+        match packet.first().map(|b| b >> 4) {
+            Some(4) if packet.len() >= 20 && packet[16] == 198 =>
+                self.scope.contains(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).unwrap()).into()),
+            Some(6) if packet.len() >= 40 && packet[24..28] == [32, 1, 0, 2] =>
+                self.scope.contains(std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap()).into()),
+            _ => false,
+        }
+    }
+
+    fn authorizes(&self, slot: u16, ip: Ipv4Addr, app: u64, now: u64) -> bool {
+        self.published.contains(usize::from(slot)) && !self.ambiguous(ip, now)
+            && self.app_slots(app).is_some_and(|bits| bits.contains(usize::from(slot)))
     }
 
     pub(in crate::automatic) fn map(
@@ -503,18 +529,6 @@ impl Flows {
         ttl: u32,
         tag: u64,
         now: u64,
-    ) -> io::Result<bool> {
-        self.install_mapping(slot, ip, ttl, tag, now, false)
-    }
-
-    fn install_mapping(
-        &mut self,
-        slot: u16,
-        ip: Ipv4Addr,
-        ttl: u32,
-        tag: u64,
-        now: u64,
-        answer: bool,
     ) -> io::Result<bool> {
         if !self.published.contains(usize::from(slot)) || !crate::client_hello::public(ip.into()) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -533,27 +547,10 @@ impl Flows {
         }
         self.mappings.retain(|entry| entry.2 > now);
         let until = now.saturating_add(u64::from(ttl.min(60)) * 1000);
-        // A redirect can be independently verified at the same edge. Only
-        // DNS grants backed by a proof for *each* name may coexist. A plain
-        // map, reused slot or uncovered lease is never evidence for an alias.
-        let mut latest = None;
-        let mut agree = answer;
-        for &(other, addr, end, owner) in &self.mappings {
-            if addr != ip || owner == tag {
-                continue;
-            }
-            latest = Some(end.max(latest.unwrap_or(0)));
-            agree = agree
-                && other != slot
-                && self.published.contains(usize::from(other))
-                && self
-                    .answers
-                    .get(&(other, ip, owner))
-                    .is_some_and(|expiry| *expiry >= end);
-        }
-        if let Some(expiry) = latest
-            && !agree
-        {
+        // A passive Map has no scoped client answer. Another tenant vetoes
+        // this public address even when both names have verified TLS.
+        if let Some(expiry) = self.mappings.iter()
+            .filter(|entry| entry.1 == ip && entry.3 != tag).map(|entry| entry.2).max() {
             let seconds = (expiry - now).div_ceil(1000) as u32;
             self.direct(ip, ttl.max(seconds), 0, now);
             return Ok(false);
@@ -567,7 +564,7 @@ impl Flows {
             entry.3 = tag;
         } else {
             if self.mappings.len() >= ALLOW_CAPACITY {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Ok(false);
             }
             self.mappings.push((slot, ip, until, tag));
         }
@@ -635,6 +632,7 @@ impl Flows {
             self.next_prune = now.saturating_add(2_000);
         }
         let mut mask = SlotMask::default();
+        self.scope.active(now, &mut mask);
         self.v6.active(now, &mut mask, &self.associations);
         for flow in &self.flows {
             if flow.lifetime.retired() {
@@ -654,13 +652,13 @@ impl Flows {
         if usize::from(slot) >= SLOTS || self.active(now).contains(usize::from(slot)) {
             return false;
         }
+        self.scope.forget(Some(slot));
         self.published.remove(usize::from(slot));
         self.associations.retain_mut(|(_, mask)| {
             mask.remove(usize::from(slot));
             mask.count_ones() != 0
         });
         self.revoke_mappings(Some(slot), now, false);
-        self.v6.retire(slot);
         self.negative.clear();
         true
     }
@@ -670,21 +668,16 @@ impl Flows {
             let (id, ip, expiry, tag) = self.mappings[i];
             if slot.is_none_or(|slot| slot == id) {
                 self.mappings.swap_remove(i);
-                // DNS caches can outlive the route. A retired name must not
-                // continue through a different name's grant on the same IP.
-                let cached = self.answers.get(&(id, ip, tag)).copied().unwrap_or(0);
-                let veto = if excluded { expiry } else { cached };
-                if veto > now {
-                    self.direct(ip, (veto - now).div_ceil(1000) as u32, tag, now);
+                if excluded && expiry > now {
+                    self.direct(ip, (expiry - now).div_ceil(1000) as u32, tag, now);
                 }
             }
         }
-        self.answers
-            .retain(|&(id, _, _), _| slot.is_some_and(|s| id != s));
     }
 
     pub(in crate::automatic) fn forget(&mut self, slot: Option<u16>, now: u64) {
-        self.v6.forget(slot, now);
+        self.v6.forget(slot);
+        self.scope.forget(slot);
         if let Some(slot) = slot { self.published.remove(usize::from(slot)); }
         else { self.published = SlotMask::default(); }
         self.revoke_mappings(slot, now, true);
@@ -839,10 +832,20 @@ impl Flows {
         packet: &[u8],
         out: &mut [u8; crate::automatic::bridge::MAX_MTU],
     ) -> Decision {
+        self.outbound_checked(now, trial, iface, packet, out, owner::identify, owner::application)
+    }
+
+    fn outbound_checked(
+        &mut self, now: u64, trial: Trial, iface: (u32, u32), packet: &[u8],
+        out: &mut [u8; crate::automatic::bridge::MAX_MTU],
+        identify: impl Fn(Tuple) -> Option<Owner>, application: impl Fn(Owner) -> Option<u64>,
+    ) -> Decision {
+        let synthetic = self.spec.automatic && self.synthetic(packet);
         if packet.first().is_some_and(|b| b >> 4 == 6) {
             let mut v6 = std::mem::take(&mut self.v6);
-            let result = v6.outbound(self, now, trial, iface, packet, out);
+            let result = v6.outbound(self, now, trial, iface, packet, out, synthetic, identify, application);
             self.v6 = v6;
+            if synthetic && matches!(result, Decision::Pass) { return Decision::Drop; }
             if matches!(result, Decision::Forward(_)) {
                 let counter = if packet.get(6) == Some(&6) { 1 } else { 3 };
                 self.stats[counter] = self.stats[counter].saturating_add(1);
@@ -857,15 +860,20 @@ impl Flows {
             remote: (p.dst, p.destination_port).into(),
             protocol: p.protocol,
         });
-        if let Some(tuple) = tuple
+        if !synthetic && let Some(tuple) = tuple
             && let Some(end) = self.direct_flows.get_mut(&tuple)
             && *end > now
         {
             let idle = if tuple.protocol == 6 { TCP_IDLE } else { UDP_IDLE };
             *end = now.saturating_add(idle);
+            if let Some(p) = parsed && p.destination_port == 443
+                && (p.protocol == 17 || packet.len() > p.header + p.tcp_header) {
+                self.scope.direct_packet(now, tuple, false, false);
+            }
             return Decision::Pass;
         }
-        let decision = self.outbound_inner(now, trial, iface, packet, out);
+        let decision = self.outbound_inner(now, trial, iface, packet, out, parsed, synthetic, identify, application);
+        if synthetic && matches!(decision, Decision::Pass) { return Decision::Drop; }
         if matches!(decision, Decision::Pass) && let Some(tuple) = tuple {
             if self.direct_flows.len() >= CAPACITY {
                 self.direct_flows.retain(|_, until| *until > now);
@@ -887,11 +895,14 @@ impl Flows {
         iface: (u32, u32),
         packet: &[u8],
         out: &mut [u8; crate::automatic::bridge::MAX_MTU],
+        parsed: Option<Parsed>, synthetic: bool,
+        identify: impl Fn(Tuple) -> Option<Owner>, application: impl Fn(Owner) -> Option<u64>,
     ) -> Decision {
         self.expire(now);
         // Classify enough of a malformed packet to avoid passing an identifiable
         // authorized flow direct; unrelated packets must remain untouched.
-        let Some(p) = parse(packet) else {
+        let Some(p) = parsed else {
+            if synthetic { return Decision::Drop; }
             if packet.len() >= 20 && packet[0] >> 4 == 4 {
                 let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
                 let h = usize::from(packet[0] & 15) * 4;
@@ -979,7 +990,7 @@ impl Flows {
         let eligible = dns
             || if self.spec.selective {
                 (p.protocol != 17 || p.source_port != self.spec.outer)
-                    && crate::client_hello::public(p.dst.into())
+                    && (synthetic || crate::client_hello::public(p.dst.into()))
             } else {
                 p.protocol == 6 && p.destination_port == 443 && self.spec.targets.contains(&p.dst)
             };
@@ -1016,8 +1027,8 @@ impl Flows {
             .reverse
             .get(&key)
             .copied()
-            .filter(|&i| self.flows[i].local == p.src && self.flows[i].iface == iface);
-        if matching.is_none() && now < self.direct_flows_overflow {
+            .filter(|&i| self.flows[i].local == p.src && self.flows[i].iface == iface && self.flows[i].remote == p.dst);
+        if matching.is_none() && !synthetic && now < self.direct_flows_overflow {
             return Decision::Pass;
         }
         // Admit TCP only on a verified SYN. TCP/IP can remove the owner row
@@ -1036,9 +1047,10 @@ impl Flows {
         let mut slots = Vec::new();
         let mut app = 0u64;
         let mut probe = None;
+        let mut translation = None;
         let (existing, who) = if p.protocol == 6 && !opening {
             let Some(i) = matching else {
-                return Decision::Pass;
+                return if synthetic { Decision::Drop } else { Decision::Pass };
             };
             (Some(i), self.flows[i].owner)
         } else {
@@ -1049,7 +1061,15 @@ impl Flows {
             {
                 return Decision::Pass;
             }
-            let who = owner::identify(tuple);
+            let who = identify(tuple);
+            let matching = if synthetic && (opening || initial) && let Some(i) = matching
+                && let Some(id) = who && (id != self.flows[i].owner || (opening &&
+                    (self.flows[i].syn_seq != syn_seq || self.flows[i].lifetime != Lifetime::Open))) {
+                // A verified new socket is a new admission, not a retry of the
+                // old grant. Its first packet must pass the lease check now.
+                self.remove(i);
+                None
+            } else { matching };
             if let Some(i) = matching {
                 let flow = &mut self.flows[i];
                 if p.protocol == 17 {
@@ -1076,6 +1096,19 @@ impl Flows {
                 }
             }
             let same = matching;
+            if synthetic && same.is_none() {
+                if p.destination_port != 443 || !(opening || initial)
+                    || packet.len() > usize::from(self.spec.mtu) || self.flows.len() >= CAPACITY
+                    || self.reverse.contains_key(&key) { return Decision::Drop; }
+                let accepted = who.filter(|o| (o.0, o.1) != (trial.pid, trial.controller_start))
+                    .and_then(|o| application(o).map(|id| { app = id; o }));
+                match self.scope.admit(now, iface, tuple, packet, accepted,
+                    |ip| if let IpAddr::V4(ip) = ip { Some(ip) } else { None },
+                    |ip, port| self.reverse.contains_key(&(p.protocol, ip, p.destination_port, port))) {
+                    Ok((slot, path)) => { slots.push(slot); translation = Some(path); }
+                    Err(result) => return result,
+                }
+            }
             let Some(who) = who else {
                 if dns {
                     return Decision::Drop;
@@ -1107,20 +1140,20 @@ impl Flows {
                             .map(|index| index as u8);
                     }
                     same.is_some_and(|i| self.flows[i].probe.is_some()) || probe.is_some()
-                } else if same.is_some() {
+                } else if same.is_some() || translation.is_some() {
                     true
                 } else if self.ambiguous(p.dst, now) {
                     false
                 } else {
-                    let identity = owner::application(who);
+                    let identity = application(who);
                     let Some(identity) = identity else {
                         self.reject_temporarily(tuple, now.saturating_add(1000), now);
                         return Decision::Pass;
                     };
                     app = identity;
                     if p.destination_port == 443 && (opening || initial) {
-                        for &(slot, ip, until, tag) in &self.mappings {
-                            if ip == p.dst && until > now && self.authorizes(slot,ip,tag,app,opening || initial,now)
+                        for &(slot, ip, until, _) in &self.mappings {
+                            if ip == p.dst && until > now && self.authorizes(slot, ip, app, now)
                             {
                                 slots.push(slot);
                             }
@@ -1145,6 +1178,9 @@ impl Flows {
                 false
             };
             if !permitted {
+                if self.spec.automatic && !controller && (opening || initial) && p.destination_port == 443 {
+                    self.scope.direct_open(now, tuple, who);
+                }
                 if dns || matching.is_some() {
                     return Decision::Drop;
                 }
@@ -1191,9 +1227,11 @@ impl Flows {
                 quic_start: now,
                 quic_initials: 0,
                 quic_answered: false,
+                translation,
             });
             let index = self.flows.len() - 1;
             self.reverse.insert(key, index);
+            if synthetic { self.reverse.insert(self.flows[index].wire(), index); }
             self.next_expiry = self
                 .next_expiry
                 .min(now.saturating_add(self.flows[index].idle(self.spec.selective)));
@@ -1230,6 +1268,13 @@ impl Flows {
             .min(now.saturating_add(self.flows[index].idle(self.spec.selective)));
         out[..packet.len()].copy_from_slice(packet);
         out[12..16].copy_from_slice(&self.spec.tunnel.octets());
+        if let Some(t) = &mut self.flows[index].translation {
+            out[16..20].copy_from_slice(&t.peer.octets());
+            out[p.header..p.header + 2].copy_from_slice(&t.port.to_be_bytes());
+            if existing.is_some() && !opening && !initial && packet.len() > p.header + p.tcp_header {
+                t.reuse(&mut self.scope);
+            }
+        }
         if clamp_mss(&mut out[..packet.len()], p, self.spec.mtu) {
             self.stats[5] = self.stats[5].saturating_add(1);
         }
@@ -1273,6 +1318,7 @@ impl Flows {
             return None;
         };
         let f = &mut self.flows[index];
+        if key != f.wire() { return None; }
         if p.protocol == 17 {
             // The receiver may close or change owner without another outbound packet.
             let tuple = Tuple {
@@ -1310,6 +1356,13 @@ impl Flows {
             self.probes |= 1u32 << index;
         }
         packet[16..20].copy_from_slice(&f.local.octets());
+        if let Some(t) = &mut f.translation {
+            packet[12..16].copy_from_slice(&f.remote.octets());
+            packet[p.header + 2..p.header + 4].copy_from_slice(&f.local_port.to_be_bytes());
+            if p.protocol == 17 || p.flags & 4 != 0 || packet.len() > p.header + p.tcp_header {
+                t.response(&mut self.scope, p.flags & 4 != 0);
+            }
+        }
         if clamp_mss(packet, p, self.spec.mtu) {
             self.stats[6] = self.stats[6].saturating_add(1);
         }

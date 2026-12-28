@@ -3,13 +3,8 @@
 use super::packet::Strategy;
 use std::io;
 
-const USAGE: &str = "routeleap split-test --check\nrouteleap split-test --seconds 10..90 [--host pastebin.com] [--host updates.discord.com]\nYalnız yalıtılmış Windows / Isolated Windows only. TCP 443.\nHedef yoksa yalnız dinler / No hosts: passive only. Ctrl+C, Ctrl+Alt+F10.";
-const HOSTS: [&str; 4] = [
-    "pastebin.com",
-    "updates.discord.com",
-    "discord.com",
-    "gateway.discord.gg",
-];
+const USAGE: &str = "routeleap split-test --check\nrouteleap split-test --seconds 10..90 [--host www.mozilla.org] [--host www.microsoft.com]\nYalnız yalıtılmış Windows / Isolated Windows only. TCP 443.\nHedef yoksa yalnız dinler / No hosts: passive only. Ctrl+C, Ctrl+Alt+F10.";
+use super::DIAGNOSTIC_HOSTS as HOSTS;
 
 #[cfg(all(windows, feature = "dev-live"))]
 mod live;
@@ -18,13 +13,28 @@ pub use live::{Outcome, Probes, compare};
 #[cfg(all(windows, feature = "dev-live"))]
 pub use live::tunnel_test;
 #[cfg(all(windows, feature = "desktop"))]
-pub use live::run_desktop;
+pub use live::{Desktop, cleanup_ready, desktop_ready, reconcile, run_desktop};
+
+/// The controller chooses the next generation only after the previous one has drained.
+#[cfg(all(windows, feature = "dev-live"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopIssue { Port, Network, Cleanup }
+
+#[cfg(all(windows, feature = "dev-live"))]
+impl std::fmt::Display for DesktopIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+#[cfg(all(windows, feature = "dev-live"))]
+impl std::error::Error for DesktopIssue {}
 
 /// Aggregate observations from the last heartbeat. No names, paths, addresses
 /// or packet contents cross the desktop reporting boundary.
 #[cfg(all(windows, feature = "dev-live"))]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionStats {
+    pub proof: Option<std::time::Instant>,
     pub rules: usize,
     pub tx: u64,
     pub rx: u64,
@@ -340,7 +350,7 @@ pub(super) mod console {
         {
             return Err(io::Error::other("WinDivert filters present before run"));
         }
-        let mut worker = Worker::start(Some(trial))?;
+        let mut worker = Worker::start(Some(trial), &cancelled)?;
         // Include the last successful exchange, not just the time after
         // a blocked read notices a hotkey or a dead worker.
         let mut origin = Instant::now();

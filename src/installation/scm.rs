@@ -44,6 +44,33 @@ use windows_sys::{
 const NAME: *const u16 = w!("RouteLeapService");
 const TIMEOUT: Duration = Duration::from_secs(45);
 
+// SCM repeats the final entry indefinitely. End in NONE, not RESTART.
+// Only process loss counts: keep the non-crash failure flag off so a
+// reported SERVICE_STOPPED (even a failed cooperative drain) stays stopped.
+const RESET_SECONDS: u32 = 3600;
+const CRASH_ACTIONS: [SC_ACTION; 3] = [
+    SC_ACTION { Type: SC_ACTION_RESTART, Delay: 5_000 },
+    SC_ACTION { Type: SC_ACTION_RESTART, Delay: 30_000 },
+    SC_ACTION { Type: SC_ACTION_NONE, Delay: 0 },
+];
+
+fn managed_policy(reset: u32, actions: &[SC_ACTION], non_crash: bool) -> io::Result<bool> {
+    if !non_crash {
+        if actions.is_empty() {
+            return Ok(false);
+        }
+        if reset == RESET_SECONDS
+            && actions.len() == CRASH_ACTIONS.len()
+            && actions.iter().zip(CRASH_ACTIONS).all(|(a, b)| {
+                a.Type == b.Type && a.Delay == b.Delay
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Err(invalid("Özel hizmet kurtarma ilkesi korunuyor / Custom service recovery policy preserved"))
+}
+
 fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
         Err(io::Error::last_os_error())
@@ -207,7 +234,7 @@ fn wait_exit(handle: OwnedHandle) -> io::Result<()> {
     }
 }
 
-fn close_panel(dir: &Path) -> io::Result<()> {
+fn close_panel(dir: &Path, replacing: bool) -> io::Result<()> {
     let expected = dir.join("RouteLeap.exe");
     let mut window = null_mut();
     loop {
@@ -229,8 +256,9 @@ fn close_panel(dir: &Path) -> io::Result<()> {
         if unsafe { GetWindowThreadProcessId(window, &mut current) } != thread || current != pid {
             return Err(invalid("RouteLeap penceresi değişti"));
         }
-        // WM_CLOSE minimizes to the tray; command 108 runs the panel's Quit path.
-        check(unsafe { PostMessageW(window, WM_COMMAND, 108, 0) })?;
+        // WM_CLOSE minimizes. A replacement must drain like Quit but keep
+        // the user's connection intent. Uninstall is an explicit stop.
+        check(unsafe { PostMessageW(window, WM_COMMAND, 108, replacing as isize) })?;
         return wait_exit(panel).map_err(|error| {
             if error.kind() == io::ErrorKind::TimedOut {
                 io::Error::new(io::ErrorKind::ResourceBusy, "RouteLeap zamanında kapanmadı / RouteLeap did not exit in time")
@@ -303,6 +331,63 @@ impl Handle {
         Ok(status)
     }
 
+    fn has_recovery(&self) -> io::Result<bool> {
+        let mut flag = SERVICE_FAILURE_ACTIONS_FLAG::default();
+        let mut needed = 0;
+        check(unsafe {
+            QueryServiceConfig2W(
+                self.0,
+                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                (&raw mut flag).cast(),
+                size_of_val(&flag) as u32,
+                &mut needed,
+            )
+        })?;
+        let mut buf = [0u64; 1024];
+        check(unsafe {
+            QueryServiceConfig2W(
+                self.0,
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf) as u32,
+                &mut needed,
+            )
+        })?;
+        let policy = unsafe { &*buf.as_ptr().cast::<SERVICE_FAILURE_ACTIONSW>() };
+        let actions = if policy.cActions == 0 {
+            &[][..]
+        } else {
+            // The SCM returns an array within the query buffer. Never copy
+            // back a command, path or reboot message from existing policy.
+            let ptr = policy.lpsaActions;
+            if policy.cActions as usize != CRASH_ACTIONS.len()
+                || !ptr.is_aligned()
+                || !(buf.as_ptr() as usize
+                    ..=buf.as_ptr() as usize + size_of_val(&buf) - size_of_val(&CRASH_ACTIONS))
+                    .contains(&(ptr as usize))
+            {
+                return Err(invalid("Beklenmeyen hizmet kurtarma ilkesi / Unexpected service recovery policy"));
+            }
+            unsafe { std::slice::from_raw_parts(ptr, CRASH_ACTIONS.len()) }
+        };
+        managed_policy(policy.dwResetPeriod, actions, flag.fFailureActionsOnNonCrashFailures != 0)
+    }
+
+    fn set_recovery(&self, enabled: bool) -> io::Result<()> {
+        let mut actions = CRASH_ACTIONS;
+        // A non-null array with zero count deletes the actions and reset
+        // period. Null command/message pointers leave those fields alone.
+        let mut policy = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: if enabled { RESET_SECONDS } else { 0 },
+            cActions: if enabled { actions.len() as u32 } else { 0 },
+            lpsaActions: actions.as_mut_ptr(),
+            ..Default::default()
+        };
+        check(unsafe {
+            ChangeServiceConfig2W(self.0, SERVICE_CONFIG_FAILURE_ACTIONS, (&raw mut policy).cast())
+        })
+    }
+
     fn start_type(&self, mode: u32) -> io::Result<()> {
         check(unsafe {
             ChangeServiceConfigW(
@@ -368,6 +453,52 @@ impl Handle {
 struct Previous {
     start_type: u32,
     running: bool,
+    remove_recovery: bool,
+}
+
+impl Previous {
+    fn capture(service: &Handle, quoted: &OsStr, image: &Path, updating: bool) -> io::Result<Self> {
+        let start_type = service.validate(quoted)?;
+        let state = service.status()?;
+        if state.dwCurrentState == SERVICE_RUNNING {
+            process(state.dwProcessId, image)?;
+        }
+        let mut previous = Self {
+            start_type,
+            running: matches!(state.dwCurrentState, SERVICE_RUNNING | SERVICE_START_PENDING),
+            remove_recovery: false,
+        };
+        if updating {
+            previous.require_active()?;
+            previous.remove_recovery = start_type == SERVICE_AUTO_START && !service.has_recovery()?;
+        }
+        Ok(previous)
+    }
+
+    fn require_active(&self) -> io::Result<()> {
+        // The trusted update handshake requires a live service. Refuse the
+        // update rather than undo an operator stop just to pass that probe.
+        if !self.running || !matches!(self.start_type, SERVICE_AUTO_START | SERVICE_DEMAND_START) {
+            return Err(io::Error::from_raw_os_error(ERROR_SERVICE_NOT_ACTIVE as i32));
+        }
+        Ok(())
+    }
+
+    fn encode(&self) -> [u8; 6] {
+        let mut bytes = [0; 6];
+        bytes[0] = if self.remove_recovery { 2 } else { 1 };
+        bytes[1..5].copy_from_slice(&self.start_type.to_le_bytes());
+        bytes[5] = u8::from(self.running);
+        bytes
+    }
+
+    fn decode(bytes: [u8; 6]) -> Option<Self> {
+        (bytes[0] != 0).then(|| Self {
+            start_type: u32::from_le_bytes(bytes[1..5].try_into().unwrap()),
+            running: bytes[5] == 1,
+            remove_recovery: bytes[0] == 2,
+        })
+    }
 }
 
 pub(super) struct Registration {
@@ -422,53 +553,31 @@ impl Registration {
         let Some(service) = &self.service else {
             return Ok([0; 6]);
         };
-        let start = service.validate(&self.quoted)?;
-        let state = service.status()?;
-        if state.dwCurrentState == SERVICE_RUNNING {
-            process(state.dwProcessId, &self.image)?;
-        }
-        let mut bytes = [0; 6];
-        bytes[0] = 1;
-        bytes[1..5].copy_from_slice(&start.to_le_bytes());
-        bytes[5] = u8::from(matches!(
-            state.dwCurrentState,
-            SERVICE_RUNNING | SERVICE_START_PENDING
-        ));
-        Ok(bytes)
+        Ok(Previous::capture(service, &self.quoted, &self.image, true)?.encode())
     }
 
     pub(super) fn recover(&mut self, dir: &Path, snapshot: [u8; 6]) -> io::Result<()> {
-        self.pause(dir)?;
-        self.previous = if snapshot[0] == 1 {
-            Some(Previous {
-                start_type: u32::from_le_bytes(snapshot[1..5].try_into().unwrap()),
-                running: snapshot[5] == 1,
-            })
-        } else {
-            None
-        };
+        close_panel(dir, true)?;
+        // The interrupted transaction can already have disabled the service.
+        // Still validate any running image before touching its registration.
+        self.pause_service(false)?;
+        self.previous = Previous::decode(snapshot);
         Ok(())
     }
 
-    pub(super) fn pause(&mut self, dir: &Path) -> io::Result<()> {
-        close_panel(dir)?;
+    pub(super) fn pause(&mut self, dir: &Path, updating: bool) -> io::Result<()> {
+        close_panel(dir, updating)?;
+        self.pause_service(updating)
+    }
+
+    fn pause_service(&mut self, updating: bool) -> io::Result<()> {
         let Some(service) = &self.service else {
             return Ok(());
         };
-        let start_type = service.validate(&self.quoted)?;
-        let state = service.status()?;
-        if state.dwCurrentState == SERVICE_RUNNING {
-            process(state.dwProcessId, &self.image)?;
-        }
+        let previous = Previous::capture(service, &self.quoted, &self.image, updating)?;
         // Prevent an interactive StartService call from racing the file swap.
         service.start_type(SERVICE_DISABLED)?;
-        self.previous = Some(Previous {
-            start_type,
-            running: matches!(
-                state.dwCurrentState,
-                SERVICE_RUNNING | SERVICE_START_PENDING
-            ),
-        });
+        self.previous = Some(previous);
         service.stop(&self.image)
     }
 
@@ -504,7 +613,11 @@ impl Registration {
         }
         let service = self.service.as_ref().unwrap();
         service.validate(&self.quoted)?;
-        service.start_type(SERVICE_AUTO_START)?;
+        let mode = self.previous.as_ref().map_or(SERVICE_AUTO_START, |old| old.start_type);
+        if mode == SERVICE_AUTO_START && !service.has_recovery()? {
+            service.set_recovery(true)?;
+        }
+        service.start_type(mode)?;
         service.start(&self.image)?;
         check(unsafe {
             SetServiceObjectSecurity(
@@ -535,14 +648,11 @@ impl Registration {
             if !trusted_previous {
                 return service.start_type(SERVICE_DISABLED);
             }
-            if old.running && old.start_type == SERVICE_DISABLED {
-                service.start_type(SERVICE_DEMAND_START)?;
-                let result = service.start(&self.image);
-                service.start_type(SERVICE_DISABLED)?;
-                return result;
+            if old.remove_recovery && service.has_recovery()? {
+                service.set_recovery(false)?;
             }
             service.start_type(old.start_type)?;
-            if old.running {
+            if old.require_active().is_ok() {
                 service.start(&self.image)?;
             }
         }

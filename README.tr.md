@@ -2,13 +2,15 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.3.6
+# RouteLeap 0.3.8
 
 **Hangi uygulama ve sitelerin WireGuard kullanacağını seçin. Diğer bağlantılarınız kendi hattınızdan devam etsin.**
 
 Windows x64 için Rust ile geliştirildi · Kullanım istatistiği toplamaz · [English](README.md) · [AGPL-3.0](LICENSE)
 
-**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.6/RouteLeap-0.3.6-Setup.exe)** · 5,89 MB · [v0.3.6](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.6) · [İndirmeyi doğrula](#dogrulama)
+**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.8/RouteLeap-0.3.8-Setup.exe)** · 6,07 MB · [v0.3.8](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.8) · [İndirmeyi doğrula](#dogrulama)
+
+[Ubuntu Desktop 24.04 x64 için Linux ön sürümü](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.3.6-preview.1) · [Linux kurulumu ve kurtarma](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.3.6-preview.1/linux/README.md#türkçe)
 
 Oyun oynarken yalnızca bir site için tünele ihtiyaç duyduğunuzu düşünün. RouteLeap’te siteyi tünele yönlendirip oyunu doğrudan bağlantıda tutabilirsiniz. Bu iki tercihi birbirinden bağımsız değiştirebilirsiniz.
 
@@ -26,6 +28,12 @@ Bir WireGuard profiline ihtiyacınız var. RouteLeap hazır VPN sunucusu veya he
 2. Kullanma yetkiniz olan WireGuard `.conf` dosyasını içe aktarın. Cloudflare koşullarını inceleyerek deneysel WARP kaydını da deneyebilirsiniz. Bu entegrasyon resmî değildir. Sağlayıcı kaydı reddedebilir.
 3. **Bağlan**’ı seçin. **Tünel hazır** yazısı, RouteLeap’in tünel üzerinden bir TLS bağlantısını doğruladığını gösterir. Bazı site veya uygulamalarda bağlantı sorunu devam edebilir.
 
+### Bağlantıyı sürdürme
+
+**Bağlan** sonrasında ağ kesilirse RouteLeap panel gizliyken de yeniden dener. **Bağlantıyı kes**, **Çık** veya **Ctrl+Alt+F10** bu isteği sonraki oturumlar için de iptal eder. Pencereyi gizlemek, uyku, güncelleme ve Windows’u kapatmak iptal değildir. **İşlem gerekiyor** görünürse oturum raporundaki nedeni giderin; **Şimdi dene** beklemeyi kısaltır. Yönetici tarafından durdurulmuş hizmeti uygulama açmaz.
+
+**Windows ile başlat** açıksa aynı hesapla oturum açtığınızda son isteğiniz Bağlan ise aynı profille devam edilir. Bağlantıyı elle kestiyseniz yalnız panel başlar. Eski `auto-login` kaydı etkinse ve henüz bir karar kaydedilmemişse ilk geçişte seçili profil kullanılır. Windows’un devre dışı bıraktığı başlangıç aşılmaz; silinen veya değiştirilen profilin yerine başkası kullanılmaz.
+
 ## Günlük kullanım
 
 | Ne yapmak istiyorsunuz? | Nasıl yapılır? |
@@ -42,13 +50,17 @@ Hizmet Windows ile başlar. Bağlantı kesildiğinde paket sürücüsü ve geçi
 
 Seçici IPv6 yönlendirmesi için uyumlu bir profil ve ağ gerekir. Tünel kesilirse RouteLeap trafiği durdurmaz. Tarayıcının kendi DNS ayarları, şifrelenmiş sunucu adları ve paylaşılan IP adresleri yönlendirmeyi etkileyebilir. Yeni öğrenilen bir siteyi yenilemeniz gerekebilir.
 
+Kayıtlı kural tek başına bağlantı kanıtı değildir. RouteLeap’in doğruladığı DNS yanıtı hedefe özel geçici bir adres kullanabilir. Önbellekten yeni bir akış açılırken süresi dolan izin yeniden doğrulanır. Tarayıcının bağımsız DNS’i, önceki oturumdan kalan adres veya belirsiz süreç nedeniyle hedef ayırt edilemiyorsa ortak IP ya da tarayıcının tamamı yönlendirilmez. Son gözlenen yanıt, sayfa içeriğinin doğrulandığı anlamına gelmez.
+
+**Doğrudan TCP sıfırlandı** görürseniz tarayıcı siteye özel adresi kullanmamış olabilir. RouteLeap gerektiğinde yalnız bu adın doğrulamasını yeniler; kurulmuş bir TCP bağlantısını başka yola taşımaz. Firefox’ta **Ayarlar → Gizlilik ve Güvenlik → HTTPS üzerinden DNS → İstisnaları Yönet** bölümünde yalnız etkilenen alan adını ekleyebilirsiniz. Bu ad ve alt alanları sistem DNS’ini kullanır; diğer sitelerin şifreli DNS ayarı değişmez. RouteLeap kapalıyken de istisna geçerlidir. RouteLeap tarayıcı ayarlarını değiştirmez.
+
 Profiller ve kayıtlı kurallar Windows DPAPI ile yerel olarak şifrelenir. RouteLeap kullanım istatistiği toplamaz ve garanti verilmeksizin olduğu gibi sunulur. [Gizlilik](PRIVACY.md) · [Güvenlik](SECURITY.md)
 
 <a id="dogrulama"></a>
 
 ## İndirmeyi doğrulama
 
-Kurucunun dosya özetini [0.3.6 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.6/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
+Kurucunun dosya özetini [0.3.8 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.8/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
 
 Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen uyarı verebilir, kuruluşunuzun politikaları kurulumu engelleyebilir. [Windows indirme rehberi](ANTIVIRUS.md)
 
@@ -56,7 +68,7 @@ Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen 
 <summary>PowerShell komutu ve güncelleme kontrolleri</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.3.6-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.3.8-Setup.exe -Algorithm SHA256
 ```
 
 Panel 12 saatte bir veya isteğiniz üzerine GitHub’daki sürümleri kontrol eder. Ön sürümleri görmek için Ayarlar’da beta sürümlerini etkinleştirin. İndirme yalnızca **Güncelle**’ye bastığınızda başlar. RouteLeap yönetici onayı istemeden önce `SHA256SUMS` dosyasının Ed25519 imzasını ve kurucunun özetini doğrular. Bu kontroller Windows yayıncısının kimliğini kanıtlamaz.
