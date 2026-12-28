@@ -1,17 +1,17 @@
-# RouteLeap for Linux · 0.3.6 Preview 1
+# RouteLeap for Linux · 0.3.8 Preview 1
 
 Choose the sites and applications that use WireGuard. Unselected traffic normally stays on your existing connection. Shared destinations can affect routing. Built for **Ubuntu Desktop 24.04 x86-64**. English and Türkçe.
 
-[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.3.6-preview.1/routeleap_0.3.6-preview.1_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.3.6-preview.1) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
+[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.3.8-preview.1/routeleap_0.3.8-preview.1_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.3.8-preview.1) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
 
-![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.3.6-preview.1/RouteLeap-Linux-en.png)
+![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.3.8-preview.1/RouteLeap-Linux-en.png)
 
 ## Install or upgrade
 
 Disconnect and quit any previous instance. From the directory containing the downloaded package, run
 
 ```sh
-sudo apt install ./routeleap_0.3.6-preview.1_amd64.deb
+sudo apt install ./routeleap_0.3.8-preview.1_amd64.deb
 routeleap
 ```
 
@@ -22,12 +22,12 @@ Open the panel as your regular desktop user. You need a graphical Polkit agent. 
 3. Select **Connect** and approve the session helper. **Interface ready** describes local configuration. The handshake indicates peer contact. **Tunnel verified** requires a separate successful TLS/HTTP check to www.cloudflare.com. The check is optional.
 4. Open **Routes** to search sites, apps, exclusions and learned names. **Connection Doctor** can compare a public site directly and through WireGuard. Application observation shows up to 60 seconds of TCP and UDP counters. **Test service** checks the Discord public gateway response or the Roblox home page on the current IPv4 path. The selected service sees your exit IP. No account, token or cookie is required. These checks do not establish login, voice or gameplay.
 
-## Changes in 0.3.6
+## Changes in 0.3.8
 
-- Smart checks try another address if the first TLS handshake stalls. Two simultaneous attempts share one deadline. An observed direct winner can be placed first in a later matching unsigned stub reply. Browsers choose their own connection order.
-- Routes groups an existing site and its www name for display. A change applies only to the name you choose. A conflicting IP stays off the tunnel for site routing. A verified alternative can show as **Partial**. The same IP cannot take two site routes simultaneously.
-- A confirmed gateway, resolver or suspend change withdraws learned addresses before rechecking. DNS search suffixes stay out of external discovery and DoH. Only names are saved as hints.
-- The optional executable matcher protects tagged UDP replies against port reuse by a different program for up to 30 seconds after the last outgoing datagram. It cannot distinguish the same executable reopening its socket. A normal disconnect allows up to 250 ms for incoming traffic to settle. Emergency stop uses immediate cleanup.
+- **Recover after an outage.** Leave the panel running, including in the tray. The authorized helper waits for a missing peer name or unavailable transport route. It retries with bounded backoff and no attempt limit. On a long interruption the tray can notify you. Choose **Try now** to shorten the wait. The session report separates a configured interface from a verified tunnel.
+- **Resume at sign-in.** Enable **Open at login** and **Resume last connection request**, then connect once. Returning to the same desktop account uses the same profile. A changed file or slot requires a manual decision. Explicit disconnect, emergency stop and Quit cancel the request. The first migration honors an earlier connect-at-login opt-in. The desktop can still require a keyring unlock or Polkit approval. Denied permission, unexpected helper exit or incomplete cleanup require attention.
+- **Renew active saved sites.** A fresh local DNS answer for a saved site can wait up to 2.5 seconds for a matching route when verification is pending. Other names skip this wait. Recently used saved sites have a bounded 15-minute recheck window. Renewals compare address sets and retest the path. A changed network cancels the old generation.
+- **See the recent path.** When supported, Routes shows recent TCP or UDP port 443 traffic at a matching address, including direct TCP resets. An observed reset can request a fresh check of just that site. It never grants a tunnel rule by itself. The browser may need a new connection. Linux routes by destination and user. A shared address, an independent resolver, or an old cached address can still prevent attribution.
 
 ## Choose the scope
 
@@ -39,7 +39,7 @@ Open the panel as your regular desktop user. You need a graphical Polkit agent. 
 - **Ad and tracker controls** use small built-in domain lists. Optional UTF-8 .txt lists support up to 4 MiB and 100,000 entries. Examples include `block ads.shop.org`, `*.ads.shop.org`, `allow billing.shop.org` and `direct Game`. Direct app names are case-sensitive and count toward the 32-app limit. Edit filters while disconnected. A shared hostname cannot reliably distinguish a video from its ads.
 - **DNS over HTTPS** is off by default. When enabled, selected public Smart and Tunnel domains and permitted subdomains can send IPv4 queries to Cloudflare. A failure falls back to the system resolver, which may be unencrypted. Browser DNS, non-stub resolvers, caches, IPv6 and applications using direct IP addresses can bypass DNS features. Synthesized replies do not provide DNSSEC validation.
 - **Retry failed DNS** separately lets Cloudflare resolve certain failed requests for selected or saved names. **Prefer IPv4** can withhold eligible unsigned IPv6 answers and optional IPv6 hints for selected domains with recent public IPv4 evidence. Both choices start off. This does not disable IPv6 on the system.
-- **Endpoint failover** uses up to three other public IPv4 addresses resolved for the same WireGuard hostname. The key, port, profile and MTU stay fixed. Fallback requires outgoing attempts without an initial authenticated handshake. A numeric endpoint is fixed.
+- **Endpoint failover** uses up to three other public IPv4 addresses resolved for the same WireGuard hostname. The key, port, profile and MTU stay fixed. Initial fallback requires outgoing attempts without a handshake. After sustained failure the helper can resolve the same hostname again. A numeric endpoint is fixed.
 
 ## Privacy, recovery and updates
 
@@ -47,7 +47,11 @@ Profiles, saved names and rules are personal data. The desktop uses encrypted se
 
 Experimental WARP registration requires accepting Cloudflare's terms and explicitly registering. Cloudflare sees the connection, generated public key and device registration fields. The private key remains local. The integration is unofficial and the provider may refuse it. Removing a local profile does not cancel a provider registration. No VPN server or account is included.
 
-Discovery and diagnostics can make DNS, TLS and HTTPS requests. The optional startup probe contacts www.cloudflare.com. GitHub receives release requests when you check manually or enable a 12-hour check while the panel runs. Installation is separate and needs confirmation, a modern system GitHub CLI with attestation support, Polkit and both attested packages. The updater checks the repository, source branch, workflow and package identity. A failed startup check triggers an attempt to restore the old package. Preview 1 users must upgrade manually.
+Discovery and diagnostics can make DNS, TLS and HTTPS requests. The optional startup probe contacts www.cloudflare.com. Connection recovery uses WireGuard peer traffic and local route checks. With persistent keepalive off, RouteLeap can briefly enable it on its own interface to request an empty peer packet and immediately restore the setting. A local interface or handshake alone cannot confirm page delivery.
+
+The encrypted settings include a fingerprint of the last requested profile and up to 192 timestamped session codes. The event list contains no destination names, addresses, keys or packet contents. On supported systems a temporary nftables table observes the selected user's traffic to up to 1,024 unambiguous active addresses. Address and TCP tuple observations expire after 30 seconds and are discarded on cleanup. No packet contents are stored or uploaded.
+
+ GitHub receives release requests when you check manually or enable a 12-hour check while the panel runs. Installation is separate and needs confirmation, a modern system GitHub CLI with attestation support, Polkit and both attested packages. The updater checks the repository, source branch, workflow and package identity. A failed startup check triggers an attempt to restore the old package. Preview 1 users must upgrade manually.
 
 Selective IPv6 needs an enabled IPv6 stack, a usable IPv6 source in the WireGuard profile, a peer allowing `::/0` and MTU ≥ 1280. Keep the IPv4 source and IPv4 endpoint. IPv6-only profiles and IPv6 transport to the peer are unsupported. There is no kill switch. A shared address can affect more than one site. One RouteLeap session per network namespace. Disconnect or use the tray's emergency stop to restore the session's routing. A separate cleanup process watches the helper. If both processes terminate, reopen the panel, choose **Connection Doctor → Clean up session** while disconnected and approve the request. Recovery verifies the session record under /run, user, lock, interface identity, rules and table handles. Early startup failures, a missing record or external changes can prevent cleanup. Stop and check the machine before reconnecting if cleanup is incomplete. An ordinary reboot clears these temporary kernel objects.
 
@@ -57,7 +61,11 @@ A change in the default network or a return from suspend triggers new route chec
 
 ## Türkçe
 
-**0.3.6 yenilikleri** · İlk TLS bağlantısı takılırsa kalan sürede başka bir adres denenir. Ağ değiştiğinde eski yönlendirmeler yeniden doğrulanır. Aynı satırdaki alan adı ve www adresi ayrı kurallara sahiptir. **Kısmi**, ortak IP korunurken kullanılabilir başka bir adrese yol verildiğini gösterir. Uygulama eşleştiricisi, işaretli UDP yanıtlarını aynı portu devralan farklı bir uygulamaya karşı denetler. Normal bağlantı kesmede gelen trafik için en fazla 250 ms beklenir. Acil durdurma bu süreyi beklemez.
+**0.3.8 yenilikleri** · Ağ yolu veya sunucu adı kullanılamadığında yetki verilmiş yardımcı yeniden dener. Panel tepsideyken de çalışır. **Şimdi dene** beklemeyi kısaltır. Oturum raporunda son hata, son başarı ve sonraki deneme görünür. Yerel arayüzün hazır olması, belirli bir sitenin açıldığını kanıtlamaz.
+
+**Oturum açınca başlat** ve **Son bağlantı isteğini sürdür** seçeneklerini açıp bir kez bağlanın. Aynı hesapla tekrar oturum açtığınızda aynı profille devam edilir. Elle bağlantıyı kesmek, acil durdurma veya uygulamadan çıkmak isteği iptal eder. Profil değiştiğinde, anahtarlık kilitliyken veya yetki gerektiğinde kullanıcı müdahalesi gerekebilir.
+
+Etkin kayıtlı hedefler yeniden denetlenir. Eski bir eşleşmeyi yenilemek için yalnızca ilgili kayıtlı adın yerel DNS yanıtı en fazla 2,5 saniye bekleyebilir. Yollar ekranındaki gözlem, son 30 saniyede aynı adrese giden 443 numaralı bağlantı noktası trafiğini gösterir. Ortak IP’ler ve tarayıcıya özel DNS ayırt etmeyi sınırlayabilir. Şifreli tercihlerde son profilin özeti ve en fazla 192 zaman damgalı olay kodu tutulur. Geçici trafik gözlemleri diske yazılmaz.
 
 Ubuntu 24.04 x64 için yukarıdaki paketi indirin. Önceki sürüm açıksa bağlantıyı kesip uygulamadan çıkın. Kurulum komutlarını indirme klasöründe çalıştırın. Paneli normal kullanıcı olarak açın. Yetki için Polkit, kayıtlı profiller için açık bir masaüstü anahtarlığı gerekir.
 

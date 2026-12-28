@@ -3,6 +3,8 @@
 import json
 import unittest
 
+from unittest.mock import patch
+
 from routeleap import updates
 
 
@@ -16,6 +18,16 @@ def check(*rows):
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_preview_upgrade_and_current_install(self):
+        old = 'linux-v0.3.6-preview.1'
+        rows = [release('v0.3.8'), release(old), release(updates.CURRENT)]
+        self.assertIsNone(check(*rows))
+        candidate = updates.CURRENT
+        with patch.object(updates, 'CURRENT', old):
+            self.assertEqual(check(*rows), candidate)
+            self.assertIsNone(updates.newer(json.dumps(rows).encode(), previews=False))
+
+    @patch.object(updates, 'CURRENT', 'linux-v0.3.6-preview.1')
     def test_numeric_order_and_platform(self):
         self.assertEqual(check(release('v1.0.0'), release('linux-v0.3.6-preview.2'),
                                release('linux-v0.3.6-preview.10'), release('linux-v9.9.9', draft=True)),

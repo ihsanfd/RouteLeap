@@ -1,6 +1,6 @@
-# Windows 0.3.6 and Linux 0.3.6 Preview 1
+# Windows 0.3.8 and Linux 0.3.8 Preview 1
 
-The comparison uses the public [Windows 0.3.6 source](https://github.com/ihsanfd/RouteLeap/tree/v0.3.6). The target for this preview is Ubuntu Desktop 24.04 on x86-64. Tests run on a hosted Ubuntu VM. The operating systems use different networking, privilege, storage and update mechanisms.
+The comparison uses the public [Windows 0.3.8 source](https://github.com/ihsanfd/RouteLeap/tree/v0.3.8). The target for this preview is Ubuntu Desktop 24.04 on x86-64. Tests run on a hosted Ubuntu VM. The operating systems use different networking, privilege, storage and update mechanisms.
 
 | Windows user action | Linux implementation | Evidence and boundary |
 | --- | --- | --- |
@@ -23,8 +23,15 @@ The comparison uses the public [Windows 0.3.6 source](https://github.com/ihsanfd
 | Game mode and DNS lists | TCP/443-only selected routes. Optional ad/tracker filters and user list, enabled per connection | Real UDP/443 stays direct. Five alternating AB/BA pairs check 1,280 direct UDP echoes and report local median and p95 deltas. The peer is a local namespace. DNS controls use the local systemd-resolved IPv4 stub. Browser DNS and shared-host advertising can bypass them. |
 | Recheck changes, stop and recover | Local route monitoring, suspend clock, tray emergency stop, desktop launcher action, same-user CLI stop and an optional Wayland portal shortcut, session watcher and explicit cleanup | The VM tests gateway replacement, a forced helper exit, loss of both processes, live-session and foreign-user refusal, cleanup and a repeated cleanup. Manual recovery uses a root-owned, per-namespace receipt. The shortcut portal is fixture-tested. It depends on the desktop. No global keyboard grab or general network reset. |
 | Start at login, choose language and theme | XDG login entry, separate connect opt-in, tray where supported, single-instance window, Turkish and English, dark and light themes | X11 window and tray, keyboard, saved preferences, Qt offscreen and temporary XDG tests. A Polkit prompt may still appear. Desktop environments differ in tray and startup support. |
-| Find, verify and install an update | Manual or opt-in 12-hour checks while running. Linux release channel, optional preview selection. GitHub provenance verification, dpkg install, startup check and rollback | Real attestation check without GitHub credentials and modified package rejection. Locally generated upgrade fixtures exercise successful and failed updates. The VM verifies the public Preview 4 release and the candidate, then runs the older updater's real installation transaction and startup checks. |
+| Find, verify and install an update | Manual or opt-in 12-hour checks while running. Linux release channel, optional preview selection. GitHub provenance verification, dpkg install, startup check and rollback | Real attestation check without GitHub credentials and modified package rejection. Locally generated upgrade fixtures exercise successful and failed updates. The VM verifies the public 0.3.6 Preview 1 release and the candidate, then runs the older updater's real installation transaction and startup checks. |
 | Keep or remove data on uninstall | apt removal keeps preferences. Separate confirmed erase action for the local encrypted file, matching key and owned login entry | The VM removes a temporary encrypted file, XDG login entry and actual test keyring entry. Existing unrecognized settings are preserved. External profile files and provider accounts stay in place. |
+
+## Connection recovery and saved destinations in 0.3.8
+
+- The desktop saves an encrypted profile fingerprint and connection intent. It resumes only for the opted-in login user. A test uses a temporary encrypted settings file and controlled authorization pipes to exercise shutdown, next login, changed profile, delayed results and manual cancellation. The VM does not simulate a complete graphical reboot with interactive credentials.
+- The installed helper test delays peer DNS, restores it, removes the peer route twice and checks actual TCP and UDP replies through WireGuard and the original interface. A separate virtual-clock test covers a day without a route. Only an authorized session can retry. A dead helper, missing permissions or changed ownership can require intervention.
+- The Linux engine uses exact address comparison and fresh policy checks. The installed test opens new TLS connections with cached addresses across both the 60-second route and 90-second DNS boundaries. It checks the peer source path and HTTP response. This does not validate a real browser's cache behavior or independent encrypted DNS.
+- An optional nftables observer matches recent port 443 traffic and reversed direct TCP resets by address. Shared known mappings are omitted. These observations expire after 30 seconds. There is no synthetic per-host address on Linux. No route is granted from a reset alone.
 
 ## How to read the evidence
 

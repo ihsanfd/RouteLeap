@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Upgrade an attested public Preview 4 to the attested runner candidate."""
+"""Check rollback and upgrade from the previous attested Linux package."""
 import hashlib
 import os
 from pathlib import Path
@@ -7,9 +7,9 @@ import subprocess
 import sys
 import tempfile
 
-OLD = "linux-v0.1.0-preview.4"
-NEW = "linux-v0.3.6-preview.1"
-OLD_SHA = "afbd1c229379eafa0cf0726c56775587985232e7f793aed6dd34735c47a36dd8"
+OLD = "linux-v0.3.6-preview.1"
+NEW = "linux-v0.3.8-preview.1"
+OLD_SHA = "ce4bd11e94e97cb67f8d58ddc590b441f7f38540896bb6b8c39a807371f82e89"
 
 
 def main():
@@ -46,14 +46,31 @@ from pathlib import Path
 import sys
 sys.path.insert(0, '/usr/lib/routeleap')
 from routeleap import upgrade as old
-if old.CURRENT != sys.argv[1] or old.transaction(
-        Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]) != 0:
+previous, candidate, new = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+if old.CURRENT != sys.argv[1] or old.version(new) <= old.version(old.CURRENT):
+    raise RuntimeError('Unexpected upgrade order')
+# Inject a failure only in this test interpreter after real startup checks.
+# Both archives remain intact. The old updater runs dpkg and recovers itself.
+startup = old.smoke
+observed = []
+def fail_new(tag):
+    startup(tag)
+    observed.append(tag)
+    if tag == new:
+        raise RuntimeError('Simulated failure after candidate startup')
+old.smoke = fail_new
+if old.transaction(previous, candidate, new) != old.RESTORED or observed != [new, old.CURRENT]:
+    raise RuntimeError('Public updater failed to restore its previous package')
+startup(old.CURRENT)
+print('PASS: public 0.3.6 restored and rechecked after an injected post-start failure')
+old.smoke = startup
+if old.transaction(previous, candidate, new) != 0:
     raise RuntimeError('Public updater failed to activate the candidate')
 """
             subprocess.run(["/usr/bin/python3", "-IB", "-c", code, OLD, previous, candidate, NEW],
-                           cwd="/", env=u.ENV, check=True, timeout=90)
+                           cwd="/", env=u.ENV, check=True, timeout=180)
             u.smoke(NEW)
-            print("PASS: public Preview 4 upgraded to the attested 0.3.6 preview")
+            print("PASS: public 0.3.6 upgraded to the attested 0.3.8 preview")
         finally:
             u.run("/usr/bin/dpkg", "--remove", "routeleap", timeout=45)
 

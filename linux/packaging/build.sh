@@ -27,9 +27,20 @@ install -Dm644 packaging/routeleap.slice "$dest/usr/lib/systemd/user/routeleap.s
 install -Dm644 ../LICENSE "$dest/usr/share/doc/routeleap/copyright"
 install -Dm644 README.md "$dest/usr/share/doc/routeleap/README.md"
 install -Dm644 docs/parity.md "$dest/usr/share/doc/routeleap/docs/parity.md"
-cat >"$dest/DEBIAN/control" <<'EOF'
+# Derive both names from the same validated release tag as the updater.
+metadata=$(/usr/bin/python3 -IB - <<'PYTHON'
+import sys
+sys.path.insert(0, ".")
+from routeleap.upgrade import CURRENT, asset, deb_version
+print(deb_version(CURRENT), asset(CURRENT))
+PYTHON
+)
+read -r version package <<EOF
+$metadata
+EOF
+cat >"$dest/DEBIAN/control" <<EOF
 Package: routeleap
-Version: 0.3.6~preview.1
+Version: $version
 Architecture: amd64
 Section: net
 Priority: optional
@@ -42,5 +53,5 @@ Description: Selective WireGuard desktop client for Linux
  Manage IPv4 and IPv6 routes for selected sites and applications.
  Supports managed profiles, DNS filters and site checks on a Polkit desktop.
 EOF
-dpkg-deb --build --root-owner-group -Zxz "$dest" dist/routeleap_0.3.6-preview.1_amd64.deb
-(cd dist && sha256sum *.deb > SHA256SUMS)
+dpkg-deb --build --root-owner-group -Zxz "$dest" "dist/$package"
+(cd dist && sha256sum "$package" > SHA256SUMS)
