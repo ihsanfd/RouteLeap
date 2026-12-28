@@ -17,6 +17,10 @@ def entries(panel):
                     result=result or t("Saved", "Kayıtlı"), learned=learned, readonly=readonly)
 
     results = {e['target']:e for e in s.get('items', [])}
+    observations = {"tunnel": t("IP via tunnel", "IP tünelde"),
+                    "direct": t("IP direct", "IP doğrudan"),
+                    "both": t("IP on both paths", "IP iki yolda"),
+                    "reset": t("Direct TCP reset", "Doğrudan TCP sıfırlandı")}
     manual = {e['target']:e['mode'] for e in c['rules']}
     for name in sorted(set(manual) | set(c['cached']) | set(results)):
         record = results.get(name, {})
@@ -25,9 +29,12 @@ def entries(panel):
         kind = (t("Subdomain", "Alt alan") if source == "scope" else
                 t("Learned", "Öğrenilen") if name not in manual else t("Site", "Site"))
         verdict = record.get('result')
-        yield row(("site", name), name, mode, kind, verdict == "tunnel",
-                  t("Partial", "Kısmi") if record.get("partial") else
-                  panel.name(verdict) if verdict else None, name not in manual)
+        result = (t("Partial", "Kısmi") if record.get("partial") else
+                  panel.name(verdict) if verdict else None)
+        observed = observations.get(record.get("observed"))
+        if observed and result:
+            result = observed + " · " + result
+        yield row(("site", name), name, mode, kind, verdict == "tunnel", result, name not in manual)
 
     states = {(i["path"], i["match"], i["mode"]):i for i in s.get('applications', []) if 'path' in i}
     names = {"matched":t("Matched","Eşleşti"), "shared":t("Shared group","Ortak grup"),
@@ -116,6 +123,11 @@ def refresh(panel):
     for index, item in enumerate(rows):
         for column, value in enumerate((item['title'], item['source'], panel.name(item['mode']), item['result'])):
             panel.put(table, index, column, value)
+        if item["key"][0] == "site":
+            detail = "\n".join(r["title"] + " · " + r["result"] for r in item.get("pair", [item]))
+            table.item(index, 3).setToolTip(detail + "\n" + t(
+                "IP observations cover 30 seconds of TCP/UDP port 443. Shared addresses cannot prove site access.",
+                "IP gözlemi son 30 saniyedeki TCP/UDP 443 trafiğini kapsar. Ortak IP site erişimini kanıtlamaz."))
         if previous and previous['key'] == item['key']:
             keep = index
     if keep is None:

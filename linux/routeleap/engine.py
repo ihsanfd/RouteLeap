@@ -18,6 +18,10 @@ MAX_RULES = 64
 REFRESH = 60
 
 
+class DirectUnavailable(NetworkError):
+    """A required direct exclusion could not be verified on this network."""
+
+
 def lease_time():
     # Include time suspended. A laptop may resume on a different network.
     return time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -266,6 +270,7 @@ class Decisions:
         self.pool = futures.ThreadPoolExecutor(max_workers=8)
         self.cancel = None
         self.pending = False
+        self.rechecks = {}
 
     def begin(self, rules, reset=False, refresh=False):
         validate(rules)
@@ -302,9 +307,55 @@ class Decisions:
                                                 self.cancel, reset)
         self.pending = True
 
+    def recheck_name(self, host):
+        """A direct reset may ask for a fresh check of one selected site only."""
+        if self.pending or self.reset or host in self.rechecks or len(self.rechecks) >= 4:
+            return False
+        for index, (rule, _) in enumerate(self.rows):
+            if rule["target"] != host:
+                continue
+            if (rule["mode"] == "direct" or resolver.local_name(host)
+                    or ":" in host or re.fullmatch("[0-9.]+", host)):
+                return False
+            cancel = threading.Event()
+            end = lease_time() + 12
+            task = self.pool.submit(observe, rule, self.net.profile, self.endpoints,
+                                    cancel, deadline=end)
+            self.rechecks[host] = index, task, cancel, end
+            return True
+        return False
+
+    def _finish_rechecks(self):
+        changed = False
+        for host, (index, task, cancel, end) in list(self.rechecks.items()):
+            if not task.done() and lease_time() < end:
+                continue
+            del self.rechecks[host]
+            if not task.done() or lease_time() >= end:
+                cancel.set()
+                task.cancel()
+                continue
+            try:
+                values = task.result()
+            except (OSError, ValueError, subprocess.TimeoutExpired, futures.CancelledError):
+                continue
+            rule, _ = self.rows[index]
+            expires = resolver.expires(host)
+            if not values or (expires is not None and expires <= lease_time()):
+                continue
+            self.rows[index] = (rule, values)
+            if expires is not None:
+                self.next_refresh = min(self.next_refresh,
+                                        time.monotonic() + max(1, expires - lease_time() - .5))
+            if rule["mode"] == "auto":
+                now = lease_time()
+                resolver.remember_winner(host, values, min(expires or now + REFRESH, now + REFRESH))
+            changed = True
+        return changed and self.publish()
+
     def finish(self):
         if not self.pending:
-            return False
+            return self._finish_rechecks()
         if not all(job.done() for job in self.jobs) and time.monotonic() < self.deadline:
             return False
         rows = []
@@ -314,7 +365,7 @@ class Decisions:
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 observed = {}
             if rule["mode"] == "direct" and not observed:
-                raise NetworkError("Direct exception unavailable. Session stopped to preserve your exclusions.")
+                raise DirectUnavailable("Direct exception unavailable. Session stopped to preserve your exclusions.")
             rows.append((rule, observed))
         self.abort()
         self.next_refresh = time.monotonic() + REFRESH
@@ -324,6 +375,8 @@ class Decisions:
             expiry = resolver.expires(rule["target"])
             if expiry is not None:
                 if expiry <= lease_time():
+                    if rule["mode"] == "direct":
+                        raise DirectUnavailable("Direct exception unavailable. Session stopped to preserve your exclusions.")
                     values.clear()
                 self.next_refresh = min(self.next_refresh,
                                         time.monotonic() + max(1, expiry - lease_time() - .5))
@@ -390,7 +443,7 @@ class Decisions:
             elif not dynamic:
                 exceptions.update(observations)
             if dynamic:
-                if result in ("tunnel", "conflict"):
+                if result in ("tunnel", "conflict") or rule.get("saved"):
                     items.append(dict(target=rule["target"], result=result,
                                       source="learned" if rule["mode"] == "auto" else "scope"))
                 continue
@@ -409,10 +462,15 @@ class Decisions:
         return True
 
     def abort(self):
+        for _, task, cancel, _ in self.rechecks.values():
+            cancel.set()
+            task.cancel()
+        self.rechecks.clear()
         if self.cancel is not None:
             self.cancel.set()
         for job in self.jobs:
-            job.cancel()
+            if job is not None:
+                job.cancel()
         self.jobs.clear()
         self.pending = False
 

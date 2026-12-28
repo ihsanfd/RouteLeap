@@ -38,7 +38,7 @@ class Features:
             from .monitor import Monitor
             self.monitor = Monitor()
         if not self.monitor.poll():
-            return
+            return False
         self.verified = None
         self.cancel_check()
         # Do not carry decisions or pending DNS answers across networks.
@@ -55,6 +55,7 @@ class Features:
         if self.startup:
             self.request("www.cloudflare.com", True)
         self.send("info", message="Network changed or resumed. Rechecking routes.")
+        return True
 
     def begin(self, rules, scopes, reset=False):
         # Install resolver policy before launching the first lookup for a new
@@ -90,17 +91,21 @@ class Features:
             self.net.guard_dns(None)
             self.dns = None
         if self.dns:
-            self.dns.drain()
+            self.dns.invalidate()
         self.cancel_check()
         self.engine.extra = []
         self.discovery.configure(rules, scopes, learning, reset)
         # Already covered manual subdomains survive learning resets.
         self.discovery.last_apply = 0
         self.discovery.tick()
+        if self.dns:
+            self.dns.watch_saved(*self.discovery.saved_view())
 
     def forget(self, host):
         resolver.forget(host)
         self.discovery.forget(host)
+        if self.dns:
+            self.dns.watch_saved(*self.discovery.saved_view())
 
     def cancel_check(self):
         if self.job:
@@ -162,6 +167,8 @@ class Features:
         if self.dns and not self.dns.status()["active"]:
             raise RuntimeError("DNS observer stopped. Returning to the original configuration.")
         changed |= self.discovery.tick(self.dns.drain() if self.dns else ())
+        if self.dns:
+            self.dns.watch_saved(*self.discovery.saved_view())
         if self.job and self.job[2].done() and not self.engine.pending:
             host, kind, job = self.job
             if kind is None:

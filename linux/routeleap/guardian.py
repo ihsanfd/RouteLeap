@@ -132,7 +132,7 @@ class Session:
         return verified
 
     def _family(self, kind):
-        return 'inet' if self.dual and kind == 'apps' else 'ip'
+        return 'inet' if kind == 'evidence' or (self.dual and kind == 'apps') else 'ip'
 
     @classmethod
     def restore(cls, lock, uid, receipt):
@@ -177,6 +177,8 @@ class Session:
             raise NetworkError('RouteLeap link identity changed.')
 
     def validate_name(self, kind, table):
+        if kind == 'evidence' and re.fullmatch(f'inet rlev_{self.uid}_[0-9a-f]{{12}}', table):
+            return
         if kind == 'dns' and re.fullmatch(f'ip rldns_{self.uid}_[0-9a-f]{{12}}', table):
             return
         if kind != 'apps' or table != f'{self._family(kind)} rla_{self.uid}':

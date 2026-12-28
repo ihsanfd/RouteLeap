@@ -37,6 +37,7 @@ _STUBS = ("127.0.0.53", "127.0.0.54")
 _LEASE = 9
 _WORKERS = 16
 _MAX_OBS = 256
+_SAVED_WAIT = 2.5
 
 
 def _stubs(uid):
@@ -225,6 +226,10 @@ class DNSProxy:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._pending = OrderedDict()
+        self._applied = threading.Condition(self._lock)
+        self._waiting = threading.BoundedSemaphore(_WORKERS // 4)
+        self._saved = set()
+        self._live = {}
         self.dual_stack = False
         self._epoch = 0
         self._blocked = self._seen = 0
@@ -238,13 +243,46 @@ class DNSProxy:
         policy = Filters(ads, trackers, custom)
         with self._lock:
             self.filters = policy
-            self._pending.clear()
+            self._invalidate_locked()
 
     def invalidate(self):
         # The worker pool can still be resolving answers from an old uplink.
         with self._lock:
-            self._epoch += 1
-            self._pending.clear()
+            self._invalidate_locked()
+
+    def _invalidate_locked(self):
+        self._epoch += 1
+        self._pending.clear()
+        self._saved.clear()
+        self._live.clear()
+        self._applied.notify_all()
+
+    def watch_saved(self, saved, live):
+        """Publish a snapshot from the helper after committing kernel routes."""
+        with self._applied:
+            if self._saved != saved or self._live != live:
+                self._saved, self._live = set(saved), dict(live)
+                self._applied.notify_all()
+
+    def _wait_for_saved(self, host, addresses, ttl, epoch):
+        # This is a best-effort head start only for a saved name and a new
+        # RRset. Keep at least three quarters of the DNS workers independent.
+        # Never hold the helper thread or extend the upstream DNS lifetime.
+        def ready():
+            if epoch != self._epoch or host not in self._saved or self._stop.is_set():
+                return True
+            active, until = self._live.get(host, ((), 0))
+            ipv6 = ":" in addresses[0]
+            return (until > resolver._now() and
+                    {a for a in active if (":" in a) == ipv6} == set(addresses))
+
+        with self._applied:
+            if ttl > 1 and not ready() and self._waiting.acquire(False):
+                try:
+                    self._applied.wait_for(ready, timeout=min(_SAVED_WAIT, ttl - 1))
+                finally:
+                    self._waiting.release()
+            return epoch == self._epoch and not self._stop.is_set()
 
     def drain(self):
         now = time.monotonic()
@@ -300,7 +338,6 @@ class DNSProxy:
                 observation = observe6(question, reply)
             else:
                 observation = resolver.observation(question, reply)
-            raw = _order_answer(request, reply, raw, tcp)
             with self._lock:
                 if epoch != self._epoch:
                     return _answer(request, dns.rcode.SERVFAIL)
@@ -324,7 +361,9 @@ class DNSProxy:
                         self._pending.move_to_end(host)
                         if len(self._pending) > _MAX_OBS:
                             self._pending.popitem(last=False)
-            return raw
+                if not self._wait_for_saved(*observation, epoch):
+                    return _answer(request, dns.rcode.SERVFAIL)
+            return _order_answer(request, reply, raw, tcp)
         except (OSError, EOFError, ValueError, dns.exception.DNSException):
             return _answer(request, dns.rcode.SERVFAIL)
 
@@ -414,6 +453,7 @@ class DNSProxy:
 
     def close(self):
         self._stop.set()
+        self.invalidate()
         if self._thread and self._thread.ident is not None:
             self._thread.join()
         try:
