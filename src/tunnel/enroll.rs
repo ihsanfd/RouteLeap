@@ -10,6 +10,7 @@ use std::{
     io::Write,
     net::{Ipv4Addr, SocketAddrV4},
     ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::{
@@ -23,12 +24,13 @@ pub enum Failure {
     Network,
     Http(u32),
     Incompatible,
+    Canceled,
 }
 use Failure::{Incompatible, Network};
 
 /// Call only for an explicit acceptance of Cloudflare's terms, never on login.
-pub fn cloudflare() -> Result<u8, Failure> {
-    super::profiles::create_first(|| {
+pub fn cloudflare(cancel: &AtomicBool) -> Result<u8, Failure> {
+    super::profiles::create_first(cancel, || {
         let mut secret = Sensitive(super::session::random::<32>().map_err(|_| Failure::Store)?);
         // Canonical WireGuard private key representation.
         secret.0[0] &= 248;
@@ -51,11 +53,14 @@ pub fn cloudflare() -> Result<u8, Failure> {
         }).to_string();
         // Unofficial consumer API. Do not imitate a vendor client or retry a POST.
         let api = Api::open()?;
+        if cancel.load(Ordering::SeqCst) { return Err(Failure::Canceled); }
         let mut device = api.request("/v0a5641/reg", Some(&body), None)?;
+        if cancel.load(Ordering::SeqCst) { return Err(Failure::Canceled); }
         if device["config"].is_null() {
             let id = device["id"].as_str().filter(|s| identifier(s)).ok_or(Incompatible)?;
             let token = device["token"].as_str().filter(|s| identifier(s)).ok_or(Incompatible)?;
             let details = api.request(&format!("/v0a5641/reg/{id}"), None, Some(token))?;
+            if cancel.load(Ordering::SeqCst) { return Err(Failure::Canceled); }
             if details["id"] != id {
                 return Err(Incompatible);
             }

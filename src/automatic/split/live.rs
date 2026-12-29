@@ -141,6 +141,10 @@ fn session(trial: Trial, cancel: &dyn Fn() -> bool, work: impl FnOnce(&mut Worke
         .inspect_err(|e| eprintln!("worker_stop_failed={e}"));
     let exited = worker.wait_for_exit();
     let drained = terminal.as_ref().is_ok_and(|r| r.finished);
+    #[cfg(feature = "desktop")]
+    if trial.bridge.is_some_and(|spec| spec.automatic) {
+        crate::doctor::trace::worker(exited, drained);
+    }
     println!("worker_exited={exited} drained_and_wfp_released={drained}");
     restored(trial.temporary, stop).map_err(cleanup_error)?;
     let report = terminal.map_err(cleanup_error)?;

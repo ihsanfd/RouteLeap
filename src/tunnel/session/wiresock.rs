@@ -5,6 +5,13 @@ use windows_sys::Win32::{
     System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
 };
 
+fn conflict(image: &[u16]) -> bool {
+    let end = image.iter().position(|&c| c == 0).unwrap_or(image.len());
+    image[..end].windows(8).any(|part| {
+        part.iter().zip(b"wiresock").all(|(&c, b)| c == u16::from(*b) || c == u16::from(b.to_ascii_uppercase()))
+    })
+}
+
 pub(crate) fn require_wiresock_closed() -> io::Result<()> {
     // SAFETY: the snapshot is owned until enumeration finishes; no process is opened.
     unsafe {
@@ -16,10 +23,7 @@ pub(crate) fn require_wiresock_closed() -> io::Result<()> {
         while more != 0 {
             // Process32NextW reuses the buffer; bytes beyond the first NUL
             // can still contain a longer, previously enumerated image name.
-            let end = row.szExeFile.iter().position(|&c| c == 0).unwrap_or(row.szExeFile.len());
-            if row.szExeFile[..end].windows(8).any(|part| {
-                part.iter().zip(b"wiresock").all(|(&c, b)| c == u16::from(*b) || c == u16::from(b.to_ascii_uppercase()))
-            }) {
+            if conflict(&row.szExeFile) {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, "WireSock running; aborting probe"));
             }
             more = Process32NextW(snapshot.as_raw_handle(), &mut row);

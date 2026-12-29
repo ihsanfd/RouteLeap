@@ -272,6 +272,36 @@ pub(super) fn standard_panel() -> Option<u32> {
     interactive_session(unsafe { GetCurrentProcess() })
 }
 
+// Setup may update *only* the shell user's Stop decision under impersonation.
+// Never substitute the approving administrator's token or a Session 0 token.
+#[cfg(feature = "desktop")]
+pub(crate) fn shell_storage(base: &std::path::Path) -> Option<()> {
+    use windows_sys::Win32::{
+        Security::{SecurityImpersonation, TokenImpersonationLevel, TOKEN_IMPERSONATE},
+        System::Threading::{GetCurrentThread, OpenThreadToken},
+        UI::{Shell::FOLDERID_LocalAppData, WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId}},
+    };
+    let mut raw = std::ptr::null_mut();
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_IMPERSONATE, 1, &mut raw) } == 0 {
+        return None;
+    }
+    let user = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let session = interactive(information(&user, TokenSessionId)?, information(&user, TokenElevation)?)?;
+    if information::<i32>(&user, TokenImpersonationLevel)? < SecurityImpersonation
+        || session != information::<u32>(&token(unsafe { GetCurrentProcess() })?, TokenSessionId)? {
+        return None;
+    }
+    let mut pid = 0;
+    let shell = unsafe { GetShellWindow() };
+    if shell.is_null() || unsafe { GetWindowThreadProcessId(shell, &mut pid) } == 0 || pid == 0 { return None; }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() { return None; }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    if interactive_session(process.as_raw_handle())? != session
+        || authentication(&token(process.as_raw_handle())?)? != authentication(&user)? { return None; }
+    (crate::paths::folder_for(&FOLDERID_LocalAppData, user.as_raw_handle()).ok()? == base).then_some(())
+}
+
 fn interactive(session: u32, elevated: u32) -> Option<u32> {
     (session != 0 && elevated == 0).then_some(session)
 }

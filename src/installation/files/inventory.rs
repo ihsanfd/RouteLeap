@@ -62,7 +62,28 @@ const V037: [&str; 9] = {
     hashes
 };
 
+// The published build remains a separate trust anchor even when a new
+// maintenance executable embeds a different build with the same version.
+const V038: [&str; 9] = {
+    let mut hashes = V037;
+    hashes[0] = "fa81c48269450dda28d64807c9637e93e41b20be25c5f75e24426231ba905a32";
+    hashes[1] = "044ce6c1c3013fdca5357c1aae22620c6bf8b6eba54a9963840057e2fb46f6dc";
+    hashes
+};
+
+// The first ten-member desktop build includes its own maintenance launcher.
+// Pin the entire ordered inventory, not just the version or the new image.
+const V038_DESKTOP: [&str; 10] = [
+    "59431ffe138667bfb233ed67fccc935d249407b6246c20e7036292ed6977d90b",
+    "f960f0c7e20cdaf25849543cc9f2775ba8686a50b8767df8d912ba3181e8b7be",
+    V038[2], V038[3], V038[4], V038[5], V038[6], V038[7], V038[8],
+    "2866734e94dd0d0125a8e1a12ccd2f989e0200f29a0818ba7f5928bc266adeec",
+];
+
+pub(super) const LEGACY_FILES: usize = V038.len();
+
 pub(super) fn previous(record: &[u8]) -> Option<&'static str> {
+    if matches(record, &V038_DESKTOP) { return Some("0.3.8"); }
     [
         ("0.3.0-beta.2", &BETA2),
         ("0.3.0", &V030),
@@ -72,12 +93,13 @@ pub(super) fn previous(record: &[u8]) -> Option<&'static str> {
         ("0.3.5", &V035),
         ("0.3.6", &V036),
         ("0.3.7", &V037),
+        ("0.3.8", &V038),
     ]
     .into_iter()
     .find_map(|(version, hashes)| matches(record, hashes).then_some(version))
 }
 
-fn matches(record: &[u8], hashes: &[&str; 9]) -> bool {
+fn matches(record: &[u8], hashes: &[&str]) -> bool {
     record.len() == hashes.len() * 32
         && hashes
             .iter()

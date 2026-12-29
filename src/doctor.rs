@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Transient doctor state. Only enumerated outcomes may cross the clipboard boundary.
 use crate::routing;
+#[cfg(feature = "desktop")]
+pub(crate) mod diagnostics;
+#[cfg(feature = "desktop")]
+mod network;
+#[cfg(feature = "desktop")]
+pub(crate) mod comparison;
+#[cfg(feature = "desktop")]
+pub(crate) mod trace;
+#[cfg(feature = "desktop")]
+pub use comparison::{refresh_network, revoke_network};
+#[cfg(feature = "desktop")]
+pub use trace::{begin_attempt, finish_connection_attempt, manual_stop, repaired};
+#[cfg(feature = "desktop")]
+pub use diagnostics::{
+    Https, NetworkChecks, NetworkFailure, Timed, WindowsDns, inspect_local, inspect_network,
+    network_checks,
+};
 mod observation;
 pub use observation::{cancel_observation, observing};
 pub(crate) use observation::{observation_command, sample};
@@ -10,7 +27,7 @@ use std::{
     net::{Ipv4Addr, UdpSocket},
     sync::{
         LazyLock, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -172,8 +189,11 @@ impl Status {
 #[derive(Default)]
 struct State {
     connected: bool,
+    network: u64,
+    #[cfg(feature = "desktop")]
+    overview: diagnostics::Overview,
     pending: Option<Option<String>>,
-    site: Option<String>,
+    ticket: Option<u64>,
     observation: Option<observation::AppCheck>,
     stop: Option<u64>,
     status: Status,
@@ -185,34 +205,74 @@ struct State {
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 static REV: AtomicU64 = AtomicU64::new(0);
-static RETRY: AtomicBool = AtomicBool::new(false);
-fn state() -> MutexGuard<'static, State> {
+impl State {
+    fn invalidate(&mut self, network: u64) {
+        self.network = network;
+        #[cfg(feature = "desktop")]
+        self.overview.invalidate(network);
+        self.stop_observation();
+        self.pending = None;
+        self.ticket = None;
+        self.aaaa = None;
+        self.inspection = None;
+        self.failures.clear();
+        self.status = Status::Idle;
+    }
+
+    fn current(&self, ticket: u64) -> bool {
+        self.ticket == Some(ticket) && self.status == Status::Inspecting
+    }
+}
+
+fn lock_state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn state() -> MutexGuard<'static, State> {
+    let mut s = lock_state();
+    let network = routing::revisions().1;
+    if s.network != network {
+        s.invalidate(network);
+    }
+    s
 }
 fn changed() {
     REV.fetch_add(1, Ordering::Release);
 }
 pub fn revision() -> u64 {
-    REV.load(Ordering::Acquire)
+    REV.load(Ordering::Acquire).wrapping_add(routing::revisions().1)
 }
+
+/// Whether a diagnostic is currently admitted or running.
+#[cfg(feature = "desktop")]
+pub fn checking() -> bool {
+    let s = state();
+    s.overview.busy() || s.status == Status::Inspecting
+}
+/// A desktop network notification also invalidates offline measurements, when
+/// there may be no routing worker to advance the network revision.
+#[cfg(feature = "desktop")]
+pub fn network_changed() {
+    comparison::refresh_network();
+    invalidate_checks();
+}
+
+#[cfg(feature = "desktop")]
+pub fn invalidate_checks() {
+    comparison::cancel();
+    lock_state().invalidate(routing::revisions().1);
+    changed();
+}
+
 #[cfg(feature = "desktop")]
 pub(crate) fn session(active: bool) {
-    let mut s = state();
+    let mut s = lock_state();
+    s.invalidate(routing::revisions().1);
     s.connected = active;
+    s.stop = None;
     if !active {
-        s.pending = None;
-        s.site = None;
-        s.stop_observation();
-        s.stop = None;
-        s.aaaa = None;
         s.tunnel6 = None;
-        s.inspection = None;
-        s.failures.clear();
-        if s.status == Status::Inspecting {
-            s.status = Status::Cancelled;
-        }
     }
-    RETRY.store(false, Ordering::Release);
     changed();
 }
 pub(crate) fn ipv6_support(supported: bool) {
@@ -221,7 +281,7 @@ pub(crate) fn ipv6_support(supported: bool) {
 }
 
 /// The desktop can request only an existing rule or the connection check.
-pub fn request(target: Option<routing::Key>) -> io::Result<()> {
+pub fn request(target: Option<routing::Key>, #[cfg(feature = "desktop")] consent: u64) -> io::Result<()> {
     static NONCE: AtomicU64 = AtomicU64::new(1);
     if let Some(key) = &target
         && ((key.app && key.hash.is_none())
@@ -230,24 +290,37 @@ pub fn request(target: Option<routing::Key>) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut s = state();
+    #[cfg(feature = "desktop")]
+    if s.overview.generation() != consent {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     if !s.connected {
+        #[cfg(feature = "desktop")]
+        if target.is_none() {
+            drop(s);
+            return inspect_local();
+        }
         return Err(io::ErrorKind::NotConnected.into());
+    }
+    #[cfg(feature = "desktop")]
+    if s.overview.busy() {
+        return Err(io::ErrorKind::WouldBlock.into());
     }
     if s.status == Status::Inspecting || s.cooldown.is_some_and(|until| Instant::now() < until) {
         return Err(io::ErrorKind::WouldBlock.into());
     }
     s.cooldown = None;
     s.stop_observation();
-    s.site = None;
+    #[cfg(feature = "desktop")]
+    if target.is_some() {
+        s.overview.visible = false;
+    }
+    let ticket = NONCE.fetch_add(1, Ordering::Relaxed);
     if let Some(key @ routing::Key { app: true, .. }) = target {
-        s.observation = Some(observation::AppCheck::new(
-            key,
-            NONCE.fetch_add(1, Ordering::Relaxed),
-            Instant::now(),
-        ));
+        s.observation = Some(observation::AppCheck::new(key, ticket, Instant::now()));
     } else {
-        s.site = target.map(|key| key.name);
-        s.pending = Some(s.site.clone());
+        s.pending = Some(target.map(|key| key.name));
+        s.ticket = Some(ticket);
     }
     s.aaaa = None;
     s.inspection = None;
@@ -255,16 +328,17 @@ pub fn request(target: Option<routing::Key>) -> io::Result<()> {
     changed();
     Ok(())
 }
-pub(crate) fn next() -> Option<Option<String>> {
-    state().pending.take()
+pub(crate) fn next() -> Option<(u64, Option<String>)> {
+    let mut s = state();
+    Some((s.ticket?, s.pending.take()?))
 }
-#[cfg(feature = "desktop")]
-pub(crate) fn take_reconnect() -> bool {
-    RETRY.swap(false, Ordering::AcqRel)
+pub(crate) fn current(ticket: u64) -> bool {
+    state().current(ticket)
 }
 #[cfg(feature = "desktop")]
 pub(crate) fn port_status(value: &'static str) {
     let mut s = state();
+    if s.ticket.is_some() || s.observation.is_some() { return; }
     match value {
         "trying" => s.status = Status::Inspecting,
         "failed" => s.status = Status::Endpoint,
@@ -303,14 +377,14 @@ pub(crate) fn clear_warnings() {
     let mut s = state();
     s.stop_observation();
     s.pending = None;
-    s.site = None;
-    s.status = Status::Cancelled;
+    s.status = if s.ticket.take().is_some() { Status::Cancelled } else { Status::Idle };
     s.aaaa = None;
     s.inspection = None;
     s.failures.clear();
     changed();
 }
 pub(crate) fn finish(
+    ticket: u64,
     target: Option<&str>,
     inspection: Inspection,
     proof: bool,
@@ -323,6 +397,10 @@ pub(crate) fn finish(
         Status::from_http(inspection, proof)
     };
     let mut s = state();
+    if !s.current(ticket) {
+        return;
+    }
+    s.ticket = None;
     if inspection.code == Some(429) || inspection.retry_after.is_some() {
         let now = Instant::now();
         let delay = inspection.retry_after.unwrap_or(Duration::from_secs(60));
@@ -348,16 +426,26 @@ pub(crate) fn finish(
     }
     changed();
 }
-pub(crate) fn unresolved() {
-    state().status = Status::Resolution;
-    changed();
+fn end_attempt(ticket: u64, status: Status) {
+    let mut s = state();
+    if s.current(ticket) {
+        s.pending = None;
+        s.ticket = None;
+        s.status = status;
+        changed();
+    }
 }
-pub(crate) fn cancel() {
-    state().status = Status::Cancelled;
-    changed();
+pub(crate) fn unresolved(ticket: u64) {
+    end_attempt(ticket, Status::Resolution);
 }
-pub(crate) fn health_failed() {
-    RETRY.store(true, Ordering::Release);
+pub(crate) fn cancel(ticket: u64) {
+    end_attempt(ticket, Status::Cancelled);
+}
+pub(crate) fn cancel_current() {
+    let ticket = state().ticket;
+    if let Some(ticket) = ticket {
+        cancel(ticket);
+    }
 }
 
 /// Validate the actual loopback DNS response; do not infer IPv6 safety from a successful IPv4 request.
@@ -433,33 +521,25 @@ pub fn summary() -> String {
     let v6 = flag(global_v6());
     let version = env!("CARGO_PKG_VERSION");
     let build = windows_build();
-    let internet = routing::internet();
+    let tunnel = routing::connectivity();
     let s = state();
-    let tls = if !s.connected {
-        "offline"
-    } else {
-        match internet {
-            "verified" => "verified",
-            "dns-failed" => "dns-failed",
-            "tls-failed" => "tls-failed",
-            "no-path" => "no-path",
-            _ => "pending",
-        }
-    };
+    #[cfg(feature = "desktop")]
+    let checks = format!("{}\r\n{}", s.overview.description(true, s.connected), trace::description(true));
+    #[cfg(not(feature = "desktop"))]
+    let checks = format!("Session: {}", if s.connected { "up" } else { "down" });
     format!(
-        "RouteLeap {version}\r\nWindows build: {build}\r\nDNS: {}\r\nIPv6 global: {v6}\r\nIPv6 tunnel support: {}\r\nAAAA NODATA: {}\r\nWireGuard: {}\r\nTLS: {tls}\r\nDoctor: {}",
-        if s.connected { "local" } else { "system" },
+        "RouteLeap {version}\r\nWindows build: {build}\r\n{checks}\r\n{}\r\nIPv6 global: {v6}\r\nIPv6 tunnel support: {}\r\nAAAA NODATA: {}\r\nDoctor: {}",
+        tunnel.description(true),
         flag(s.tunnel6),
         flag(s.aaaa),
-        if s.connected { "up" } else { "down" },
         s.status.label()
     )
 }
 pub fn message(english: bool) -> String {
-    let ready = routing::internet() == "verified";
+    let tunnel = routing::connectivity();
     let s = state();
     if let Some(check) = &s.observation {
-        return check.text(english, ready);
+        return check.text(english, tunnel.proven());
     }
     let tr = |tr, en| if english { en } else { tr };
     let text = match s.status {
@@ -483,8 +563,8 @@ pub fn message(english: bool) -> String {
         ),
         Status::Transport => tr("Tünelden yanıt alınamadı.", "No reply through the tunnel."),
         Status::Tls => tr(
-            "Güvenli bağlantı doğrulanamadı. Sertifika koruması açık.",
-            "TLS could not be verified. Certificate checks remain enabled.",
+            "Güvenli bağlantı doğrulanamadı. Sertifika koruması açık. Sistem saatini ve ağınızı kontrol edip yeniden deneyin.",
+            "TLS could not be verified. Certificate checks remain enabled. Check the system clock and network, then retry.",
         ),
         Status::Denied => tr(
             "TLS geçerli. Site bu çıkış IP’sini engelliyor olabilir. Doğrudan deneyin veya farklı bir WireGuard profili seçin.",
@@ -515,8 +595,8 @@ pub fn message(english: bool) -> String {
             "TLS and HTTP headers arrived, but no body byte arrived.",
         ),
         Status::Busy => tr(
-            "TLS geçerli ancak sunucu geçici olarak hizmet veremiyor.",
-            "TLS valid, server temporarily unavailable.",
+            "TLS geçerli ancak sunucu geçici olarak hizmet veremiyor. Biraz bekleyip yeniden deneyin.",
+            "TLS is valid, but the server is temporarily unavailable. Wait and retry.",
         ),
         Status::NoHttp => tr(
             "TLS geçerli ancak HTTP yanıtı yok.",
@@ -535,10 +615,12 @@ pub fn message(english: bool) -> String {
     let aaaa = s.aaaa;
     let tunnel6 = s.tunnel6;
     let inspection = s.inspection;
-    let mut msg = s
-        .site
-        .as_ref()
-        .map_or_else(|| text.to_string(), |site| format!("{site}: {text}"));
+    #[cfg(feature = "desktop")]
+    let overview = s.overview.visible.then(|| format!("{}\r\n{}\r\n{}",
+        s.overview.description(english, s.connected), trace::description(english), tunnel.description(english)));
+    #[cfg(feature = "desktop")]
+    if s.status == Status::Idle && let Some(report) = overview { return report; }
+    let mut msg = text.to_owned();
     drop(s);
     if let Some(check) = inspection {
         if let Some(code) = check.code {
@@ -581,6 +663,11 @@ pub fn message(english: bool) -> String {
             " Genel IPv6 var; özel DNS tüneli atlayabilir.",
             " Global IPv6 present; private DNS can bypass routing.",
         ));
+    }
+    #[cfg(feature = "desktop")]
+    if let Some(report) = overview {
+        msg.push_str("\r\n\r\n");
+        msg.push_str(&report);
     }
     msg
 }

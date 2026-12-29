@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Monotonic milliseconds. A stale handshake or one failed site never implies an outage.
 use std::time::Instant;
+use crate::routing::Outcome;
 
 const CHECKS: [&str; 3] = [super::CONNECT_CHECK, "www.microsoft.com", "www.mozilla.org"];
 const IDLE: u64 = 120_000;
 const SILENCE: u64 = 8_000;
+const SINGLE_RETRY: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Verdict { Continue, Offline, Tunnel }
@@ -14,6 +16,7 @@ pub(super) struct Monitor {
     next: u64,
     cursor: usize,
     active: Option<usize>,
+    probe_proof: Option<Instant>,
     failed: u8,
     no_path: u8,
     comparing: bool,
@@ -47,11 +50,18 @@ impl Monitor {
 
     pub fn due(&mut self, time: u64, excluded: impl Fn(&str) -> bool) -> Option<&'static str> {
         if self.active.is_some() || self.comparing || time < self.next { return None; }
+        let mut eligible = 0u8;
+        for (index, name) in CHECKS.iter().enumerate() {
+            if !excluded(name) { eligible |= 1 << index; }
+        }
+        self.failed &= eligible;
+        self.no_path &= eligible;
         for _ in CHECKS {
             let index = self.cursor;
             self.cursor = (index + 1) % CHECKS.len();
-            if !excluded(CHECKS[index]) {
+            if eligible & (1 << index) != 0 {
                 self.active = Some(index);
+                self.probe_proof = self.proof;
                 return Some(CHECKS[index]);
             }
         }
@@ -70,16 +80,29 @@ impl Monitor {
     }
 
     // Only an authenticated, worker-confirmed route resets the verification clock.
-    pub fn result(&mut self, time: u64, status: &str, proof: Option<Instant>) -> bool {
+    pub fn result(&mut self, time: u64, status: Outcome, proof: Option<Instant>) -> bool {
         let Some(index) = self.active.take() else { return false };
-        if status == "verified" || (proof.is_some() && proof != self.proof) {
+        // sample() may have consumed the concurrent proof already. Compare
+        // against admission, not against the last heartbeat.
+        if status == Outcome::Verified || (proof.is_some() && proof != self.probe_proof) {
             self.success(time, proof);
             return false;
         }
-        self.failed |= 1 << index;
-        if status == "no-path" { self.no_path |= 1 << index; }
-        self.next = time + if self.failed.count_ones() == 1 { 1_000 } else { 10_000 };
+        // Compare the latest observation of each path, not every failure
+        // since startup. A newer DNS/TLS result supersedes an old silence.
+        let bit = 1 << index;
+        if self.failed.count_ones() >= 2 {
+            self.failed = 0;
+            self.no_path = 0;
+        }
+        let repeated = self.failed == bit;
+        self.failed |= bit;
+        self.no_path &= !bit;
+        if status == Outcome::NoPath { self.no_path |= bit; }
         self.comparing = self.failed.count_ones() >= 2;
+        // Try a different control promptly, but do not poll a sole eligible
+        // name every second when all other controls are excluded.
+        self.next = time + if self.comparing { 10_000 } else if repeated { SINGLE_RETRY } else { 1_000 };
         self.comparing
     }
 

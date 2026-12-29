@@ -14,6 +14,9 @@ pub(super) enum Gate {
     Check,
     // A failed rollback requires positive reconciliation, never a timed re-install.
     Reconcile,
+    // Only a changed physical path, confirmed network return or user retry
+    // can authorize another attempt after a DNS safety rollback.
+    Paused,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +35,7 @@ impl Fault {
 
 pub(super) struct Attempt {
     pub id: u64,
+    pub retries: u32,
     pub target: Option<Target>,
     pub port: usize,
     pub gate: Gate,
@@ -54,8 +58,10 @@ pub(super) struct Plan {
     outage: Option<u64>,
     stable: Option<u64>,
     last_wake: Option<u64>,
+    missing_since: Option<u64>,
     tier: usize,
     port: usize,
+    retries: u32,
 }
 
 impl Plan {
@@ -75,18 +81,21 @@ impl Plan {
         self.view.wanted = true;
         self.view.manually_stopped = false;
         self.view.state = State::Starting;
+        if self.gate == Gate::Paused { self.gate = Gate::Open; }
         self.due = Some(now);
         self.outage = Some(now);
         self.last_wake = None;
         self.stable = None;
         self.tier = 0;
         self.port = 0;
+        self.retries = 0;
         true
     }
 
     pub fn cancel(&mut self, manual: bool) {
         self.view.wanted = false;
         self.view.manually_stopped |= manual;
+        self.view.session.health = Default::default();
         self.target = None;
         self.due = None;
         self.outage = None;
@@ -97,10 +106,52 @@ impl Plan {
         } else if self.gate == Gate::Reconcile { State::Failed } else { State::Off };
     }
 
+    pub fn drained(&self) -> bool { self.active.is_none() && !self.view.wanted }
+
+    pub fn requested_profile(&self) -> Option<Target> {
+        if self.exit || !self.view.wanted || self.view.manually_stopped
+            || self.active.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire))
+        { None } else { self.target }
+    }
+
+    pub fn restored(&mut self, now: u64, clean: bool) {
+        if !self.drained() { return; }
+        if !clean {
+            self.gate = Gate::Reconcile;
+            self.view.state = State::Failed;
+            self.view.failure = Failure::Cleanup;
+            self.view.error = Some(io::ErrorKind::Other);
+            self.view.last_error = Some((self.view.generation, now, io::ErrorKind::Other, Failure::Cleanup));
+        } else if self.view.failure != Failure::Storage {
+            self.gate = Gate::Open;
+            self.view.state = State::Off;
+            self.view.error = None;
+            self.view.failure = Failure::Other;
+        }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.gate == Gate::Paused && self.view.wanted && self.due.is_none() && !self.exit
+    }
+
+    pub fn network_returned(&mut self, now: u64, changed: bool, online: bool) -> bool {
+        if !self.paused() { return false; }
+        if !online {
+            self.missing_since.get_or_insert(now);
+            return false;
+        }
+        let back = self.missing_since.take().is_some_and(|t| now.saturating_sub(t) >= 15_000);
+        if !changed && !back { return false; }
+        self.gate = Gate::Open;
+        self.due = Some(now + 250);
+        true
+    }
+
     pub fn wake(&mut self, now: u64, user: bool) -> bool {
         if !self.view.wanted || self.active.is_some() || self.exit { return false; }
         if user {
             self.repair = self.gate == Gate::Reconcile;
+            if self.gate == Gate::Paused { self.gate = Gate::Open; }
             self.due = Some(now);
         } else {
             if self.gate != Gate::Open || self.last_wake.is_some_and(|t| now.saturating_sub(t) < 1000) {
@@ -122,7 +173,9 @@ impl Plan {
         self.view.session = Default::default();
         let stop = Arc::new(AtomicBool::new(false));
         self.active = Some(stop.clone());
-        Some(Attempt { id: self.view.generation, target: self.target, port: self.port, gate: self.gate,
+        let retries = self.retries;
+        self.retries = retries.saturating_add(1);
+        Some(Attempt { id: self.view.generation, retries, target: self.target, port: self.port, gate: self.gate,
             repair: std::mem::take(&mut self.repair), stop })
     }
 
@@ -145,9 +198,16 @@ impl Plan {
         };
         self.outage = None;
         self.view.last_success = Some(success);
+        self.view.last_success_generation = attempt.id;
+        self.view.error = None;
+        self.view.failure = Failure::Other;
         let recovered = self.view.state != State::Active;
         self.view.state = State::Active;
-        if now.saturating_sub(*self.stable.get_or_insert(now)) >= STABLE { self.tier = 0; }
+        if stats.health.problem() {
+            self.stable = None;
+        } else if now.saturating_sub(*self.stable.get_or_insert(now)) >= STABLE {
+            self.tier = 0;
+        }
         recovered
     }
 
@@ -156,14 +216,19 @@ impl Plan {
         self.active = None;
         self.stable = None;
         self.view.session.rules = 0;
+        self.view.session.health = Default::default();
+        let cleanup = fault.filter(|f| matches!(f.failure, Failure::Cleanup | Failure::RollbackUnconfirmed));
+        if let Some(f) = fault && (!attempt.cancelled() || cleanup.is_some()) {
+            self.view.last_error = Some((attempt.id, now, f.kind, f.failure));
+        }
         // Even a cancelled old generation may report failed cleanup. It cannot
         // start a worker, but its successor must respect the same safety gate.
-        if let Some(f) = fault.filter(|f| f.failure == Failure::Cleanup) {
+        if let Some(f) = cleanup {
             self.gate = Gate::Reconcile;
             self.view.failure = f.failure;
             self.view.error = Some(f.kind);
             self.view.state = if self.view.wanted { State::Blocked } else { State::Failed };
-            self.due = self.view.wanted.then_some(now.saturating_add(30_000));
+            self.due = (self.view.wanted && f.failure == Failure::Cleanup).then_some(now.saturating_add(30_000));
             return;
         }
         if attempt.cancelled() {
@@ -176,6 +241,12 @@ impl Plan {
         self.view.failure = f.failure;
         self.outage.get_or_insert(now);
         self.port = if f.port { (self.port + 1) % 4 } else { 0 };
+        if matches!(f.failure, Failure::Access | Failure::HttpsAccess | Failure::Uncertain) {
+            self.gate = Gate::Paused;
+            self.missing_since = None;
+            self.due = None;
+            return;
+        }
         let wait = if f.state == State::Blocked {
             self.gate = Gate::Check;
             15_000

@@ -4,6 +4,20 @@
 mod windows;
 #[cfg(windows)]
 pub(super) use windows::{Service, verify};
+#[cfg(all(windows, feature = "desktop"))]
+pub(super) use windows::removal;
+
+// Unknown inspection is a warning, never evidence that an owned driver is
+// clear. Confirmed ownership remains a blocking error.
+#[cfg(all(feature = "desktop", any(windows, test)))]
+pub(super) fn removal_result(result: std::io::Result<()>) -> std::io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::Other => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 
 // A completely masked snapshot is distinct from a partial, failed or empty one.
 pub(super) fn masked<T>(bases: &[*mut T]) -> bool {

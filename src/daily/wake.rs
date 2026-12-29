@@ -13,6 +13,7 @@ static RESUMED: AtomicU64 = AtomicU64::new(0);
 
 fn signal(time: u64, event: Event) {
     let Some(controller) = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()).upgrade() else { return };
+    routeleap::doctor::network_changed();
     let mut plan = controller.lock();
     let wake = plan.wake(time, false);
     let note = wake || (plan.view.wanted && matches!(event, Event::Resume));

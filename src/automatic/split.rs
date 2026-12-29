@@ -18,7 +18,7 @@ pub use live::{Desktop, cleanup_ready, desktop_ready, reconcile, run_desktop};
 /// The controller chooses the next generation only after the previous one has drained.
 #[cfg(all(windows, feature = "dev-live"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DesktopIssue { Port, Network, Cleanup }
+pub enum DesktopIssue { Port, Network, Cleanup, Access, Uncertain, RollbackUnconfirmed, HttpsAccess }
 
 #[cfg(all(windows, feature = "dev-live"))]
 impl std::fmt::Display for DesktopIssue {
@@ -29,12 +29,26 @@ impl std::fmt::Display for DesktopIssue {
 #[cfg(all(windows, feature = "dev-live"))]
 impl std::error::Error for DesktopIssue {}
 
+/// Readiness of the current Discord-relevant routing policy, not reachability.
+#[cfg(all(windows, feature = "dev-live"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscordPolicy {
+    #[default]
+    Pending,
+    Applied,
+    Exception,
+    Unavailable,
+}
+
 /// Aggregate observations from the last heartbeat. No names, paths, addresses
 /// or packet contents cross the desktop reporting boundary.
 #[cfg(all(windows, feature = "dev-live"))]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionStats {
-    pub proof: Option<std::time::Instant>,
+    pub health: crate::routing::Connectivity,
+    pub dns_ready: bool,
+    pub discord_policy: DiscordPolicy,
+    policy_revision: (u64, u64),
     pub rules: usize,
     pub tx: u64,
     pub rx: u64,
@@ -47,6 +61,18 @@ pub struct SessionStats {
     pub udp: [u32; 2],
     pub oversize: [u32; 2],
     pub rekeys: u64,
+}
+
+#[cfg(all(windows, feature = "dev-live"))]
+impl SessionStats {
+    /// Reject a heartbeat captured before the current routing preferences or reset.
+    pub fn discord_policy_current(self) -> DiscordPolicy {
+        if self.policy_revision == crate::routing::revisions() {
+            self.discord_policy
+        } else {
+            DiscordPolicy::Pending
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

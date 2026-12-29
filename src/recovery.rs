@@ -49,7 +49,7 @@ fn created(process: HANDLE) -> io::Result<u64> {
     Ok((u64::from(birth.dwHighDateTime) << 32) | u64::from(birth.dwLowDateTime))
 }
 
-fn logon(process: HANDLE) -> io::Result<(u32, i32)> {
+pub(crate) fn logon(process: HANDLE) -> io::Result<(u32, i32)> {
     let mut raw = null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 {
         return Err(io::Error::last_os_error());

@@ -2,6 +2,7 @@
 //! Per-trial IPv4 flow authorization and address translation.
 pub(super) mod media;
 pub(super) mod observation;
+pub(super) mod audit;
 mod ipv6;
 mod scoped;
 use scoped::{Scope, Translation};
@@ -165,6 +166,60 @@ impl Delivery {
 
 type Owner = (u32, u64, u32);
 
+// The worker owns these direct sockets only as negative routing evidence.
+// Never evict a live pin to admit a later flow. After saturation, another
+// full scan cannot free anything until the earliest possible expiry.
+#[derive(Default)]
+struct DirectPins {
+    entries: HashMap<Tuple, u64>,
+    sweep_at: u64,
+    overflow: u64,
+}
+
+impl DirectPins {
+    fn deadline(tuple: Tuple, now: u64) -> u64 {
+        now.saturating_add(if tuple.protocol == 6 { TCP_IDLE } else { UDP_IDLE })
+    }
+
+    fn refresh(&mut self, tuple: Tuple, now: u64) -> bool {
+        let Some(end) = self.entries.get_mut(&tuple) else { return false };
+        if *end <= now { return false; }
+        *end = Self::deadline(tuple, now);
+        true
+    }
+
+    fn insert(&mut self, tuple: Tuple, now: u64) {
+        if self.entries.len() == CAPACITY && now >= self.sweep_at {
+            let mut next = u64::MAX;
+            self.entries.retain(|_, end| {
+                if *end <= now { return false; }
+                next = next.min(*end);
+                true
+            });
+            self.sweep_at = next;
+        }
+        let until = Self::deadline(tuple, now);
+        if self.entries.len() < CAPACITY {
+            self.entries.insert(tuple, until);
+            self.sweep_at = self.sweep_at.min(until);
+        } else {
+            self.overflow = self.overflow.max(until);
+        }
+    }
+}
+
+// Only the controller's exact, live socket lease can bypass a direct-table
+// overflow. A port number, destination or process ID alone is not sufficient.
+fn controller_probe<A: Copy + Eq>(
+    leases: &[Option<(A, u16, u64)>; 4], peer: A, tuple: Tuple,
+    now: u64, trial: Trial, identify: &impl Fn(Tuple) -> Option<Owner>,
+) -> Option<(u8, Owner)> {
+    let slot = leases.iter().position(|v| v.is_some_and(|(ip, port, until)|
+        ip == peer && port == tuple.local.port() && now < until))?;
+    let who = identify(tuple)?;
+    ((who.0, who.1) == (trial.pid, trial.controller_start)).then_some((slot as u8, who))
+}
+
 enum UdpBinding {
     Owned(Owner),
     Vacant,
@@ -279,6 +334,7 @@ struct Flow {
     quic_start: u64,
     quic_initials: u8,
     quic_answered: bool,
+    quic_veto_until: u64,
     translation: Option<Translation<Ipv4Addr>>,
 }
 
@@ -324,9 +380,7 @@ pub(super) struct Flows {
     app_datagrams: [u32; 2],
     allowed: Vec<(Ipv4Addr, u64)>,
     negative: HashMap<Tuple, u64>,
-    // Direct connections cannot be moved after a later DNS/policy update.
-    direct_flows: HashMap<Tuple, u64>,
-    direct_flows_overflow: u64,
+    direct_flows: DirectPins,
     published: SlotMask,
     associations: Vec<(u64, SlotMask)>,
     mappings: Vec<(u16, Ipv4Addr, u64, u64)>,
@@ -336,7 +390,6 @@ pub(super) struct Flows {
     direct_overflow: u64,
     probe: [Option<(Ipv4Addr, u16, u64)>; 4],
     probes: u32,
-    quic_failed: Vec<(u16, Tuple, u64)>,
 }
 
 impl Flows {
@@ -354,8 +407,7 @@ impl Flows {
             app_datagrams: [0; 2],
             allowed: Vec::new(),
             negative: HashMap::new(),
-            direct_flows: HashMap::new(),
-            direct_flows_overflow: 0,
+            direct_flows: DirectPins::default(),
             scope: Scope::default(),
             published: SlotMask::default(),
             associations: Vec::new(),
@@ -364,7 +416,6 @@ impl Flows {
             direct_overflow: 0,
             probe: [None; 4],
             probes: 0,
-            quic_failed: Vec::new(),
         }
     }
 
@@ -700,7 +751,6 @@ impl Flows {
             self.probes = 0;
             self.flows.clear();
             self.reverse.clear();
-            self.quic_failed.clear();
             self.direct.clear();
             self.direct_overflow = 0;
             // Direct sockets survive a policy reset; keep their path pinned.
@@ -860,30 +910,29 @@ impl Flows {
             remote: (p.dst, p.destination_port).into(),
             protocol: p.protocol,
         });
-        if !synthetic && let Some(tuple) = tuple
-            && let Some(end) = self.direct_flows.get_mut(&tuple)
-            && *end > now
+        let probe = if self.spec.automatic && !synthetic && let (Some(p), Some(tuple)) = (parsed, tuple)
+            && p.protocol == 6 && p.flags & 0x17 == 2 && p.destination_port == 443
+            && p.source_port != self.spec.outer
         {
-            let idle = if tuple.protocol == 6 { TCP_IDLE } else { UDP_IDLE };
-            *end = now.saturating_add(idle);
+            controller_probe(&self.probe, p.dst, tuple, now, trial, &identify)
+        } else { None };
+        if !synthetic && probe.is_none() && let Some(tuple) = tuple
+            && self.direct_flows.refresh(tuple, now)
+        {
             if let Some(p) = parsed && p.destination_port == 443
                 && (p.protocol == 17 || packet.len() > p.header + p.tcp_header) {
                 self.scope.direct_packet(now, tuple, false, false);
             }
             return Decision::Pass;
         }
-        let decision = self.outbound_inner(now, trial, iface, packet, out, parsed, synthetic, identify, application);
+        let decision = self.outbound_inner(now, trial, iface, packet, out, parsed, synthetic, probe, identify, application);
         if synthetic && matches!(decision, Decision::Pass) { return Decision::Drop; }
-        if matches!(decision, Decision::Pass) && let Some(tuple) = tuple {
-            if self.direct_flows.len() >= CAPACITY {
-                self.direct_flows.retain(|_, until| *until > now);
-            }
-            let idle = if tuple.protocol == 6 { TCP_IDLE } else { UDP_IDLE };
-            let until = now.saturating_add(idle);
-            if self.direct_flows.len() < CAPACITY || self.direct_flows.contains_key(&tuple) {
-                self.direct_flows.insert(tuple, until);
-            } else {
-                self.direct_flows_overflow = self.direct_flows_overflow.max(until);
+        if let Some(tuple) = tuple {
+            if matches!(decision, Decision::Pass) {
+                self.direct_flows.insert(tuple, now);
+            } else if probe.is_some() && matches!(decision, Decision::Forward(_)) {
+                // A verified fresh SYN can reuse a port from a closed direct socket.
+                self.direct_flows.entries.remove(&tuple);
             }
         }
         decision
@@ -895,7 +944,7 @@ impl Flows {
         iface: (u32, u32),
         packet: &[u8],
         out: &mut [u8; crate::automatic::bridge::MAX_MTU],
-        parsed: Option<Parsed>, synthetic: bool,
+        parsed: Option<Parsed>, synthetic: bool, control: Option<(u8, Owner)>,
         identify: impl Fn(Tuple) -> Option<Owner>, application: impl Fn(Owner) -> Option<u64>,
     ) -> Decision {
         self.expire(now);
@@ -1002,33 +1051,13 @@ impl Flows {
             remote: SocketAddr::new(IpAddr::V4(p.dst), p.destination_port),
             protocol: p.protocol,
         };
-        // Only a previously failed, uniquely mapped target is eligible for
-        // TCP fallback. Shared/protected addresses never acquire this veto.
-        if self.spec.automatic && p.protocol == 17 && p.destination_port == 443
-            && !self.ambiguous(p.dst, now)
-        {
-            self.quic_failed.retain(|entry| entry.2 > now);
-            let mut mappings = self.mappings.iter().filter(|entry|
-                entry.1 == p.dst && entry.2 > now && self.published.contains(usize::from(entry.0)));
-            if let Some(first) = mappings.next()
-                && mappings.all(|entry| entry.0 == first.0)
-                && self.quic_failed.iter().any(|entry| entry.0 == first.0 && entry.1 == tuple)
-                && self.flows.iter().any(|flow| flow.local == p.src && flow.remote == p.dst
-                    && flow.local_port == p.source_port && flow.remote_port == p.destination_port
-                    && flow.protocol == 17 && flow.iface == iface && !flow.quic_answered
-                    && owner::identify(tuple) == Some(flow.owner))
-            {
-                self.delivery.quic_veto = self.delivery.quic_veto.saturating_add(1);
-                return Decision::Drop;
-            }
-        }
         let key = (p.protocol, p.dst, p.destination_port, p.source_port);
         let matching = self
             .reverse
             .get(&key)
             .copied()
             .filter(|&i| self.flows[i].local == p.src && self.flows[i].iface == iface && self.flows[i].remote == p.dst);
-        if matching.is_none() && !synthetic && now < self.direct_flows_overflow {
+        if matching.is_none() && !synthetic && !dns && control.is_none() && now < self.direct_flows.overflow {
             return Decision::Pass;
         }
         // Admit TCP only on a verified SYN. TCP/IP can remove the owner row
@@ -1055,13 +1084,13 @@ impl Flows {
             (Some(i), self.flows[i].owner)
         } else {
             if self.spec.selective
-                && !dns
+                && !dns && control.is_none()
                 && matching.is_none()
                 && self.negative.get(&tuple).is_some_and(|until| *until > now)
             {
                 return Decision::Pass;
             }
-            let who = identify(tuple);
+            let who = control.map(|(_, owner)| owner).or_else(|| identify(tuple));
             let matching = if synthetic && (opening || initial) && let Some(i) = matching
                 && let Some(id) = who && (id != self.flows[i].owner || (opening &&
                     (self.flows[i].syn_seq != syn_seq || self.flows[i].lifetime != Lifetime::Open))) {
@@ -1128,17 +1157,7 @@ impl Flows {
                 controller
             } else if self.spec.automatic {
                 if controller {
-                    if opening && p.destination_port == 443 && p.source_port != self.spec.outer {
-                        probe = self
-                            .probe
-                            .iter()
-                            .position(|entry| {
-                                entry.is_some_and(|(ip, port, until)| {
-                                    ip == p.dst && port == p.source_port && now < until
-                                })
-                            })
-                            .map(|index| index as u8);
-                    }
+                    probe = control.map(|(index, _)| index);
                     same.is_some_and(|i| self.flows[i].probe.is_some()) || probe.is_some()
                 } else if same.is_some() || translation.is_some() {
                     true
@@ -1227,6 +1246,7 @@ impl Flows {
                 quic_start: now,
                 quic_initials: 0,
                 quic_answered: false,
+                quic_veto_until: 0,
                 translation,
             });
             let index = self.flows.len() - 1;
@@ -1239,6 +1259,21 @@ impl Flows {
             self.extra[0] = self.extra[0].max(self.flows.len() as u32);
             index
         };
+        // A veto belongs to this owner-checked flow, not to the next socket
+        // reusing its tuple. Only a failed path needs the mapping scan.
+        let f = &self.flows[index];
+        if f.quic_veto_until > now && !f.quic_answered && let [slot] = f.slots.as_slice()
+            && !self.ambiguous(p.dst, now)
+        {
+            let mut mappings = self.mappings.iter().filter(|entry|
+                entry.1 == p.dst && entry.2 > now && self.published.contains(usize::from(entry.0)));
+            if mappings.next().is_some_and(|entry| entry.0 == *slot)
+                && mappings.all(|entry| entry.0 == *slot)
+            {
+                self.delivery.quic_veto = self.delivery.quic_veto.saturating_add(1);
+                return Decision::Drop;
+            }
+        }
         if initial {
             let f = &mut self.flows[index];
             if !f.quic_answered {
@@ -1252,9 +1287,7 @@ impl Flows {
                     if let Some(first) = maps.next()
                         && first.0 == slot && maps.all(|entry| entry.0 == slot)
                     {
-                        if self.quic_failed.len() < CAPACITY {
-                            self.quic_failed.push((slot, tuple, first.2));
-                        }
+                        self.flows[index].quic_veto_until = first.2;
                         self.delivery.quic_veto = self.delivery.quic_veto.saturating_add(1);
                         return Decision::Drop;
                     }

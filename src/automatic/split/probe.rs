@@ -703,8 +703,13 @@ pub(super) struct Health {
     until: std::sync::atomic::AtomicU64,
     running: Mutex<bool>,
     changed: std::sync::Condvar,
+    measured: Mutex<Option<crate::routing::Check>>,
 }
 impl Health {
+    pub(super) fn latest(&self) -> Option<crate::routing::Check> {
+        *self.measured.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(super) fn valid(&self) -> bool {
         super::now() < self.until.load(Ordering::Acquire)
     }
@@ -723,6 +728,11 @@ impl Health {
         *running = true;
         drop(running);
         let success = check() && Instant::now() < deadline;
+        // A cache hit or a waiter timing out is not a fresh measurement.
+        use crate::routing::{Check, Outcome};
+        *self.measured.lock().unwrap_or_else(|e| e.into_inner()) = Some(Check {
+            at: Instant::now(), outcome: if success { Outcome::Verified } else { Outcome::DirectFailed },
+        });
         if success {
             self.until.store(super::now() + 10_000, Ordering::Release);
         }

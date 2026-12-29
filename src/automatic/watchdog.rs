@@ -95,6 +95,37 @@ fn stop_job(job: HANDLE) -> io::Result<()> {
 }
 
 const READY: u8 = 1;
+#[cfg(feature = "dev-live")]
+pub(super) const NRPT_EFFECTIVE: *const u16 = windows_sys::w!(r"Global\RouteLeap.Packet.NrptEffective");
+#[cfg(feature = "dev-live")]
+pub(super) const NRPT_FAILED: *const u16 = windows_sys::w!(r"Global\RouteLeap.Packet.NrptFailed");
+
+// A request on the existing authenticated control channel, not a lease
+// renewal. The guardian rejects stale requests and a second activation.
+#[cfg(feature = "dev-live")]
+pub(super) const ARM_DNS: u64 = 1 << 63;
+
+#[cfg(feature = "dev-live")]
+fn can_arm(automatic: bool, armed: bool, stopping: bool, sent: u64, now: u64) -> bool {
+    automatic && !armed && !stopping && now.checked_sub(sent).is_some_and(|age| age < 1_000)
+}
+
+#[cfg(feature = "dev-live")]
+fn marker(name: *const u16) -> io::Result<OwnedHandle> {
+    let security = super::service::Security::marker()?;
+    unsafe {
+        windows_sys::Win32::Foundation::SetLastError(0);
+        let raw = CreateEventW(security.attributes(), 1, 0, name);
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = OwnedHandle::from_raw_handle(raw);
+        if io::Error::last_os_error().raw_os_error() == Some(183) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "NRPT guardian busy"));
+        }
+        Ok(event)
+    }
+}
 pub(super) const STOP_EVENT: *const u16 = windows_sys::w!(r"Global\RouteLeap.Packet.EmergencyStop");
 
 // Called only inside the packet worker, before loading WinDivert or opening
@@ -356,38 +387,29 @@ pub(crate) fn watchdog() -> io::Result<()> {
     })?;
     #[cfg(feature = "dev-live")]
     let mut _nrpt_event: Option<OwnedHandle> = None;
+    #[cfg(feature = "dev-live")]
+    let mut rollback_failed = None;
+    #[cfg(feature = "dev-live")]
+    let mut effective = None;
     let mut driver_guard = None;
     #[cfg(feature = "dev-live")]
     let acquisition = acquisition.and_then(|driver| {
         driver_guard = driver;
         let rules = if selective {
-            let security = super::service::Security::marker()?;
-            let raw = unsafe {
-                windows_sys::Win32::Foundation::SetLastError(0);
-                CreateEventW(
-                    security.attributes(),
-                    1,
-                    0,
-                    windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive"),
-                )
-            };
-            if raw.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let event = unsafe { OwnedHandle::from_raw_handle(raw) };
-            if io::Error::last_os_error().raw_os_error() == Some(183) {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "NRPT guardian busy"));
-            }
-            _nrpt_event = Some(event);
+            _nrpt_event = Some(marker(windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive"))?);
             let remaining = lease.expires.saturating_sub(now()).min(3_000);
             if remaining == 0 || STOP.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            Some(if automatic {
-                super::nrpt::Rules::install_auto(std::time::Duration::from_millis(remaining))?
+            if automatic {
+                // READY admits the packet loop, not DNS. The panel can now
+                // launch the real resolver, which itself needs that loop.
+                effective = Some(marker(NRPT_EFFECTIVE)?);
+                rollback_failed = Some(marker(NRPT_FAILED)?);
+                None
             } else {
-                super::nrpt::Rules::install(std::time::Duration::from_millis(remaining))?
-            })
+                Some(super::nrpt::Rules::install(std::time::Duration::from_millis(remaining))?)
+            }
         } else {
             None
         };
@@ -426,13 +448,46 @@ pub(crate) fn watchdog() -> io::Result<()> {
     reply.write_all(&[READY])?;
     reply.write_all(&start)?;
     reply.flush()?;
-     while !stopped(&lease) {
-         if network.as_mut().is_some_and(|watch| watch.changed(now())) {
-             break;
-         }
-         // The thread that actually handles emergency stops must acknowledge
+    while !stopped(&lease) {
+        if network.as_mut().is_some_and(|watch| watch.changed(now())) {
+            break;
+        }
+        #[cfg(feature = "dev-live")]
+        if let (Some(marker), Some(rules)) = (&effective, &mut _nrpt) {
+            match rules.installed() {
+                Ok(false) => (),
+                Ok(true) => {
+                    if stopped(&lease)
+                        || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(
+                            stop_event.as_raw_handle(), 0,
+                        ) } != WAIT_TIMEOUT
+                        || unsafe { SetEvent(marker.as_raw_handle()) } == 0
+                    {
+                        break;
+                    }
+                    effective = None;
+                }
+                Err(_) => break,
+            }
+        }
+        // The thread that actually handles emergency stops must acknowledge
         // each pulse. A live pipe reader alone cannot keep filters enabled.
         match rx.try_recv() {
+            #[cfg(feature = "dev-live")]
+            Ok(stamp) if u64::from_le_bytes(stamp) & ARM_DNS != 0 => {
+                let sent = u64::from_le_bytes(stamp) & !ARM_DNS;
+                let stopping = stopped(&lease)
+                    || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(
+                        stop_event.as_raw_handle(), 0,
+                    ) } != WAIT_TIMEOUT;
+                if !can_arm(automatic, _nrpt.is_some(), stopping, sent, now()) {
+                    break;
+                }
+                match super::nrpt::Rules::begin_auto() {
+                    Ok(rules) => _nrpt = Some(rules),
+                    Err(_) => break,
+                }
+            }
             Ok(pulse) => {
                 if lease.pulse(u64::from_le_bytes(pulse), now()).is_none() {
                     break;
@@ -458,6 +513,13 @@ pub(crate) fn watchdog() -> io::Result<()> {
         if !matches!(wake, 1 | WAIT_TIMEOUT) {
             break;
         }
+    }
+    #[cfg(feature = "dev-live")]
+    if effective.is_some() {
+        // A pending installer checks this same event immediately before Add.
+        // Also cancel on pipe EOF, lease expiry or network change, not only
+        // when the panel itself requested a stop.
+        unsafe { SetEvent(stop_event.as_raw_handle()); }
     }
     // The listener is still running here. Remove automatic DNS interception
     // before requesting worker shutdown, even when cleanup reports an error.
@@ -485,8 +547,17 @@ pub(crate) fn watchdog() -> io::Result<()> {
     };
     drop(_temporary);
     #[cfg(feature = "dev-live")]
-    if let Some(rules) = &mut _nrpt {
-        rules.cleanup()?;
+    if !automatic {
+        if let Some(rules) = &mut _nrpt {
+            rules.cleanup()?;
+        }
+    }
+    #[cfg(feature = "dev-live")]
+    if let Err(error) = dns_cleanup {
+        if let Some(marker) = rollback_failed {
+            unsafe { SetEvent(marker.as_raw_handle()); }
+        }
+        return Err(error);
     }
     #[cfg(feature = "dev-live")]
     if let Some(marker) = &_nrpt_event {
@@ -500,7 +571,5 @@ pub(crate) fn watchdog() -> io::Result<()> {
     drop(_nrpt_event);
     #[cfg(feature = "dev-live")]
     stopped?;
-    #[cfg(feature = "dev-live")]
-    dns_cleanup?;
     Ok(())
 }

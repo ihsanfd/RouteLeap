@@ -5,6 +5,10 @@
 use routeleap::paths;
 #[cfg(all(windows, routeleap_setup))]
 mod installation;
+#[cfg(windows)]
+mod maintenance;
+#[cfg(windows)]
+mod update_residue;
 #[cfg(all(windows, not(routeleap_setup)))]
 use routeleap::{automatic, client_hello, tunnel};
 #[cfg(windows)]
@@ -57,11 +61,11 @@ fn main() -> std::io::Result<()> {
         Some("first-connection") => product::Launch::Connect,
         Some(value @ ("auto-login" | "login" | "recover-panel")) => {
             match daily::status() {
-                Ok(mode) if startup_allowed(value, mode) => product::Launch::Login,
+                Ok(mode) if startup_allowed(value, mode) => product::Launch::startup(value),
                 Ok(_) => return Ok(()),
                 // Show an error rather than silently abandoning the session.
                 // Only the controller may authorize a delayed login.
-                Err(_) => product::Launch::Login,
+                Err(_) => product::Launch::Resume,
             }
         }
         Some(value) if value.starts_with("--first-launch=") => product::Launch::Panel,
@@ -79,7 +83,6 @@ fn startup_allowed(argument: &str, mode: startup::Status) -> bool {
         | ("login" | "recover-panel", startup::Status::Legacy))
 }
 
-#[cfg(all(windows, test, not(routeleap_setup)))]
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {

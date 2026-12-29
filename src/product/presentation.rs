@@ -18,6 +18,7 @@ pub(super) fn title(snapshot: Snapshot) -> String {
         State::Starting => tr("Bağlanıyor…", "Connecting…"),
         State::Waiting => tr("Ağ bekleniyor", "Waiting for network"),
         State::Retrying => tr("Yeniden bağlanıyor", "Reconnecting"),
+        State::Active if issues(snapshot) || !snapshot.recent => tr("Tünel açık", "Tunnel open"),
         State::Active => tr("Bağlı", "Connected"),
         State::Stopping => tr("Kapatılıyor…", "Disconnecting…"),
         State::Blocked | State::Failed => tr("İşlem gerekiyor", "Action required"),
@@ -28,19 +29,43 @@ pub(super) fn title(snapshot: Snapshot) -> String {
     }
 }
 
-pub(super) fn detail(snapshot: Snapshot, profile: bool, saved: bool, internet: &str) -> &'static str {
+fn issues(snapshot: Snapshot) -> bool {
+    snapshot.session.health.problem() || snapshot.checks.problem()
+}
+
+pub(super) fn detail(snapshot: Snapshot, profile: bool, saved: bool) -> &'static str {
     match snapshot.state {
-        State::Off if !profile && saved => tr("Devam etmek için kayıtlı bir profil seç.", "Choose a saved profile to continue."),
-        State::Off if !profile => tr("Otomatik profil oluştur veya kendi .conf dosyanı seç.", "Create a profile automatically or choose your .conf file."),
-        State::Off => tr("Yalnızca ihtiyaç duyan bağlantılar tüneli kullanır.", "Only connections that need the tunnel will use it."),
-        State::Starting => tr("Ağ hizmeti ve tünel doğrulanıyor.", "Checking the network service and tunnel."),
-        State::Active => match internet {
-            "verified" => tr("Tünel hazır · İnternet doğrulandı", "Tunnel ready · Internet verified"),
-            "dns-failed" => tr("İnternet kontrolü başarısız: DNS", "Internet check failed: DNS"),
-            "tls-failed" => tr("İnternet kontrolü başarısız: TLS", "Internet check failed: TLS"),
-            "no-path" => tr("İnternet kontrolü başarısız: yol yok", "Internet check failed: no path"),
-            _ => tr("İnternet kontrol ediliyor…", "Checking internet…"),
+        State::Off if snapshot.checks.cleanup == Some(true) => match () {
+            _ if snapshot.checks.problem() => tr("Temizlik tamam · DNS veya HTTPS sorunlu. Doktor’u aç.", "Cleanup complete · DNS or HTTPS issue. Open Doctor."),
+            _ if snapshot.checks.internet.is_some_and(|h| h.outcome.verified()) && !snapshot.checks.mixed =>
+                tr("Temizlik tamam · Windows DNS ve HTTPS yanıt verdi.", "Cleanup complete · Windows DNS and HTTPS responded."),
+            _ => tr("Temizlik tamam · İnternet doğrulanmadı. Doktor’u aç.", "Cleanup complete · Internet not verified. Open Doctor."),
         },
+        State::Off if !profile && saved => tr("Devam etmek için kayıtlı bir profil seç.", "Choose a saved profile to continue."),
+        State::Off if !profile => tr("Bağlan'ı seçerek profil oluştur veya kendi .conf dosyanı kullan.", "Select Connect to create a profile or use your own .conf file."),
+        State::Off => tr("Yalnızca ihtiyaç duyan bağlantılar tüneli kullanır.", "Only connections that need the tunnel will use it."),
+        State::Active | State::Starting if snapshot.checks.problem() => snapshot.checks.detail(super::EN.get()),
+        State::Active | State::Starting if snapshot.session.health.problem() => {
+            use routeleap::routing::Outcome;
+            match snapshot.session.health.last_check.map(|c| c.outcome) {
+                Some(Outcome::Dns) => tr("Tünel kontrolü: hedef çözümlenemedi. Doktor’dan Windows DNS’ini sına.",
+                    "Tunnel check: target resolution failed. Test Windows DNS in Doctor."),
+                Some(Outcome::Tls) => tr("Kontrol hedefinde TLS doğrulanamadı. Diğer yollar çalışabilir.",
+                    "TLS check failed for one target. Other routes may still work."),
+                Some(Outcome::NoPath) => tr("Son kontrol tünelden yanıt almadı. Diğer yollar çalışabilir.",
+                    "No tunnel reply to the last check. Other routes may still work."),
+                _ => tr("Normal internet kontrolü başarısız. Bağlantı Doktoru’nu aç.",
+                    "Direct internet check failed. Open Connection Doctor."),
+            }
+        }
+        State::Starting => tr("Ağ hizmeti ve tünel doğrulanıyor.", "Checking the network service and tunnel."),
+        State::Active if !snapshot.recent => tr("Güncel tünel doğrulaması yok. Son doğrulama aşağıda.",
+            "No recent tunnel verification. See the last proof below."),
+        State::Active if snapshot.checks.internet.is_some_and(|h| !h.outcome.verified()) =>
+            snapshot.checks.detail(super::EN.get()),
+        State::Active if snapshot.session.health.direct.is_some() =>
+            tr("Tünel doğrulandı · Son doğrudan kontrol başarılı", "Tunnel verified · Last direct check passed"),
+        State::Active => snapshot.checks.detail(super::EN.get()),
         State::Stopping => tr("Geçici ağ kuralları kaldırılıyor.", "Removing temporary network rules."),
         State::Waiting | State::Retrying if snapshot.failure == Failure::Profile => tr(
             "Seçili profil bekleniyor. Başka bir profile geçilmeyecek.",
@@ -60,7 +85,7 @@ pub(super) fn action(state: State, profile: bool, saved: bool) -> &'static str {
         State::Stopping => tr("Lütfen bekle", "Please wait"),
         State::Starting => tr("İptal et", "Cancel"),
         State::Off | State::Failed if !profile && saved => tr("Profillerim", "My profiles"),
-        State::Off | State::Failed if !profile => tr("Otomatik profil oluştur", "Create profile automatically"),
+        State::Off | State::Failed if !profile => tr("Bağlan", "Connect"),
         State::Failed => tr("Şimdi dene", "Try now"),
         State::Off => tr("Bağlan", "Connect"),
         _ => tr("Bağlantıyı kes", "Disconnect"),
@@ -81,7 +106,7 @@ pub(super) fn timing(snapshot: Snapshot, now: SystemTime) -> String {
         Some(s) => format!("{s} {}", tr("sn", "s")),
         None => "—".to_owned(),
     };
-    format!("{}: {success}  ·  {}: {retry}", tr("Son başarı", "Last success"), tr("Sonraki deneme", "Next retry"))
+    format!("{}: {success}  ·  {}: {retry}", tr("Son tünel doğrulaması", "Last tunnel proof"), tr("Sonraki deneme", "Next retry"))
 }
 
 // An outage may span several attempts. Never key its notification to the
@@ -98,7 +123,9 @@ impl Notice {
     pub(super) fn next(self, snapshot: Snapshot) -> Self {
         match snapshot.state {
             State::Off | State::Stopping => Self::Quiet,
-            State::Active if matches!(self, Self::Outage | Self::Action) => Self::Recovered,
+            State::Active if matches!(self, Self::Outage | Self::Action) => {
+                if issues(snapshot) || !snapshot.recent { self } else { Self::Recovered }
+            }
             State::Active => Self::Quiet,
             State::Blocked | State::Failed => Self::Action,
             _ if !snapshot.wanted || snapshot.manually_stopped => Self::Quiet,

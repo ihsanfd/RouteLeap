@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Discord-format IP discovery only. No RTP, probing, address translation or replay.
+//! Voice endpoint discovery only. No RTP, probing, address translation or replay.
 use super::{Ip, Tuple, ip, number, transport_tuple};
 use std::net::IpAddr;
 

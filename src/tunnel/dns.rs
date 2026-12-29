@@ -9,6 +9,10 @@ use std::{
 };
 
 mod book;
+mod diagnostic;
+pub(crate) use diagnostic::Probe;
+#[cfg(feature = "desktop")]
+pub(crate) use diagnostic::{diagnostic_pair, failures_since};
 mod forward;
 mod physical_tcp;
 mod tcp;
@@ -472,6 +476,16 @@ fn negative_ttl(packet: &[u8], qname: &[u8]) -> Option<u32> {
     None
 }
 
+fn reply_limit(peer: std::net::SocketAddr, advertised: usize, ports: &[AtomicU16]) -> usize {
+    if peer.ip() == Ipv4Addr::LOCALHOST && peer.port() != 0
+        && ports.iter().any(|p| p.load(std::sync::atomic::Ordering::Acquire) == peer.port())
+    {
+        MAX_PACKET
+    } else {
+        advertised
+    }
+}
+
 struct Cached {
     ips: Vec<(Ipv4Addr, u32)>,
     code: u16,
@@ -485,8 +499,8 @@ pub(crate) fn run(
     stop: &AtomicBool,
     announce: impl FnMut(Ipv4Addr, u32) -> io::Result<()>,
 ) -> io::Result<()> {
-    tcp::with_listener(local, stop, |local, tcp_port| {
-        run_udp(local, upstream, stop, tcp_port, announce)
+    tcp::with_listener(local, stop, |local, tcp_ports| {
+        run_udp(local, upstream, stop, tcp_ports, announce)
     })
 }
 
@@ -494,7 +508,7 @@ fn run_udp(
     local: UdpSocket,
     upstream: UdpSocket,
     stop: &AtomicBool,
-    tcp_port: &AtomicU16,
+    tcp_ports: &[AtomicU16],
     mut announce: impl FnMut(Ipv4Addr, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     local.set_read_timeout(Some(WAIT))?;
@@ -530,11 +544,10 @@ fn run_udp(
         let Some(advertised) = udp_limit(query, end) else {
             continue;
         };
-        let limit = if peer.port() == tcp_port.load(Ordering::Acquire) {
-            MAX_PACKET
-        } else {
-            advertised
-        };
+        if diagnostic::handle(&local, peer, query, &qname, kind, 1) {
+            continue;
+        }
+        let limit = reply_limit(peer, advertised, tcp_ports);
         let mut code = 0;
         let mut ips = Vec::new();
         if !allowed(&qname) {

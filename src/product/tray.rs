@@ -20,15 +20,16 @@ unsafe fn send(hwnd: HWND, app: &App, op: u32, notice: Notice) -> bool {
         data.hIcon = app.icon;
         if let Some(snapshot) = app.last.get() {
             let title = presentation::title(snapshot);
-            copy(&mut data.szTip, &format!("RouteLeap · {title}"));
+            let detail = presentation::detail(snapshot, app.active.get().is_some(), app.filled.get().contains(&true));
+            copy(&mut data.szTip, &format!("RouteLeap · {title}\n{detail}"));
             if notice != Notice::Quiet {
                 data.uFlags |= NIF_INFO;
                 data.dwInfoFlags = if notice == Notice::Recovered { NIIF_INFO } else { NIIF_WARNING };
                 copy(&mut data.szInfoTitle, &format!("RouteLeap · {title}"));
                 copy(&mut data.szInfo, match notice {
-                    Notice::Recovered => tr("Bağlantı yeniden kuruldu.", "Connection restored."),
+                    Notice::Recovered => tr("Tünel yeniden doğrulandı.", "Tunnel verified again."),
                     Notice::Outage => tr("Bağlantı bir dakikadır yok. Otomatik denemeler sürüyor.", "Offline for at least a minute. Automatic retries continue."),
-                    _ => presentation::detail(snapshot, app.active.get().is_some(), app.filled.get().contains(&true), ""),
+                    _ => detail,
                 });
             }
         } else if app.enrollment.borrow().is_some() {

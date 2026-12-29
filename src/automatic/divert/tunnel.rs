@@ -37,6 +37,7 @@ struct Automatic {
     installed: SlotMask,
     learning: bool,
     observation: Option<Watch>,
+    audit: super::flows::audit::Audit,
 }
 impl Automatic {
     fn update(&mut self, flows: &mut Flows, change: Change) -> io::Result<Feedback> {
@@ -95,6 +96,7 @@ impl Automatic {
                 feedback.observation = self.observation.as_mut().map(|watch| watch.snapshot(now));
             }
             Change::Reset => {
+                self.audit = Default::default();
                 flows.forget(None, now);
                 crate::automatic::owner::clear_manual();
                 self.observation = None;
@@ -114,6 +116,7 @@ impl Automatic {
                 }
                 flows.policy_changed();
             }
+            Change::Audit(index, endpoint) => feedback.probes = self.audit.change(index, endpoint, now),
             Change::Probe(index, endpoint) => flows.probe(index, endpoint, now),
             Change::Probe6(index, endpoint) => flows.probe6(index, endpoint, now),
             Change::Add(slot, name, app) if !self.installed.contains(usize::from(slot)) => {
@@ -143,7 +146,7 @@ impl Automatic {
         }
         feedback.active = flows.active(now);
         feedback.installed = self.installed;
-        feedback.probes = flows.probe_count();
+        feedback.probes |= flows.probe_count();
         feedback.promoted = flows.promoted();
         Ok(feedback)
     }
@@ -193,6 +196,7 @@ impl Bridge {
                 installed: SlotMask::default(),
                 learning: true,
                 observation: None,
+                audit: Default::default(),
             })
         } else {
             None
@@ -278,6 +282,7 @@ impl Bridge {
                     if !frame.outbound() || !current() || now() >= commands.cutoff {
                         if !self.flows.synthetic(frame.bytes) { frame.pass()?; }
                     } else {
+                        let audit = policy.as_ref().is_some_and(|auto| auto.audit.matches(frame.bytes, now(), true));
                         match self.flows.outbound(
                             now(),
                             trial,
@@ -288,6 +293,7 @@ impl Bridge {
                             Decision::Pass => {
                                 if let Some(auto) = policy.as_mut()
                                     && auto.learning
+                                    && !audit
                                     && matches!(frame.bytes.get(9), Some(6 | 17))
                                 {
                                     auto.evidence.observe(
@@ -299,6 +305,9 @@ impl Bridge {
                                     );
                                 }
                                 frame.pass()?;
+                                if audit && let Some(auto) = policy.as_mut() {
+                                    auto.audit.record(frame.bytes, now(), (trial.pid, trial.controller_start), crate::automatic::owner::identify, 1);
+                                }
                                 if let Some(watch) = policy.as_mut().and_then(|auto| auto.observation.as_mut()) {
                                     watch.packet(now(), frame.interface(), frame.bytes, true, false);
                                 }
@@ -309,9 +318,15 @@ impl Bridge {
                                 }
                             }
                             Decision::Held => (),
-                            Decision::Drop => self.drops += 1,
+                            Decision::Drop => {
+                                self.drops += 1;
+                                if audit && let Some(auto) = policy.as_mut() {
+                                    auto.audit.record(frame.bytes, now(), (trial.pid, trial.controller_start), crate::automatic::owner::identify, 4);
+                                }
+                            }
                             Decision::Forward(n) => {
                                 if let Some(auto) = policy.as_mut()
+                                    && !audit
                                     && frame.bytes.get(9) == Some(&6)
                                 {
                                     auto.evidence.observe_mapped(now(), frame.interface(), frame.bytes, controller,
@@ -325,6 +340,9 @@ impl Bridge {
                                 }
                                 match self.pipe.send(&buffer[..n]) {
                                     Ok(true) => {
+                                        if audit && let Some(auto) = policy.as_mut() {
+                                            auto.audit.record(frame.bytes, now(), (trial.pid, trial.controller_start), crate::automatic::owner::identify, 2);
+                                        }
                                         if let Some(watch) = policy.as_mut().and_then(|auto| auto.observation.as_mut()) {
                                             watch.packet(now(), frame.interface(), frame.bytes, true, true);
                                         }
@@ -335,6 +353,9 @@ impl Bridge {
                                     Ok(false) => {
                                         self.drops += 1;
                                         self.ipc_errors += 1;
+                                        if audit && let Some(auto) = policy.as_mut() {
+                                            auto.audit.record(frame.bytes, now(), (trial.pid, trial.controller_start), crate::automatic::owner::identify, 4);
+                                        }
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                                         self.aborted += 1;
@@ -360,7 +381,7 @@ impl Bridge {
                     if !frame.outbound() && let Some(watch) = auto.observation.as_mut() {
                         watch.packet(now(), frame.interface(), frame.bytes, false, false);
                     }
-                    if auto.learning {
+                    if auto.learning && !auto.audit.matches(frame.bytes, now(), frame.outbound()) {
                         auto.evidence.observe(now(), frame.interface(), frame.outbound(), frame.bytes, controller);
                     }
                     lane.arm()?;

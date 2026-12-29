@@ -428,11 +428,54 @@ mod transport {
         Ok(answer)
     }
 
-    fn public_query(name: &str, deadline: Instant) -> io::Result<Answer> {
+    // Recovery shares the caller's short deadline with an independent provider.
+    // Ordinary five-second lookups retain their existing scheduling.
+    fn recovery_cutoff(now: Instant, deadline: Instant) -> Instant {
+        let left = deadline.saturating_duration_since(now);
+        let reserve = Duration::from_millis(350).min(left);
+        deadline.checked_sub(reserve).unwrap_or(now)
+    }
+
+    fn primary_attempts(
+        addresses: &[IpAddr],
+        warm: Option<IpAddr>,
+        deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+        mut attempt: impl FnMut(IpAddr, bool, Instant) -> io::Result<Answer>,
+    ) -> io::Result<Answer> {
+        let mut result = Err(io::Error::other("primary resolver failed"));
+        for &ip in addresses {
+            let current = now();
+            if current >= deadline { break; }
+            let attempt_deadline = deadline.min(current + Duration::from_millis(550));
+            if warm == Some(ip) {
+                result = attempt(ip, true, attempt_deadline);
+                if result.is_ok() || result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                    break;
+                }
+            }
+            if now() >= attempt_deadline { continue; }
+            result = attempt(ip, false, attempt_deadline);
+            if result.is_ok() || result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                break;
+            }
+        }
+        result
+    }
+
+    fn public_query(name: &str, deadline: Instant, recovery: bool) -> io::Result<Answer> {
         let started = Instant::now();
         let addresses = primary_addresses()?;
         let mut first_event = None;
         for provider in 0..2 {
+            let cutoff = if recovery && provider == 0 {
+                recovery_cutoff(Instant::now(), deadline)
+            } else {
+                deadline
+            };
+            if provider == 0 && Instant::now() >= cutoff {
+                continue;
+            }
             let (allowed, generation, revision, warm) = {
                 let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
                 let allowed = state.breakers[provider].enter(Instant::now());
@@ -446,24 +489,16 @@ mod transport {
                 continue;
             }
             let result = if provider == 0 {
-                let mut result = Err(io::Error::other("primary resolver failed"));
                 let mut warm = warm.filter(|w| w.created.elapsed() < Duration::from_secs(20) && addresses.contains(&w.ip));
-                for &ip in &addresses {
-                    let attempt_deadline = deadline_slice(deadline, 550);
-                    if warm.as_ref().is_some_and(|w| w.ip == ip) {
-                        let stream = warm.take().unwrap().stream;
-                        result = json_query(name, "cloudflare-dns.com", "/dns-query", stream, attempt_deadline);
-                        if result.is_ok() || result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                            break;
-                        }
+                let warm_ip = warm.as_ref().map(|w| w.ip);
+                primary_attempts(&addresses, warm_ip, cutoff, Instant::now, |ip, is_warm, attempt_deadline| {
+                    if is_warm {
+                        json_query(name, "cloudflare-dns.com", "/dns-query", warm.take().unwrap().stream, attempt_deadline)
+                    } else {
+                        connect("cloudflare-dns.com", ip, attempt_deadline)
+                            .and_then(|stream| json_query(name, "cloudflare-dns.com", "/dns-query", stream, attempt_deadline))
                     }
-                    result = connect("cloudflare-dns.com", ip, attempt_deadline)
-                        .and_then(|stream| json_query(name, "cloudflare-dns.com", "/dns-query", stream, attempt_deadline));
-                    if result.is_ok() || result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                        break;
-                    }
-                }
-                result
+                })
             } else {
                 connect("dns.google", std::net::Ipv4Addr::new(8, 8, 8, 8).into(), deadline)
                     .and_then(|stream| json_query(name, "dns.google", "/resolve", stream, deadline))
@@ -474,6 +509,10 @@ mod transport {
                 if state.generation == generation && state.breakers[provider].revision == revision {
                     if healthy {
                         state.breakers[provider].success();
+                    } else if recovery && provider == 0 && Instant::now() >= cutoff {
+                        // A shortened recovery slice is not evidence that the
+                        // provider would fail with its ordinary budget.
+                        state.breakers[provider].probing = false;
                     } else {
                         state.breakers[provider].failure(Instant::now());
                     }
@@ -506,10 +545,10 @@ mod transport {
         Ok((host, &rest[host.len()..]))
     }
 
-    fn custom_query(name: &str, host: &str, path: &str, deadline: Instant) -> io::Result<Answer> {
+    fn custom_query(name: &str, host: &str, path: &str, deadline: Instant, recovery: bool) -> io::Result<Answer> {
         // Bootstrap only through the fixed-address public resolvers: never ask
         // the system resolver, which might already be routed through us.
-        let bootstrap = public_query(host, deadline_slice(deadline, 1300))?;
+        let bootstrap = public_query(host, deadline_slice(deadline, 1300), recovery)?;
         let mut wire = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         for label in name.split('.') {
             wire.push(label.len() as u8);
@@ -535,7 +574,7 @@ mod transport {
         Err(io::Error::other("custom resolver failed"))
     }
 
-    fn resolve(name: &str, deadline: Instant) -> io::Result<Answer> {
+    fn resolve(name: &str, deadline: Instant, recovery: bool) -> io::Result<Answer> {
         if crate::host::canonical(name).as_deref() != Some(name) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid resolver hostname"));
         }
@@ -547,7 +586,8 @@ mod transport {
                 (state.breakers[2].enter(Instant::now()), state.generation, state.breakers[2].revision)
             };
             if allowed {
-                let result = custom_query(name, host, path, deadline_slice(deadline, 2400));
+                let custom_deadline = if recovery { recovery_cutoff(Instant::now(), deadline) } else { deadline };
+                let result = custom_query(name, host, path, deadline_slice(custom_deadline, 2400), recovery);
                 let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
                 if generation == state.generation && revision == state.breakers[2].revision {
                     if result.is_ok() {
@@ -561,16 +601,16 @@ mod transport {
                 }
             }
         }
-        public_query(name, deadline)
+        public_query(name, deadline, recovery)
     }
 
     pub(crate) fn lookup_v4(name: &str) -> io::Result<Answer> {
-        resolve(name, Instant::now() + Duration::from_secs(5))
+        resolve(name, Instant::now() + Duration::from_secs(5), false)
     }
 
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn fallback(name: &str, deadline: Instant) -> io::Result<Vec<(std::net::Ipv4Addr, u32)>> {
-        let answer = resolve(name, deadline)?;
+        let answer = resolve(name, deadline, true)?;
         Ok(answer.addresses.into_iter().filter_map(|ip| match ip {
             IpAddr::V4(ip) if !crate::automatic::known_block_page(ip.into()) => Some((ip, answer.ttl)),
             _ => None,

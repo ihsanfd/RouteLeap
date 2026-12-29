@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Measurements are process-local and scoped to one network and session. The
+//! local path has no ordinary name lookup and does not enqueue a tunnel probe.
+use super::{Duration, Instant, Status, changed, comparison::{self, Batch, Path, Round, Scope}, io, state, trace};
+use crate::automatic::{self, nrpt};
+use std::fmt::Write;
+use windows_sys::Win32::Foundation::{
+    ERROR_REVISION_MISMATCH, ERROR_SERVICE_DISABLED, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_NOT_ACTIVE,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timed<T> {
+    pub outcome: T,
+    pub at: Instant,
+    pub elapsed: Duration,
+}
+impl<T> Timed<T> {
+    fn measure(f: impl FnOnce() -> T) -> Self {
+        let start = Instant::now();
+        let outcome = f();
+        let at = Instant::now();
+        Self { outcome, at, elapsed: at.duration_since(start) }
+    }
+
+    fn with<U>(&self, outcome: U) -> Timed<U> {
+        Timed { outcome, at: self.at, elapsed: self.elapsed }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsDns { Resolved, Denied, NoReply, Failed, Unsafe }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Https { Verified, Denied, NoReply, Tcp, Tls, Redirect, HttpError, Invalid, Challenge }
+impl Https {
+    /// TLS and a successful HTTP status, not proof of the route or a rendered page.
+    pub fn verified(self) -> bool {
+        self == Self::Verified
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkFailure { Dns(WindowsDns), Control(Https) }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkChecks {
+    pub network: u64,
+    pub generation: u64,
+    pub windows_dns: Option<Timed<WindowsDns>>,
+    pub internet: Option<Timed<Https>>,
+    pub last_failure: Option<Timed<NetworkFailure>>,
+    pub cleanup: Option<bool>,
+    pub direct_pair: bool,
+    pub mixed: bool,
+    pub transport_loss: bool,
+}
+
+fn tr(english: bool, turkish: &'static str, en: &'static str) -> &'static str {
+    if english { en } else { turkish }
+}
+
+fn line<T>(
+    out: &mut String, english: bool, title: &str, sample: Option<Timed<T>>,
+    label: impl FnOnce(T, bool) -> &'static str,
+) {
+    if !out.is_empty() { out.push_str("\r\n"); }
+    out.push_str(title);
+    out.push_str(": ");
+    if let Some(sample) = sample {
+        let _ = write!(out, "{} ({} ms · {} {})", label(sample.outcome, english),
+            sample.elapsed.as_millis(), sample.at.elapsed().as_secs(), tr(english, "sn önce", "s ago"));
+    } else {
+        out.push_str(tr(english, "ölçülmedi", "not checked"));
+    }
+}
+
+impl WindowsDns {
+    pub(super) fn label(self, en: bool) -> &'static str {
+        match self {
+            Self::Resolved => tr(en, "çözüldü", "resolved"),
+            Self::Denied => tr(en, "yetki yetersiz", "access denied"),
+            Self::NoReply => tr(en, "yanıt yok", "no reply"),
+            Self::Failed => tr(en, "çözülemedi", "lookup failed"),
+            Self::Unsafe => tr(en, "uygun genel adres yok", "no safe public answer"),
+        }
+    }
+}
+impl Https {
+    pub(super) fn label(self, en: bool) -> &'static str {
+        match self {
+            Self::Verified => tr(en, "TLS ve HTTP başarılı", "TLS and HTTP successful"),
+            Self::Denied => tr(en, "hedef isteği reddetti", "request denied by host"),
+            Self::NoReply => tr(en, "yanıt yok", "no reply"),
+            Self::Tcp => tr(en, "TCP bağlantısı kurulamadı", "TCP connection failed"),
+            Self::Tls => tr(en, "TLS doğrulanamadı", "TLS not verified"),
+            Self::Redirect => tr(en, "yönlendirme izlenmedi", "redirect not followed"),
+            Self::HttpError => tr(en, "HTTP hatası", "HTTP error"),
+            Self::Invalid => tr(en, "geçersiz yanıt", "invalid response"),
+            Self::Challenge => tr(en, "doğrulama istendi", "authentication challenge"),
+        }
+    }
+}
+
+impl NetworkChecks {
+    fn record_dns(&mut self, dns: Timed<WindowsDns>) {
+        self.windows_dns = Some(dns);
+        self.internet = None;
+        if dns.outcome != WindowsDns::Resolved {
+            self.last_failure = Some(dns.with(NetworkFailure::Dns(dns.outcome)));
+        }
+    }
+
+    fn record_https(&mut self, https: Timed<Https>) {
+        self.internet = Some(https);
+        if !https.outcome.verified() {
+            self.last_failure = Some(https.with(NetworkFailure::Control(https.outcome)));
+        }
+    }
+
+    fn apply(&mut self, round: Round) {
+        let rows = &round.rows;
+        let best = rows.iter().filter(|s| s.dns.is_some()).max_by_key(|s| {
+            (s.verified(), s.resolved(), s.path == Path::Direct, s.dns.unwrap().at)
+        });
+        let Some(best) = best else { return };
+        self.record_dns(best.dns.unwrap());
+        if let Some(h) = best.https { self.record_https(h); }
+        self.direct_pair = (0..2).any(|f| round.pair(f).iter().all(|s| s.path == Path::Direct && s.verified()));
+        self.mixed = rows.iter().any(|s| s.verified()) && rows.iter().any(|s| s.dns.is_some() && !s.verified());
+        self.transport_loss = !rows.iter().any(|s| s.verified()) && (0..2).any(|f| {
+            round.pair(f).iter().all(|s| s.resolved() && s.https.is_some_and(|h| matches!(h.outcome, Https::Tcp | Https::NoReply)))
+        });
+        for row in rows {
+            let failure = row.dns.filter(|d| d.outcome != WindowsDns::Resolved).map(|d| d.with(NetworkFailure::Dns(d.outcome)))
+                .or_else(|| row.https.filter(|h| !h.outcome.verified()).map(|h| h.with(NetworkFailure::Control(h.outcome))));
+            if let Some(f) = failure && self.last_failure.is_none_or(|old| f.at >= old.at) { self.last_failure = Some(f); }
+        }
+    }
+
+    pub fn problem(&self) -> bool {
+        self.transport_loss || self.windows_dns.is_some_and(|dns| dns.outcome != WindowsDns::Resolved)
+    }
+
+    pub fn detail(&self, en: bool) -> &'static str {
+        if self.mixed { return tr(en, "Bazı kontroller başarısız · Doktor’u aç", "Some checks failed · Open Doctor"); }
+        if self.direct_pair { return tr(en, "İki doğrudan HTTPS kontrolü başarılı", "Both direct HTTPS checks passed"); }
+        if self.transport_loss { return tr(en, "İki HTTPS hedefi yanıt vermiyor", "Both HTTPS controls unresponsive"); }
+        match self.windows_dns.map(|d| d.outcome) {
+            Some(WindowsDns::Denied) => tr(en, "DNS için yetki yetersiz", "DNS access denied"),
+            Some(WindowsDns::NoReply) => tr(en, "DNS yanıt vermiyor", "DNS not responding"),
+            Some(WindowsDns::Failed) => tr(en, "DNS çözülemedi", "DNS lookup failed"),
+            Some(WindowsDns::Unsafe) => tr(en, "DNS yanıtı uygun değil", "DNS answer unusable"),
+            _ => match self.internet.map(|h| h.outcome) {
+                Some(Https::Verified) => tr(en, "HTTPS başarılı · yol belirsiz", "HTTPS OK · path unknown"),
+                Some(_) => tr(en, "HTTPS doğrulanamadı", "HTTPS not verified"),
+                None => tr(en, "Normal internet kontrol edilmedi", "Normal Internet not checked"),
+            },
+        }
+    }
+
+    pub fn description(&self, en: bool) -> String {
+        let mut report = format!("{} {} · {} {}", tr(en, "Ağ", "Network"), self.network,
+            tr(en, "ölçüm dönemi", "generation"), self.generation);
+        line(&mut report, en, "Windows DNS", self.windows_dns, WindowsDns::label);
+        line(&mut report, en, tr(en, "HTTPS (yol belirsiz)", "HTTPS (path unknown)"),
+            self.internet, Https::label);
+        if let Some(failure) = self.last_failure {
+            match failure.outcome {
+                NetworkFailure::Dns(result) => line(&mut report, en, tr(en, "Son hata · DNS", "Last failure · DNS"),
+                    Some(failure.with(result)), WindowsDns::label),
+                NetworkFailure::Control(result) => line(&mut report, en, tr(en, "Son hata · HTTPS", "Last failure · HTTPS"),
+                    Some(failure.with(result)), Https::label),
+            }
+        }
+        report
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finding {
+    Ok, On, Off, Missing, Busy, Starting, Denied, NoReply, Unknown, Mismatch,
+    Local, LocalConflict, Other, Present, Mixed, Absent, Ambiguous, NoOwner,
+}
+impl Finding {
+    fn label(self, en: bool) -> &'static str {
+        match self {
+            Self::Ok => tr(en, "başarılı", "verified"),
+            Self::On => tr(en, "açık", "on"),
+            Self::Off => tr(en, "kapalı", "off"),
+            Self::Missing => tr(en, "kurulu değil", "not installed"),
+            Self::Busy => tr(en, "çalışıyor · kanal meşgul", "running · channel busy"),
+            Self::Starting => tr(en, "başlatılıyor", "starting"),
+            Self::Denied => tr(en, "yetki yetersiz", "access denied"),
+            Self::NoReply => tr(en, "yanıt yok", "no reply"),
+            Self::Unknown => tr(en, "doğrulanamadı", "not verified"),
+            Self::Mismatch => tr(en, "uyumsuz yanıt", "mismatched response"),
+            Self::Local => tr(en, "yerel yanıtlayıcı", "loopback"),
+            Self::LocalConflict => tr(en, "yerel · çakışma var", "loopback · conflicting rule"),
+            Self::Other => tr(en, "farklı veya çakışan ilke", "other or conflicting policy"),
+            Self::Present => tr(en, "var", "present"),
+            Self::Mixed => tr(en, "var · ek kural belirsiz", "present · additional rule uncertain"),
+            Self::Absent => tr(en, "yok", "absent"),
+            Self::Ambiguous => tr(en, "sahiplik belirsiz", "ownership uncertain"),
+            Self::NoOwner => tr(en, "ölçülmedi · sahiplik doğrulanmadı", "not checked · ownership unverified"),
+        }
+    }
+    fn error(e: &io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::PermissionDenied => Self::Denied,
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused | io::ErrorKind::BrokenPipe => Self::NoReply,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn service(result: io::Result<()>) -> Finding {
+    let Err(e) = result else { return Finding::Ok };
+    match e.raw_os_error().map(|v| v as u32) {
+        Some(ERROR_SERVICE_DOES_NOT_EXIST) => Finding::Missing,
+        Some(ERROR_SERVICE_DISABLED | ERROR_SERVICE_NOT_ACTIVE) => Finding::Off,
+        Some(ERROR_REVISION_MISMATCH) => Finding::Mismatch,
+        // The single authenticated pipe remains occupied during a session.
+        _ if e.kind() == io::ErrorKind::AlreadyExists => Finding::Busy,
+        _ if e.kind() == io::ErrorKind::WouldBlock => Finding::Starting,
+        _ if e.kind() == io::ErrorKind::NotFound => Finding::NoReply,
+        _ => Finding::error(&e),
+    }
+}
+
+fn policy(result: io::Result<nrpt::Policy>) -> (Finding, Finding) {
+    match result {
+        Ok(p) => {
+            let root = match (p.effective, p.conflict) {
+                (true, true) => Finding::LocalConflict,
+                (true, false) => Finding::Local,
+                (false, true) => Finding::Other,
+                (false, false) => Finding::Absent,
+            };
+            let rule = match (p.owned, p.ambiguous) {
+                (true, true) => Finding::Mixed,
+                (true, false) => Finding::Present,
+                (false, true) => Finding::Ambiguous,
+                (false, false) => Finding::Absent,
+            };
+            (root, rule)
+        }
+        Err(e) => (Finding::error(&e), Finding::error(&e)),
+    }
+}
+
+fn responder(result: io::Result<Option<bool>>) -> Finding {
+    match result {
+        Ok(None) => Finding::NoOwner,
+        Ok(Some(true)) => Finding::Ok,
+        Ok(Some(false)) => Finding::Mismatch,
+        Err(e) => Finding::error(&e),
+    }
+}
+
+struct Local {
+    service: Timed<Finding>,
+    session: Timed<Finding>,
+    root: Timed<Finding>,
+    rule: Timed<Finding>,
+    responder: Timed<Finding>,
+    tcp: Timed<Finding>,
+}
+impl Local {
+    fn guidance(&self, en: bool) -> &'static str {
+        if self.session.outcome == Finding::On && self.tcp.outcome != Finding::Ok {
+            return tr(en, "TCP yanıtı alınamadı veya meşgul. Yerel tanıyı yineleyin.",
+                "TCP responder busy or not responding. Repeat the local check.");
+        }
+        if self.rule.outcome == Finding::Present
+            && (self.session.outcome == Finding::Off || self.responder.outcome != Finding::Ok)
+        {
+            return tr(en, "‘İnternetimi geri getir’ ile geçici kuralları kaldırın.",
+                "Use ‘Restore my Internet’ to remove temporary rules.");
+        }
+        if matches!(self.service.outcome, Finding::Off | Finding::Missing | Finding::Mismatch | Finding::NoReply) {
+            return tr(en, "Çevrimdışı bakım aracından Onar'ı seçin.", "Choose Repair in offline maintenance.");
+        }
+        if [self.service.outcome, self.root.outcome, self.responder.outcome].contains(&Finding::Denied) {
+            return tr(en, "Windows erişim izinlerini yöneticinizle kontrol edin.",
+                "Check Windows access permissions with your administrator.");
+        }
+        if matches!(self.rule.outcome, Finding::Ambiguous | Finding::Mixed)
+            || matches!(self.root.outcome, Finding::Other | Finding::LocalConflict) {
+            return tr(en, "Diğer VPN veya kurum DNS ilkesini kontrol edin; değiştirmeyin.",
+                "Review other VPN or organization DNS policies without changing them.");
+        }
+        if self.session.outcome == Finding::On && (self.root.outcome != Finding::Local
+            || self.rule.outcome != Finding::Present || self.responder.outcome != Finding::Ok)
+        {
+            return tr(en, "Oturumu durdurup geçici kuralı yeniden denetleyin.",
+                "Stop the session and check the temporary rule again.");
+        }
+        if matches!(self.root.outcome, Finding::NoReply | Finding::Unknown) {
+            return tr(en, "Windows DNS istemcisini kontrol edip yerel denetimi yineleyin.",
+                "Check the Windows DNS Client and repeat the local check.");
+        }
+        ""
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Local, Network }
+#[derive(Default)]
+pub(super) struct Overview {
+    pub(super) visible: bool,
+    running: Option<Mode>,
+    local: Option<Local>,
+    checks: NetworkChecks,
+}
+impl Overview {
+    pub(super) fn invalidate(&mut self, network: u64) {
+        self.running = None;
+        self.local = None;
+        self.checks = NetworkChecks {
+            network, generation: self.checks.generation.wrapping_add(1), ..Default::default()
+        };
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.checks.generation
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    fn begin(&mut self, mode: Mode) {
+        self.visible = true;
+        self.running = Some(mode);
+        // Starting another test is not a DNS recovery. Keep the previous
+        // dated evidence until a new answer arrives or the context changes.
+        if mode == Mode::Local {
+            self.local = None;
+        }
+    }
+
+    fn current(&self, generation: u64, mode: Mode) -> bool {
+        self.checks.generation == generation && self.running == Some(mode)
+    }
+
+    fn network_result(&mut self, generation: u64) -> Option<&mut NetworkChecks> {
+        self.current(generation, Mode::Network).then_some(&mut self.checks)
+    }
+
+    pub(super) fn description(&self, en: bool, connected: bool) -> String {
+        let local = self.local.as_ref();
+        let session = local.map_or_else(
+            || Timed::measure(|| if connected { Finding::On } else { Finding::Off }),
+            |l| l.session,
+        );
+        let mut report = String::new();
+        if let Some(mode) = self.running {
+            report.push_str(match mode {
+                Mode::Local => tr(en, "Yerel denetim sürüyor…", "Checking locally…"),
+                Mode::Network => tr(en, "Ağ testi sürüyor…", "Checking network…"),
+            });
+        }
+        for (title, sample) in [
+            (tr(en, "Windows hizmeti", "Windows service"), local.map(|l| l.service)),
+            (tr(en, "Oturum", "Session"), Some(session)),
+            (tr(en, "Etkin kök DNS ilkesi", "Effective DNS root"), local.map(|l| l.root)),
+            (tr(en, "RouteLeap kuralı", "RouteLeap rule"), local.map(|l| l.rule)),
+            (tr(en, "Sahipli yerel UDP yanıtı", "Owned local UDP reply"), local.map(|l| l.responder)),
+            (tr(en, "Sahipli yerel TCP yanıtı", "Owned local TCP reply"), local.map(|l| l.tcp)),
+        ] {
+            line(&mut report, en, title, sample, Finding::label);
+        }
+        if let Some(local) = local {
+            let guidance = local.guidance(en);
+            if !guidance.is_empty() {
+                report.push_str("\r\n");
+                report.push_str(guidance);
+            }
+        } else if self.running.is_none() {
+            report.push_str(tr(en, "\r\nYerel denetimi yeniden başlatın.", "\r\nRun the local check again."));
+        }
+        report.push_str("\r\n");
+        report.push_str(&self.checks.description(en));
+        if self.checks.windows_dns.is_none() && self.running.is_none() {
+            report.push_str(tr(en, "\r\nİnternet erişimini sınamak için izinli ağ testini seçin.",
+                "\r\nSelect the optional network test to check Internet access."));
+        } else if self.checks.problem() {
+            report.push_str(tr(en, "\r\nWindows DNS ayarlarını ve yerel yanıtlayıcıyı denetleyin.",
+                "\r\nCheck Windows DNS settings and the local responder."));
+        } else if self.checks.internet.is_some_and(|h| !h.outcome.verified()) {
+            report.push_str(tr(en, "\r\nTek hedef hatası kesinti kanıtı değildir. Başka bir hedefle karşılaştırın.",
+                "\r\nOne host failure does not prove an outage. Compare another destination."));
+        }
+        report
+    }
+}
+
+pub fn network_checks() -> NetworkChecks {
+    let mut checks = state().overview.checks;
+    checks.cleanup = trace::cleanup();
+    checks
+}
+
+pub(crate) fn publish(generation: u64, round: Round) {
+    let mut s = state();
+    if s.overview.checks.generation == generation {
+        s.overview.checks.apply(round);
+        changed();
+    }
+}
+
+fn start(mode: Mode, consent: Option<u64>) -> io::Result<(u64, bool)> {
+    let mut s = state();
+    // Check inside the admission lock, not only before queuing the worker.
+    if consent.is_some_and(|expected| expected != s.overview.checks.generation) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if s.overview.busy() || s.ticket.is_some()
+        || (s.observation.is_some() && s.status == Status::Inspecting)
+    {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    s.stop_observation();
+    s.status = Status::Idle;
+    s.inspection = None;
+    s.aaaa = None;
+    s.overview.begin(mode);
+    if mode == Mode::Network { comparison::approve(); }
+    changed();
+    Ok((s.overview.checks.generation, s.connected))
+}
+
+/// Worker thread only. No DNS name is sent to an unverified responder.
+pub fn inspect_local() -> io::Result<()> {
+    let (generation, connected) = start(Mode::Local, None)?;
+    let session = Timed::measure(|| if connected { Finding::On } else { Finding::Off });
+    let service = Timed::measure(|| service(automatic::service_health()));
+    let policy = Timed::measure(|| policy(nrpt::inspect()));
+    let at = Instant::now();
+    let (udp, tcp) = crate::tunnel::dns::diagnostic_pair();
+    let elapsed = at.elapsed();
+    let tcp = Timed { outcome: responder(tcp), at: Instant::now(), elapsed };
+    let responder = tcp.with(responder(udp));
+    let mut s = state();
+    if s.overview.current(generation, Mode::Local) {
+        s.overview.local = Some(Local {
+            session, service, responder, tcp,
+            root: policy.with(policy.outcome.0), rule: policy.with(policy.outcome.1),
+        });
+        s.overview.running = None;
+        changed();
+    }
+    Ok(())
+}
+
+/// Worker thread only, after explicit consent. A DNS failure skips HTTPS;
+/// neither probe writes tunnel evidence or changes any route.
+pub fn inspect_network(consent: u64) -> io::Result<()> {
+    let (generation, connected) = start(Mode::Network, Some(consent))?;
+    let result = run_controls(generation, connected);
+    let mut s = state();
+    if !s.overview.current(generation, Mode::Network) {
+        return Ok(());
+    }
+    s.overview.running = None;
+    changed();
+    result
+}
+
+fn run_controls(generation: u64, connected: bool) -> io::Result<()> {
+    let Some(scope) = Scope::capture(false) else { return Ok(()) };
+    let filters = crate::tunnel::filters::Rules::load()?;
+    let batch = Batch::begin(scope, connected, |name| !filters.blocks(name));
+    let Some(round) = batch.and_then(|b| b.wait(|| !state().overview.current(generation, Mode::Network))) else {
+        return Ok(());
+    };
+    let mut s = state();
+    if let Some(checks) = s.overview.network_result(generation) && scope.current() {
+        checks.apply(round);
+        trace::manual(round);
+    }
+    Ok(())
+}

@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Native daily-use shell. All tunnel operations remain in the daily engine.
 mod design;
+mod discord;
+mod discord_install;
+mod discord_signer;
+mod logon;
+mod dialogs;
 mod history;
 mod launch;
+mod preferences;
 mod presentation;
+mod restore;
 mod status;
 mod tray;
 use crate::daily::{Engine, Failure, Snapshot, State};
@@ -75,7 +82,7 @@ const PREFERENCES: usize = 119;
 const STATS: usize = 120;
 const CURRENT: usize = 121;
 const RECOVER: usize = 122;
-const REPAIR_DNS: usize = 123;
+const DOCTOR_RETRY: usize = 123;
 const FILTERS: usize = 124;
 const ROUTES: usize = 125;
 const ROUTE_LIST: usize = 126;
@@ -105,8 +112,17 @@ const TRY_NOW: usize = 150;
 const TIMING: usize = 151;
 const UPDATE_EXIT: usize = 152;
 const STOP: usize = 153;
-const WIDTH: i32 = 452;
-const HEIGHT: i32 = 526;
+const DOCTOR_NETWORK: usize = 154;
+const MAINTENANCE: usize = 155;
+const DOCTOR_TUNNEL: usize = 156;
+const ROUTE_DETAIL: usize = 157;
+const DOCTOR_TITLE: usize = 158;
+const DISCORD_STARTUP: usize = 159;
+const DISCORD_CHECK: usize = 160;
+const DISCORD_NOTE: usize = 161;
+const DISCORD_PROGRESS: usize = 162;
+const WIDTH: i32 = 600;
+const HEIGHT: i32 = 648;
 
 thread_local! {
     static EN: Cell<bool> = const { Cell::new(false) };
@@ -124,8 +140,13 @@ type Control = (HWND, i32, i32, i32, i32);
 struct App {
     engine: RefCell<Engine>,
     inbox: Inbox,
+    discord: discord::Coordinator,
+    route_pending: RefCell<Option<(usize, bool, RouteRow)>>,
     notice: Cell<Notice>,
-    last_error: Cell<Option<(io::ErrorKind, Failure)>>,
+    hotkey: Cell<bool>,
+    restoring: Cell<bool>,
+    restore_job: RefCell<Option<std::thread::JoinHandle<io::Result<()>>>>,
+    stop_epoch: Cell<u64>,
     success_age: Cell<u64>,
     updater: std::cell::LazyCell<RefCell<crate::update::Updater>>,
     icon: HICON,
@@ -142,6 +163,10 @@ struct App {
     doctor_page: Cell<bool>,
     report: RefCell<Option<String>>,
     doctor_view: Cell<u64>,
+    doctor_problem: Cell<Option<CheckProblem>>,
+    doctor_target: RefCell<Option<routeleap::routing::Key>>,
+    doctor_action: Cell<usize>,
+    doctor_run: Cell<Option<DoctorRun>>,
     doctor_job: RefCell<Option<std::thread::JoinHandle<io::Result<()>>>>,
     route_view: Cell<u64>,
     reset_wait: Cell<Option<(u64, std::time::Instant)>>,
@@ -152,10 +177,14 @@ struct App {
     scale: Cell<i32>,
     history: RefCell<history::History>,
     dark: Cell<bool>,
+    tray_explained: Cell<bool>,
+    hotkey_warned: Cell<bool>,
+    profile_slots: RefCell<[Option<profiles::Slot>; 8]>,
     last: Cell<Option<Snapshot>>,
     active: Cell<Option<u8>>,
     filled: Cell<[bool; 8]>,
     enrollment: RefCell<Option<std::thread::JoinHandle<Result<u8, enroll::Failure>>>>,
+    cancel_enrollment: std::sync::Arc<std::sync::atomic::AtomicBool>,
     connect_after: Cell<bool>,
     emergency_pending: Cell<bool>,
 }
@@ -187,7 +216,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
         if !app.is_null() {
             match msg {
-                WM_HOTKEY if wp == RECOVER => {
+                WM_HOTKEY if wp == RECOVER && (*app).hotkey.get() => {
                     // Native dialogs and popup menus run a nested pump. A
                     // command posted to our outer loop can be consumed there.
                     // Cancel now unless an engine operation is already on-stack.
@@ -200,6 +229,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     return 0;
                 }
+                WM_COMMAND if (wp & 0xffff) == ROUTE_DETAIL
+                    || (wp & 0xffff) == DOCTOR_TEXT
+                    || ((wp & 0xffff) == ROUTE_SEARCH && (wp >> 16) != EN_CHANGE as usize)
+                    || ((wp & 0xffff) == ROUTE_LIST && (wp >> 16) != LBN_SELCHANGE as usize) => return 0,
+                WM_COMMAND if matches!(wp & 0xffff, ROUTE_REMOVE | DIAGNOSE | COVER) => {
+                    let app = &*app;
+                    let id = wp & 0xffff;
+                    if app.route_pending.borrow().is_none() && let Some(row) = selected_route(hwnd, app)
+                        && PostMessageW(hwnd, EVENT, WM_COMMAND as usize, id as _) != 0
+                    {
+                        app.route_pending.replace(Some((id, app.exceptions_page.get(), row)));
+                    }
+                    return 0;
+                }
                 WM_ERASEBKGND => return 1,
                 WM_PAINT => {
                     design::paint(hwnd, &*app, null_mut());
@@ -209,7 +252,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     design::paint(hwnd, &*app, wp as _);
                     return 0;
                 }
-                WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                     return design::colors(&*app, wp as _, lp as HWND);
                 }
                 _ => {}
@@ -227,9 +270,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         if msg == WM_ENDSESSION && wp != 0 && !app.is_null() {
             let _ = crate::recovery::register(false);
+            (&*app).cancel_enrollment.store(true, std::sync::atomic::Ordering::Release);
             if let Ok(mut engine) = (*app).engine.try_borrow_mut() {
                 engine.shutdown();
             }
+            (*app).discord.cancel();
             PostQuitMessage(0);
             return 0;
         }
@@ -242,7 +287,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 || msg == WM_TIMER
                 || msg == WM_COMMAND
                 || msg == WM_DROPFILES
-                || msg == WM_DPICHANGED
+                || matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_EXITSIZEMOVE)
                 || msg == WM_ACTIVATE
                 || msg == WM_SIZE
                 || msg == WM_SHOWWINDOW
@@ -318,7 +363,7 @@ unsafe fn add_control(
             GetModuleHandleW(null()),
             null(),
         );
-        if style & WS_TABSTOP != 0 && !matches!(id, SLOTS | STARTUP | BETA | ROUTE_LIST | ROUTE_INPUT | ROUTE_SEARCH | DOCTOR_TEXT) {
+        if style & WS_TABSTOP != 0 && !matches!(id, SLOTS | STARTUP | DISCORD_STARTUP | BETA | ROUTE_LIST | ROUTE_INPUT | ROUTE_SEARCH | ROUTE_DETAIL | DOCTOR_TEXT) {
             design::style_button(child);
         }
         controls.push((child, x, y, width, height));
@@ -327,10 +372,15 @@ unsafe fn add_control(
 }
 unsafe fn layout(hwnd: HWND, app: &App) {
     unsafe {
-        let dpi = design::fit(hwnd, WIDTH, HEIGHT);
+        layout_at(hwnd, app, design::fit(hwnd, WIDTH, HEIGHT));
+    }
+}
+
+unsafe fn layout_at(hwnd: HWND, app: &App, dpi: i32) {
+    unsafe {
         app.scale.set(dpi);
         let fonts =
-            [(15, 400), (21, 700), (26, 700), (15, 600), (13, 400)].map(|(size, weight)| {
+            [(16, 400), (22, 700), (27, 700), (16, 600), (14, 400)].map(|(size, weight)| {
                 CreateFontW(
                     -size * dpi / 96,
                     0,
@@ -353,10 +403,10 @@ unsafe fn layout(hwnd: HWND, app: &App) {
                 child,
                 WM_SETFONT,
                 fonts[match GetDlgCtrlID(child) as usize {
-                    TITLE => 1,
+                    TITLE | DOCTOR_TITLE => 1,
                     STATUS => 2,
-                    PROFILES | PREFERENCES | TOGGLE => 3,
-                    VERSION | STATS | DETAILS | TIMING | HINT | HEALTH | ROUTES | DOCTOR | COVER | LEARNING | LEARNING_SUMMARY | BETA => 4,
+                    PROFILES | PREFERENCES | TOGGLE | ROUTE_ACTIVE | ROUTE_EXCEPTIONS => 3,
+                    VERSION | DISCORD_NOTE | DISCORD_PROGRESS | ROUTE_RESET | COVER | DISCORD_CHECK | DIAGNOSE | ADD_APP | ROUTE_ADD | ROUTE_LABEL | ROUTE_LIST | ROUTE_DETAIL | STATS | DETAILS | TIMING | HINT | HEALTH | ROUTES | DOCTOR | LEARNING | LEARNING_SUMMARY | BETA => 4,
                     _ => 0,
                 }] as usize,
                 0,
@@ -369,6 +419,24 @@ unsafe fn layout(hwnd: HWND, app: &App) {
                 h * dpi / 96,
                 1,
             );
+        }
+        if app.routes_page.get() {
+            let list = GetDlgItem(hwnd, ROUTE_LIST as _);
+            let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+            let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+            let mut rows = app.route_rows.borrow_mut();
+            let count = rows.len();
+            SendMessageW(list, WM_SETREDRAW, 0, 0);
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            fill_list(list, &mut rows, dpi);
+            if rows.len() == count {
+                SendMessageW(list, LB_SETCURSEL, selected as usize, 0);
+                SendMessageW(list, LB_SETTOPINDEX, top as usize, 0);
+            }
+            drop(rows);
+            SendMessageW(list, WM_SETREDRAW, 1, 0);
+            InvalidateRect(list, null(), 1);
+            route_selection(hwnd, app);
         }
         if !app.settings.get() && app.last.get().is_some_and(can_retry) {
             status::actions(hwnd, dpi, true);
@@ -384,9 +452,15 @@ unsafe fn page(hwnd: HWND, app: &App, settings: bool) {
     unsafe {
         app.settings.set(settings);
         app.report.take();
-        if settings { refresh_preferences(hwnd); }
         app.routes_page.set(false);
         app.doctor_page.set(false);
+        if settings { refresh_preferences(hwnd, app); }
+        show_page(hwnd, app, settings);
+    }
+}
+
+unsafe fn show_page(hwnd: HWND, app: &App, settings: bool) {
+    unsafe {
         app.route_rows.borrow_mut().clear();
         SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_RESETCONTENT, 0, 0);
         text(GetDlgItem(hwnd, ROUTE_INPUT as _), "");
@@ -394,11 +468,14 @@ unsafe fn page(hwnd: HWND, app: &App, settings: bool) {
         app.exceptions_page.set(false);
         for &(child, ..) in &app.controls {
             let visible = match GetDlgCtrlID(child) as usize {
-                TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR => true,
+                TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | RECOVER => true,
+                DOCTOR_NETWORK | DOCTOR_RETRY | DOCTOR_TUNNEL => false,
                 UPDATE_BADGE => !settings && app.updater.borrow().available().is_some(),
-                STATUS | DETAILS | TIMING | TOGGLE | STATS | CURRENT | LEARNING | LEARNING_SUMMARY => !settings,
+                STATUS | DETAILS | TIMING | TOGGLE | STATS | LEARNING | LEARNING_SUMMARY | DISCORD_PROGRESS => !settings,
+                CURRENT => !settings && app.filled.get().contains(&true),
+                DISCORD_CHECK | DISCORD_NOTE | DISCORD_STARTUP => false,
                 TRY_NOW => !settings && app.last.get().is_some_and(can_retry),
-                ROUTE_LIST | ROUTE_INPUT | ROUTE_ADD | ROUTE_REMOVE | ROUTE_RESET | ROUTE_LABEL | ROUTE_REFRESH | ROUTE_SEARCH | ROUTE_ACTIVE | ROUTE_EXCEPTIONS | ADD_APP | DIAGNOSE | COVER | DOCTOR_TEXT | DOCTOR_COPY | DOCTOR_CANCEL => false,
+                ROUTE_LIST | ROUTE_INPUT | ROUTE_ADD | ROUTE_REMOVE | ROUTE_RESET | ROUTE_LABEL | ROUTE_REFRESH | ROUTE_SEARCH | ROUTE_ACTIVE | ROUTE_EXCEPTIONS | ADD_APP | DIAGNOSE | COVER | DOCTOR_TITLE | DOCTOR_TEXT | DOCTOR_COPY | DOCTOR_CANCEL | ROUTE_DETAIL => false,
                 _ => settings,
             };
             ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
@@ -411,8 +488,11 @@ unsafe fn page(hwnd: HWND, app: &App, settings: bool) {
                 tr("Ayarlar", "Settings")
             },
         );
+        app.discord.render(hwnd, app);
         if !settings { status::actions(hwnd, app.scale.get(), app.last.get().is_some_and(can_retry)); }
+        if app.enrollment.borrow().is_some() { EnableWindow(GetDlgItem(hwnd, SETTINGS as _), 0); }
         update_labels(hwnd, app);
+        restore::render(hwnd, app);
         InvalidateRect(hwnd, null(), 0);
         SetFocus(if settings {
             GetDlgItem(hwnd, SETTINGS as _)
@@ -424,34 +504,49 @@ unsafe fn page(hwnd: HWND, app: &App, settings: bool) {
 unsafe fn message(hwnd: HWND, value: &str, flags: MESSAGEBOX_STYLE) -> i32 {
     unsafe { MessageBoxW(hwnd, wide(value).as_ptr(), w!("RouteLeap"), flags) }
 }
+fn route_tab_selected(tab: usize, exceptions: bool) -> bool {
+    tab == if exceptions { ROUTE_EXCEPTIONS } else { ROUTE_ACTIVE }
+}
+
 unsafe fn route_page(hwnd: HWND, app: &App) {
+    unsafe {
+        show_route_controls(hwnd, app);
+        update_routes(hwnd, app);
+    }
+}
+
+unsafe fn show_route_controls(hwnd: HWND, app: &App) {
     unsafe {
         app.settings.set(true);
         app.routes_page.set(true);
         app.report.take();
         app.doctor_page.set(false);
         let exceptions = app.exceptions_page.get();
+        for tab in [ROUTE_ACTIVE, ROUTE_EXCEPTIONS] {
+            let child = GetDlgItem(hwnd, tab as _);
+            SendMessageW(child, BM_SETCHECK, usize::from(route_tab_selected(tab, exceptions)), 0);
+            InvalidateRect(child, null(), 0);
+        }
         for &(child, ..) in &app.controls {
             let id = GetDlgCtrlID(child) as usize;
-            let visible = matches!(id, TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | ROUTE_LIST |
-                ROUTE_REMOVE | ROUTE_LABEL | ROUTE_REFRESH | ROUTE_SEARCH | ROUTE_ACTIVE | ROUTE_EXCEPTIONS | ROUTE_INPUT | ROUTE_ADD)
+            let visible = matches!(id, TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | RECOVER | ROUTE_LIST |
+                ROUTE_REMOVE | ROUTE_LABEL | ROUTE_DETAIL | ROUTE_REFRESH | ROUTE_SEARCH | ROUTE_ACTIVE | ROUTE_EXCEPTIONS | ROUTE_INPUT | ROUTE_ADD)
                 || id == ADD_APP || (!exceptions && matches!(id, ROUTE_RESET | DIAGNOSE | COVER));
             ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
         }
         text(GetDlgItem(hwnd, SETTINGS as _), tr("Geri", "Back"));
-        text(GetDlgItem(hwnd, ROUTE_LABEL as _), if exceptions {
-            tr("İstisnaları ara · Alan adı veya uygulama.exe ekle", "Search exclusions · Add a domain or application.exe")
-        } else {
-            tr("Yolları ara · Aşağıya alan adı gir", "Search routes · Enter a domain below")
-        });
-        text(GetDlgItem(hwnd, ROUTE_ADD as _), if exceptions { tr("Ekle", "Add") } else { tr("+ Site ekle", "+ Add site") });
-        text(GetDlgItem(hwnd, ROUTE_REMOVE as _), tr("Seçili kayıt işlemleri…", "Selected entry actions…"));
-        text(GetDlgItem(hwnd, ADD_APP as _), if exceptions {
-            tr("+ Doğrudan uygulama (.exe)", "+ Direct application (.exe)")
-        } else { tr("+ Uygulama (.exe) ekle", "+ Add application (.exe)") });
-        update_routes(hwnd, app);
+        let search = GetDlgItem(hwnd, ROUTE_SEARCH as _);
+        SendMessageW(search, EM_LIMITTEXT, 253, 0);
+        const CUE: u32 = 0x1501;
+        SendMessageW(search, CUE, 1, wide(tr("Site veya uygulama ara", "Search sites or apps")).as_ptr() as isize);
+        let hint = if exceptions { tr("Alan adı veya uygulama.exe", "Domain or application.exe") }
+            else { tr("Alan adı (ör. ornek.com)", "Domain (e.g. example.com)") };
+        SendMessageW(GetDlgItem(hwnd, ROUTE_INPUT as _), CUE, 1, wide(hint).as_ptr() as isize);
+        text(GetDlgItem(hwnd, ROUTE_ADD as _), if exceptions { tr("+ İstisna ekle", "+ Exclude") } else { tr("+ Site ekle", "+ Add site") });
+        text(GetDlgItem(hwnd, ROUTE_REMOVE as _), tr("Kayıt işlemleri…", "Entry actions…"));
+        text(GetDlgItem(hwnd, ADD_APP as _), tr("+ Uygulama ekle", "+ Add app"));
         InvalidateRect(hwnd, null(), 0);
-        SetFocus(GetDlgItem(hwnd, ROUTE_LIST as _));
+        SetFocus(search);
     }
 }
 
@@ -460,9 +555,21 @@ struct RouteRow {
     key: routeleap::routing::Key,
     www: Option<routeleap::routing::Key>,
     protected: bool,
+    label: String,
+    detail: String,
 }
 
+
 impl RouteRow {
+    fn same_target(&self, other: &Self) -> bool {
+        self.key == other.key && self.www == other.www && self.protected == other.protected
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        if query.is_empty() { return true; }
+        let detail = search_text(&self.detail);
+        query.split_whitespace().all(|word| detail.contains(word))
+    }
     fn contains(&self, key: &routeleap::routing::Key) -> bool {
         &self.key == key || self.www.as_ref() == Some(key)
     }
@@ -470,6 +577,7 @@ impl RouteRow {
     // The two authorities can have different policies. Never guess which
     // one to diagnose, remove or exclude when the user selected a group.
     unsafe fn target(&self, hwnd: HWND, app: &App, button: usize) -> Option<routeleap::routing::Key> {
+        let exception = app.exceptions_page.get();
         let Some(www) = &self.www else { return Some(self.key.clone()) };
         unsafe {
             let menu = CreatePopupMenu();
@@ -481,7 +589,8 @@ impl RouteRow {
             let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, rect.left, rect.bottom, 0, hwnd, null());
             DestroyMenu(menu);
             let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
-            if index < 0 || app.route_rows.borrow().get(index as usize) != Some(self) {
+            if !app.routes_page.get() || app.exceptions_page.get() != exception
+                || app.route_rows.borrow().get(index as usize).is_none_or(|row| !row.same_target(self)) {
                 return None;
             }
             match picked {
@@ -493,22 +602,14 @@ impl RouteRow {
     }
 }
 
-unsafe fn update_routes(hwnd: HWND, app: &App) {
-    unsafe {
-        let list = GetDlgItem(hwnd, ROUTE_LIST as _);
-        let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
-        let selected = if selected >= 0 { app.route_rows.borrow().get(selected as usize).cloned() } else { None };
-        SendMessageW(list, LB_RESETCONTENT, 0, 0);
-        let mut rows = app.route_rows.borrow_mut();
-        rows.clear();
-        app.route_view.set(routeleap::routing::view_id());
-        let search = GetDlgItem(hwnd, ROUTE_SEARCH as _);
-        let mut query = [0u16; 254];
-        let len = GetWindowTextW(search, query.as_mut_ptr(), query.len() as i32);
-        let query = String::from_utf16_lossy(&query[..len as usize]).to_lowercase();
-        if !app.exceptions_page.get() {
+fn search_text(value: &str) -> String {
+    value.trim().replace(['İ', 'ı'], "i").to_lowercase()
+}
+
+fn route_rows(exceptions: bool) -> io::Result<Vec<RouteRow>> {
+    let mut rows = Vec::new();
+    if !exceptions {
         let snapshot = routeleap::routing::snapshot();
-        SendMessageW(list, LB_SETHORIZONTALEXTENT, (1200 * app.scale.get() / 96) as usize, 0);
         for (base, www) in snapshot.rows() {
             let route = www.filter(|w| w.active && !base.active).unwrap_or(base);
             let reason = match route.reason {
@@ -552,58 +653,154 @@ unsafe fn update_routes(hwnd: HWND, app: &App) {
                 }
                 format!("{rule} · {}", presentation::flow(routeleap::routing::flow_status(&r.name)))
             };
-            let mut label = format!("{}{} · {} · {}", if warning { "⚠ " } else { "" }, if route.app { tr("Uygulama", "App") } else { tr("Alan adı", "Domain") }, key.label(), describe(base));
-            if let Some(alias) = www {
-                label.push_str(&format!("  |  www: {}", describe(alias)));
+            let mut label = key.label();
+            if route.app { label.push_str(tr("  ·  Uygulama", "  ·  App")); }
+            if www.is_some() { label.push_str("  + www"); }
+            if warning { label.push_str("  ⚠"); }
+            let kind = if route.app { tr("Uygulama", "App") } else { tr("Alan adı", "Domain") };
+            let mut detail = format!("{} · {} · {}", key.label(), kind, describe(base));
+            if let Some(other) = www {
+                detail.push_str(&format!("\r\n{} · {}", other.name, describe(other)));
             }
-            label.push_str(&format!(" · {} · {}: {}", reason, tr("Son görülme", "Last seen"), seen));
-            if !query.is_empty() && !label.to_lowercase().contains(&query)
-                && !www.is_some_and(|w| w.name.contains(&query)) { continue; }
-            SendMessageW(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
-            rows.push(RouteRow { key, www: alias, protected: false });
+            detail.push_str(&format!("\r\n{} · {} {}", reason, tr("Son görülme", "Last seen"), seen));
+            rows.push(RouteRow { key, www: alias, protected: false, label, detail });
         }
+    } else {
+        for (key, protected) in routeleap::routing::exceptions()? {
+            let mut label = key.label();
+            if key.app { label.push_str(tr("  ·  Uygulama", "  ·  App")); }
+            if protected { label.push_str(tr("  ·  Korumalı", "  ·  Protected")); }
+            let scope = if protected { tr("Korumalı varsayılan", "Protected default") }
+                else if key.app && key.hash.is_none() { tr("Bu addaki tüm kurulumlar", "All installations with this name") }
+                else { tr("Doğrudan istisna", "Direct exclusion") };
+            let detail = format!("{} · {}\r\n{scope}", key.label(), if key.app { tr("Uygulama", "App") } else { tr("Alan adı", "Domain") });
+            rows.push(RouteRow { key, www: None, protected, label, detail });
+        }
+        rows.sort_by(|a, b| a.key.cmp(&b.key));
+    }
+    Ok(rows)
+}
+
+unsafe fn selected_route(hwnd: HWND, app: &App) -> Option<RouteRow> {
+    unsafe {
+        if !app.routes_page.get() { return None; }
+        let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
+        app.route_rows.borrow().get(index as usize).cloned()
+    }
+}
+
+unsafe fn route_selection(hwnd: HWND, app: &App) {
+    unsafe {
+        if !app.routes_page.get() { return; }
+        let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
+        let rows = app.route_rows.borrow();
+        let selected = rows.get(index as usize);
+        let is_app = selected.is_some_and(|row| row.key.app);
+        let diagnose = GetDlgItem(hwnd, DIAGNOSE as _);
+        text(diagnose, if is_app { tr("Uygulamayı gözlemle", "Observe app") } else { tr("Tanıla ve onar", "Diagnose and repair") });
+        EnableWindow(diagnose, selected.is_some().into());
+        EnableWindow(GetDlgItem(hwnd, COVER as _), (selected.is_some() && !is_app).into());
+        EnableWindow(GetDlgItem(hwnd, ROUTE_REMOVE as _), selected.is_some_and(|row| !row.protected).into());
+        let detail = match selected {
+            Some(row) => row.detail.as_str(),
+            None if rows.is_empty() => tr("Kayıt bulunamadı.", "No entries found."),
+            None => tr("Ayrıntılar ve işlemler için bir kayıt seç.", "Select an entry for details and actions."),
+        };
+        let handle = GetDlgItem(hwnd, ROUTE_DETAIL as _);
+        let mut previous = vec![0; GetWindowTextLengthW(handle).max(0) as usize + 1];
+        let n = GetWindowTextW(handle, previous.as_mut_ptr(), previous.len() as i32);
+        if !previous[..n.max(0) as usize].iter().copied().eq(detail.encode_utf16()) { text(handle, detail); }
+    }
+}
+
+// Shorten only the painted label. Search, details and actions use the full
+// identity even if two long names have the same visible prefix.
+unsafe fn fill_list(list: HWND, rows: &mut Vec<RouteRow>, dpi: i32) {
+    use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::{GetDC, GetTextExtentExPointW, ReleaseDC, SelectObject}};
+    unsafe {
+        let dc = GetDC(list);
+        let old = SelectObject(dc, SendMessageW(list, WM_GETFONT, 0, 0) as _);
+        let mut rect = RECT::default();
+        GetClientRect(list, &mut rect);
+        let width = (rect.right - 42 * dpi / 96).max(1);
+        let mut label = Vec::new();
+        rows.retain(|row| {
+            label.clear();
+            label.extend(row.label.encode_utf16());
+            let mut count = 0;
+            let mut size = SIZE::default();
+            if GetTextExtentExPointW(dc, label.as_ptr(), label.len() as _, width, &mut count, null_mut(), &mut size) != 0
+                && (count as usize) < label.len()
+            {
+                label.truncate(count as usize);
+                if label.last().is_some_and(|c| (0xd800..=0xdbff).contains(c)) { label.pop(); }
+                label.push('…' as u16);
+            }
+            label.push(0);
+            SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize) >= 0
+        });
+        SelectObject(dc, old);
+        ReleaseDC(list, dc);
+    }
+}
+
+unsafe fn display_routes(hwnd: HWND, app: &App, mut rows: Vec<RouteRow>) {
+    unsafe {
+        if !app.routes_page.get() { return; }
+        let list = GetDlgItem(hwnd, ROUTE_LIST as _);
+        let mut value = [0u16; 254];
+        let len = GetWindowTextW(GetDlgItem(hwnd, ROUTE_SEARCH as _), value.as_mut_ptr(), value.len() as i32);
+        let query = search_text(&String::from_utf16_lossy(&value[..len.max(0) as usize]));
+        let total = rows.len();
+        rows.retain(|row| row.matches(&query));
+        let old = app.route_rows.borrow();
+        let changed = old.len() != rows.len() || old.iter().zip(&rows)
+            .any(|(a, b)| a.label != b.label || !a.same_target(b));
+        if changed {
+            let selected = old.get(SendMessageW(list, LB_GETCURSEL, 0, 0) as usize);
+            let top = old.get(SendMessageW(list, LB_GETTOPINDEX, 0, 0) as usize);
+            SendMessageW(list, WM_SETREDRAW, 0, 0);
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            fill_list(list, &mut rows, app.scale.get());
+            if let Some(index) = selected.and_then(|prev| rows.iter().position(|row| prev.same_target(row))) {
+                SendMessageW(list, LB_SETCURSEL, index, 0);
+            }
+            if let Some(index) = top.and_then(|prev| rows.iter().position(|row| prev.same_target(row))) {
+                SendMessageW(list, LB_SETTOPINDEX, index, 0);
+            }
+            SendMessageW(list, WM_SETREDRAW, 1, 0);
+            InvalidateRect(list, null(), 1);
+        }
+        drop(old);
+        let count = rows.len();
+        let caption = if query.is_empty() && count == total {
+            format!("{count} {}", tr("kayıt", "entries"))
         } else {
-            SendMessageW(list, LB_SETHORIZONTALEXTENT, (800 * app.scale.get() / 96) as usize, 0);
-            match routeleap::routing::exceptions() {
-                Ok(exceptions) => for (key, protected) in exceptions {
-                    let label = format!("{} · {} · {}", if key.app { tr("Uygulama", "App") } else { tr("Alan adı", "Domain") }, key.label(),
-                        if protected { tr("Korumalı varsayılan", "Protected default") }
-                        else if key.app && key.hash.is_none() { tr("Bu addaki tüm kurulumlar", "All installations with this name") }
-                        else { tr("Doğrudan istisna", "Direct exclusion") });
-                    if !label.to_lowercase().contains(&query) { continue; }
-                    SendMessageW(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
-                    rows.push(RouteRow { key, www: None, protected });
-                },
-                Err(e) => error(hwnd, e),
+            format!("{count} / {total} {}", tr("kayıt", "entries"))
+        };
+        text(GetDlgItem(hwnd, ROUTE_LABEL as _), &format!("{}  ·  {caption}", tr("Arama  (Ctrl+F)", "Search  (Ctrl+F)")));
+        *app.route_rows.borrow_mut() = rows;
+        route_selection(hwnd, app);
+    }
+}
+
+unsafe fn update_routes(hwnd: HWND, app: &App) {
+    unsafe {
+        if !app.routes_page.get() { return; }
+        app.route_view.set(routeleap::routing::view_id());
+        match route_rows(app.exceptions_page.get()) {
+            Ok(rows) => display_routes(hwnd, app, rows),
+            Err(e) => {
+                app.route_rows.borrow_mut().clear();
+                SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_RESETCONTENT, 0, 0);
+                route_selection(hwnd, app);
+                text(GetDlgItem(hwnd, ROUTE_LABEL as _), tr("Liste okunamadı", "List unavailable"));
+                error(hwnd, e);
             }
-        }
-        if let Some(index) = selected.and_then(|s| rows.iter().position(|r| *r == s)) {
-            SendMessageW(list, LB_SETCURSEL, index, 0);
         }
     }
 }
 
-fn security_products() -> Vec<&'static str> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW};
-    let mut found = Vec::new();
-    for (name, keys) in [
-        ("Kaspersky", [r"SOFTWARE\KasperskyLab", r"SOFTWARE\WOW6432Node\KasperskyLab"]),
-        ("ESET", [r"SOFTWARE\ESET", r"SOFTWARE\WOW6432Node\ESET"]),
-    ] {
-        if keys.iter().any(|key| unsafe {
-            let mut handle = null_mut();
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(key).as_ptr(), 0, KEY_READ, &mut handle) == 0 {
-                RegCloseKey(handle);
-                true
-            } else {
-                false
-            }
-        }) {
-            found.push(name);
-        }
-    }
-    found
-}
 fn friendly(kind: io::ErrorKind) -> &'static str {
     match kind {
         io::ErrorKind::PermissionDenied => tr(
@@ -657,7 +854,10 @@ fn failure_text(kind: io::ErrorKind, failure: Failure) -> &'static str {
         Failure::Protocol => tr("Uygulama ve hizmet sürümleri farklı. RouteLeap’i yeniden başlat veya güncelle.", "Service version mismatch. Restart or update RouteLeap."),
         Failure::Helper => tr("RouteLeapService başlatılamadı. Kurulumu, Defender koruma geçmişini ve Kaspersky/ESET karantinasını kontrol et.", "The service could not start. Check setup, Defender history and Kaspersky/ESET quarantine."),
         Failure::Driver => tr("WinDivert kullanılamıyor. Sürücü engelini, Defender koruma geçmişini ve Kaspersky/ESET karantinasını kontrol et.", "WinDivert unavailable. Check driver blocking, Defender history and Kaspersky/ESET quarantine."),
-        Failure::Cleanup => tr("Ağ temizliği doğrulanamadı. Diğer VPN’leri kapat ve geçici DNS kurallarını denetle.", "Network cleanup unverified. Close other VPNs and check temporary DNS rules."),
+        Failure::Cleanup | Failure::RollbackUnconfirmed => tr("Temizlik doğrulanamadı. İnternetimi geri getir’i veya çevrimdışı bakımı kullan.", "Cleanup unverified. Use Restore my internet or offline maintenance."),
+        Failure::Access => tr("RouteLeap etkinleşince normal DNS bozuldu, değişiklik geri alındı. Şimdi dene veya ağı değiştir.", "Windows DNS failed on activation and recovered after rollback. Retry now or change networks."),
+        Failure::HttpsAccess => tr("Normal HTTPS erişimi geri alınca düzeldi. Denemeler duraklatıldı. Doktor’u aç.", "Normal HTTPS recovered after rollback. Retries paused. Open Doctor."),
+        Failure::Uncertain => tr("Normal erişim doğrulanamadı. Neden belirsiz. Bağlantı Doktoru’nu aç.", "Normal access unverified. Cause unknown. Open Connection Doctor."),
         Failure::Profile => tr("Seçili profil kullanılamıyor. Bağlantıyı kes ve kayıtlı profili kontrol et.", "Selected profile unavailable. Disconnect and check the saved profile."),
         Failure::ServiceStopped => tr("RouteLeap hizmeti durduruldu. Windows Hizmetler’den başlatıp yeniden dene.", "RouteLeap service stopped. Start it in Windows Services and retry."),
         Failure::Storage => tr("Bağlantı tercihi kaydedilemedi. Hesap izinlerini ve boş alanı kontrol et.", "Could not save the connection preference. Check account permissions and disk space."),
@@ -706,20 +906,18 @@ unsafe fn refresh(hwnd: HWND, app: &App) {
         if app.routes_page.get() && (app.route_view.get() != routeleap::routing::view_id() || doctor_changed) {
             update_routes(hwnd, app);
         }
-        if app.doctor_page.get() && app.report.borrow().is_none() && doctor_changed {
-            ShowWindow(GetDlgItem(hwnd, DOCTOR_CANCEL as _), if routeleap::doctor::observing() { SW_SHOWNA } else { SW_HIDE });
-            text(GetDlgItem(hwnd, DOCTOR_TEXT as _), &doctor_detail());
+        if app.doctor_page.get() && app.report.borrow().is_none()
+            && (doctor_changed || previous.is_none_or(|s| s.session.health != snapshot.session.health)) {
+            render_doctor(hwnd, app);
         }
         let learning = routeleap::routing::learning();
         SendMessageW(GetDlgItem(hwnd, LEARNING as _), BM_SETCHECK, if learning { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
         text(GetDlgItem(hwnd, LEARNING as _), if learning { tr("Akıllı öğrenme: Açık", "Smart learning: On") } else { tr("Akıllı öğrenme: Kapalı", "Smart learning: Off") });
-        text(GetDlgItem(hwnd, LEARNING_SUMMARY as _), &format!("{} · {} {}", if learning { tr("Açık Yol", "Open route") } else { tr("Kapalı", "Off") }, app.saved_count.get(), tr("kayıt", "saved")));
-        if let Some(kind) = snapshot.error {
-            app.last_error.set(Some((kind, snapshot.failure)));
-        }
+        text(GetDlgItem(hwnd, LEARNING_SUMMARY as _), &format!("{} · {}", tr("Yollar", "Routes"), app.saved_count.get()));
         let changed = previous.is_none_or(|s| s.state != snapshot.state || s.error != snapshot.error
             || s.failure != snapshot.failure || s.wanted != snapshot.wanted
-            || s.manually_stopped != snapshot.manually_stopped || s.retry_secs != snapshot.retry_secs);
+            || s.manually_stopped != snapshot.manually_stopped || s.retry_secs != snapshot.retry_secs
+            || s.session.health != snapshot.session.health || s.checks != snapshot.checks || s.recent != snapshot.recent);
         tray::sync(hwnd, app, changed);
         let now = std::time::SystemTime::now();
         let age = snapshot.last_success.and_then(|t| now.duration_since(t).ok())
@@ -730,16 +928,23 @@ unsafe fn refresh(hwnd: HWND, app: &App) {
         if previous == Some(snapshot) && !routes_changed { return; }
         let stopped = idle(snapshot.state);
         if changed || (routes_changed && snapshot.state == State::Active) {
-            status::render(hwnd, snapshot, app.active.get().is_some(), app.filled.get().contains(&true), routeleap::routing::internet());
+            status::render(hwnd, snapshot, app.active.get().is_some(), app.filled.get().contains(&true));
+            if app.restoring.get() { EnableWindow(app.toggle, 0); }
+            if app.doctor_page.get() { doctor_actions(hwnd, app); }
         }
         if previous.is_none_or(|s| s.state != snapshot.state || can_retry(s) != can_retry(snapshot)) {
             if !app.settings.get() { status::actions(hwnd, app.scale.get(), can_retry(snapshot)); }
             let name = match app.active.get() {
                 Some(n) => format!("{} {n}   ·   {}", tr("Yerel profil", "Local profile"), tr("Kayıtlı", "Saved")),
                 None if !stopped => tr("Seçili profil bekleniyor", "Waiting for selected profile").into(),
-                None => tr("Kendi .conf dosyamı seç…", "Choose my .conf file…").into(),
+                None => tr("Kendi profilini kullan", "Use your own profile").into(),
             };
-            text(GetDlgItem(hwnd, CURRENT as _), &name);
+            let current = GetDlgItem(hwnd, CURRENT as _);
+            // On the first run, Connect opens the two choices exactly once.
+            if !app.settings.get() {
+                ShowWindow(current, if app.filled.get().contains(&true) { SW_SHOWNA } else { SW_HIDE });
+            }
+            text(current, &name);
             EnableWindow(GetDlgItem(hwnd, CURRENT as _), (stopped || app.active.get().is_some()).into());
             InvalidateRect(hwnd, null(), 0);
         }
@@ -784,17 +989,17 @@ unsafe fn refresh_profiles(app: &App) {
 unsafe fn load_profiles(app: &App, background: bool) {
     unsafe {
         let current = slot(app);
-        let (active, filled) = match profiles::slots() {
+        let (active, slots) = match profiles::slots() {
             Ok(profiles) => profiles,
             Err(e) => {
                 if !background { error(GetParent(app.slots), e); }
                 return;
             }
         };
-        if background && active == app.active.get() && filled == app.filled.get()
+        if background && active == app.active.get() && *app.profile_slots.borrow() == slots
             && SendMessageW(app.slots, CB_GETCOUNT, 0, 0) > 0 { return; }
         let current = if background { active.unwrap_or(current) } else { current };
-        app.filled.set(filled);
+        app.filled.set(slots.each_ref().map(Option::is_some));
         app.active.set(active);
         app.last.set(None);
         SendMessageW(app.slots, CB_RESETCONTENT, 0, 0);
@@ -802,10 +1007,10 @@ unsafe fn load_profiles(app: &App, background: bool) {
             let s = format!(
                 "{}  ·  {}{}",
                 n,
-                if filled[usize::from(n - 1)] {
-                    tr("Profil", "Profile")
-                } else {
-                    tr("Boş", "Empty")
+                match &slots[usize::from(n - 1)] {
+                    Some(slot) if !slot.name.is_empty() => slot.name.as_str(),
+                    Some(_) => tr("Profil", "Profile"),
+                    None => tr("Boş", "Empty"),
                 },
                 if active == Some(n) {
                     tr("  (seçili)", "  (selected)")
@@ -815,19 +1020,114 @@ unsafe fn load_profiles(app: &App, background: bool) {
             );
             SendMessageW(app.slots, CB_ADDSTRING, 0, wide(&s).as_ptr() as isize);
         }
+        app.profile_slots.replace(slots);
         SendMessageW(app.slots, CB_SETCURSEL, (current - 1) as usize, 0);
     }
 }
 
-unsafe fn refresh_preferences(hwnd: HWND) {
+unsafe fn refresh_preferences(hwnd: HWND, app: &App) {
     unsafe {
-        status::preferences(hwnd, crate::daily::startup(None).unwrap_or(false));
+        let startup = crate::daily::startup(None).unwrap_or(false);
+        status::preferences(hwnd, startup);
+        app.discord.recheck(hwnd, app, startup);
     }
 }
-fn doctor_detail() -> String {
-    format!("{}\r\n\r\n{}", routeleap::doctor::message(EN.get()), tr(
-        "Bağlanmadan önce açık uygulamaların bağlantılarını yeniden başlatmanız gerekebilir.",
-        "You may need to restart connections in applications that were open before connecting."))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckProblem { Offline, Cooldown, Gone, AppPath, Start, Interrupted, Unexpected }
+
+impl CheckProblem {
+    fn from_error(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::NotConnected => Self::Offline,
+            io::ErrorKind::WouldBlock => Self::Cooldown,
+            io::ErrorKind::InvalidInput => Self::Gone,
+            io::ErrorKind::Interrupted => Self::Interrupted,
+            _ => Self::Unexpected,
+        }
+    }
+
+    fn explain(self) -> &'static str {
+        match self {
+            Self::Offline => tr("Tünel hazır olmadığı için HTTPS denetimi başlatılamadı. Ana ekranda Bağlan’ı seçip yeniden deneyin.",
+                "The tunnel is not ready, so the HTTPS check could not start. Choose Connect on the home screen and retry."),
+            Self::Cooldown => tr("Yeni denetim başlatılmadı. Önceki denetim sürüyor veya bekleme süresi henüz dolmadı. Biraz bekleyip Yeniden dene’yi seçin.",
+                "No new check started. The previous check is still running or its cooldown has not expired. Wait a moment and select Retry."),
+            Self::Gone => tr("Seçilen kayıt değişti veya kaldırıldı. Yollar'dan güncel kaydı seçin.",
+                "The selected record changed or was removed. Select the current record in Routes."),
+            Self::AppPath => tr("Uygulama dosyası bilinmiyor. Yollar'dan tam .exe dosyasını ekleyin.",
+                "The application file is unknown. Add the exact .exe under Routes."),
+            Self::Start => tr("Denetim işi başlatılamadı. Kullanılmayan uygulamaları kapatıp yeniden deneyin.",
+                "The diagnostic task could not start. Close unused apps and retry."),
+            Self::Interrupted => tr("Denetim kesildi veya ağ değişti. Güncel bağlantıda yeniden deneyin.",
+                "The check was interrupted or the network changed. Retry on the current connection."),
+            Self::Unexpected => tr("Denetim tamamlanamadı; kesin neden bilinmiyor. Yeniden deneyin veya oturum raporunu inceleyin.",
+                "The check could not finish; the exact cause is unknown. Retry or review the session report."),
+        }
+    }
+}
+
+// Describe the test that was actually requested, not a later panel snapshot.
+#[derive(Clone, Copy)]
+struct DoctorRun {
+    generation: u64,
+    state: State,
+    profile: bool,
+}
+
+impl DoctorRun {
+    fn hint(self) -> &'static str {
+        match self.state {
+            State::Active => tr("Yerel denetim ve HTTPS tünel testi · İçerik saklanmaz.", "Local checks and tunnel HTTPS test · No content saved."),
+            State::Starting | State::Waiting | State::Retrying => tr("Bağlantı hazırlanıyordu. Yalnızca yerel denetim yapıldı. Tünel hazır olunca yeniden dene.", "The connection was starting. Only local checks ran. Retry once the tunnel is ready."),
+            _ if !self.profile => tr("Seçili profil yok. Tünel atlandı. Ana ekranda Bağlan’ı seçerek profil oluştur veya içe aktar.", "No profile selected. Tunnel skipped. Choose Connect to create or import a profile."),
+            _ => tr("Tünel kapalıydı; yalnızca yerel denetim yapıldı. Tünel testi için bağlanıp yeniden dene.", "The tunnel was off; only local checks ran. Connect and retry to test the tunnel."),
+        }
+    }
+}
+
+fn doctor_problem(app: &App) -> Option<CheckProblem> {
+    if app.doctor_run.get().is_some_and(|run| run.generation != routeleap::doctor::network_checks().generation) {
+        return Some(CheckProblem::Interrupted);
+    }
+    app.doctor_problem.get()
+}
+
+fn doctor_detail(app: &App) -> String {
+    if app.doctor_job.borrow().is_some() {
+        tr("Denetim sürüyor…", "Checking…").to_owned()
+    } else if let Some(problem) = doctor_problem(app) {
+        problem.explain().to_owned()
+    } else {
+        let mut msg = routeleap::doctor::message(EN.get());
+        if app.doctor_action.get() == DOCTOR && let Some(run) = app.doctor_run.get() {
+            msg = format!("{}\r\n\r\n{msg}", run.hint());
+        }
+        msg
+    }
+}
+
+unsafe fn render_doctor(hwnd: HWND, app: &App) {
+    unsafe {
+        doctor_actions(hwnd, app);
+        text(GetDlgItem(hwnd, DOCTOR_COPY as _), tr("Anonim özeti kopyala", "Copy anonymous summary"));
+        text(GetDlgItem(hwnd, DOCTOR_TEXT as _), &doctor_detail(app));
+    }
+}
+
+
+unsafe fn doctor_actions(hwnd: HWND, app: &App) {
+    let diagnostics = app.report.borrow().is_none();
+    let observing = routeleap::doctor::observing();
+    let tunnel = app.last.get().is_some_and(|s| matches!(s.state, State::Starting | State::Active));
+    let busy = app.doctor_job.borrow().is_some() || routeleap::doctor::checking();
+    for (id, show) in [(DOCTOR_CANCEL, observing), (DOCTOR_RETRY, !observing),
+                       (DOCTOR_NETWORK, !observing), (DOCTOR_TUNNEL, !observing && tunnel)] {
+        unsafe {
+            let control = GetDlgItem(hwnd, id as _);
+            ShowWindow(control, if diagnostics && show { SW_SHOWNA } else { SW_HIDE });
+            EnableWindow(control, (id == DOCTOR_CANCEL || !busy).into());
+        }
+    }
 }
 
 unsafe fn doctor_page(hwnd: HWND, app: &App, report: Option<String>) {
@@ -839,17 +1139,19 @@ unsafe fn doctor_page(hwnd: HWND, app: &App, report: Option<String>) {
         app.report.replace(report);
         for &(child, ..) in &app.controls {
             let id = GetDlgCtrlID(child) as usize;
-            let visible = matches!(id, TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | DOCTOR_TEXT | DOCTOR_COPY)
-                || (id == DOCTOR_CANCEL && !health && routeleap::doctor::observing());
+            let visible = matches!(id, TITLE | VERSION | SETTINGS | QUIT | HEALTH | ROUTES | DOCTOR | RECOVER | DOCTOR_TITLE | DOCTOR_TEXT | DOCTOR_COPY);
             ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
         }
+        doctor_actions(hwnd, app);
+        text(GetDlgItem(hwnd, DOCTOR_TITLE as _), if health { tr("Oturum raporu", "Session report") } else { tr("Bağlantı Doktoru", "Connection Doctor") });
+        EnableWindow(GetDlgItem(hwnd, SETTINGS as _), 1);
         text(GetDlgItem(hwnd, SETTINGS as _), tr("Geri", "Back"));
         text(GetDlgItem(hwnd, DOCTOR_COPY as _), if health { tr("Raporu kopyala", "Copy report") }
             else { tr("Anonim teşhis özeti kopyala", "Copy anonymous diagnostic summary") });
         if let Some(report) = app.report.borrow().as_deref() {
             text(GetDlgItem(hwnd, DOCTOR_TEXT as _), report);
         } else {
-            text(GetDlgItem(hwnd, DOCTOR_TEXT as _), &doctor_detail());
+            render_doctor(hwnd, app);
         }
         InvalidateRect(hwnd, null(), 0);
         SetFocus(GetDlgItem(hwnd, DOCTOR_TEXT as _));
@@ -861,39 +1163,92 @@ unsafe fn finish_doctor(hwnd: HWND, app: &App) {
         let finished = app.doctor_job.borrow().as_ref().is_some_and(|job| job.is_finished());
         if finished {
             let job = app.doctor_job.borrow_mut().take().unwrap();
-            match job.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => { message(hwnd, tr("Denetim sürüyor veya site bekleme süresi istedi. Daha sonra yeniden deneyin.", "A check is running or the site requested a cooldown. Try again later."), MB_OK | MB_ICONWARNING); }
-                Ok(Err(_)) | Err(_) => { message(hwnd, tr("Tanılama tamamlanamadı. Yeniden dene.", "Diagnostics could not finish. Try again."), MB_OK | MB_ICONWARNING); }
-            }
-            if app.doctor_page.get() && app.report.borrow().is_none() { text(GetDlgItem(hwnd, DOCTOR_TEXT as _), &doctor_detail()); }
+            app.doctor_problem.set(match job.join() {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(CheckProblem::from_error(e.kind())),
+                Err(_) => Some(CheckProblem::Unexpected),
+            });
+            if app.doctor_page.get() && app.report.borrow().is_none() { render_doctor(hwnd, app); }
         }
     }
 }
 
-unsafe fn start_doctor(hwnd: HWND, app: &App, target: Option<routeleap::routing::Key>) {
+unsafe fn start_doctor(hwnd: HWND, app: &App, action: usize, target: Option<routeleap::routing::Key>) {
     unsafe {
-        if routeleap::doctor::observing() { doctor_page(hwnd, app, None); return; }
-        if app.doctor_job.borrow().is_some() {
-            message(hwnd, tr("Tanılama zaten sürüyor.", "Diagnostics are already running."), MB_OK | MB_ICONINFORMATION);
+        if routeleap::doctor::observing() || app.doctor_job.borrow().is_some() || routeleap::doctor::checking() {
+            doctor_page(hwnd, app, None);
             return;
         }
-        if let Some(key) = target.as_ref().filter(|k| k.app) {
+        let (action, target) = if action == DOCTOR_RETRY {
+            (app.doctor_action.get(), app.doctor_target.borrow().clone())
+        } else {
+            (action, target)
+        };
+        let snapshot = app.engine.borrow().snapshot();
+        let generation = snapshot.checks.generation;
+        let run = DoctorRun { generation, state: snapshot.state, profile: app.active.get().is_some() };
+        if action == DOCTOR {
+            app.doctor_action.set(action);
+            app.doctor_run.set(Some(run));
+            app.doctor_target.replace(None);
+            app.doctor_problem.set(None);
+            let connected = run.state == State::Active;
+            match std::thread::Builder::new().spawn(move || {
+                routeleap::doctor::inspect_local()?;
+                if connected { routeleap::doctor::request(None, generation)?; }
+                Ok(())
+            }) {
+                Ok(job) => *app.doctor_job.borrow_mut() = Some(job),
+                Err(_) => app.doctor_problem.set(Some(CheckProblem::Start)),
+            }
+            doctor_page(hwnd, app, None);
+            return;
+        }
+        if action == DOCTOR_NETWORK {
+            if message(hwnd, tr(
+                "İki kontrol hedefine Windows DNS ve HTTPS isteği gönderilsin mi? Bu panel açıkken şimdi, bağlantı ve ağ değişiminde önce/sonra, gerekirse tekrar ve bağlantı kesilince karşılaştırılır. İçerik saklanmaz. Hayır, bu izni iptal eder.",
+                "Allow Windows DNS and HTTPS tests to two controls now and before/after connection or network changes, on failure and after disconnect while this panel runs? No content is stored. No revokes this permission."
+            ), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES {
+                routeleap::doctor::revoke_network();
+                return;
+            }
+        } else if let Some(key) = target.as_ref().filter(|k| k.app) {
             if key.hash.is_none() {
-                message(hwnd, tr("Önce uygulamayı tam dosyasından ekleyin.", "Add the exact application file first."), MB_OK | MB_ICONINFORMATION);
+                app.doctor_action.set(action);
+                app.doctor_run.set(Some(run));
+                app.doctor_target.replace(target.clone());
+                app.doctor_problem.set(Some(CheckProblem::AppPath));
+                doctor_page(hwnd, app, None);
                 return;
             }
             let prompt = format!("{}\n{}", key.label(), tr("Uygulamayı 60 saniye gözlemle? Yalnızca geçici trafik sayaçları tutulur. İçerik kaydedilmez.", "Observe this application for 60 seconds? Only temporary traffic counters are kept. No content is recorded."));
             if message(hwnd, &prompt, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES { return; }
             let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
-            if index < 0 || !app.route_rows.borrow().get(index as usize).is_some_and(|row| row.contains(key)) { return; }
-        } else if message(hwnd, tr(
-            "Tanılama için HTTPS GET isteği gönderilsin mi? Yönlendirmeler izlenmez; içerik kaydedilmez.",
-            "Send an HTTPS GET request for diagnostics? Redirects are not followed and content is not recorded."
-        ), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES {
+            if !app.doctor_page.get() && (index < 0 || !app.route_rows.borrow().get(index as usize).is_some_and(|row| row.contains(key))) {
+                app.doctor_action.set(action);
+                app.doctor_run.set(Some(run));
+                app.doctor_target.replace(target.clone());
+                app.doctor_problem.set(Some(CheckProblem::Gone));
+                doctor_page(hwnd, app, None);
+                return;
+            }
+        }
+        app.doctor_action.set(action);
+        app.doctor_run.set(Some(run));
+        app.doctor_target.replace(target.clone());
+        if app.restoring.get() || generation != routeleap::doctor::network_checks().generation {
+            app.doctor_problem.set(Some(CheckProblem::Interrupted));
+            doctor_page(hwnd, app, None);
             return;
         }
-        *app.doctor_job.borrow_mut() = Some(std::thread::spawn(move || routeleap::doctor::request(target)));
+        app.doctor_problem.set(None);
+        match std::thread::Builder::new().spawn(move || {
+            if action == DOCTOR_NETWORK { routeleap::doctor::inspect_network(generation) }
+            else { routeleap::doctor::request(target, generation) }
+        }) {
+            Ok(job) => *app.doctor_job.borrow_mut() = Some(job),
+            Err(_) => app.doctor_problem.set(Some(CheckProblem::Start)),
+        }
         doctor_page(hwnd, app, None);
     }
 }
@@ -1080,9 +1435,10 @@ unsafe fn filter_menu(hwnd: HWND) {
     }
 }
 
-unsafe fn import(hwnd: HWND, app: &App, path: PathBuf) {
+unsafe fn import(hwnd: HWND, app: &App, path: PathBuf, requested_connect: bool) {
     unsafe {
-        if app.enrollment.borrow().is_some() || !matches!(
+        let epoch = app.stop_epoch.get();
+        if app.restoring.get() || app.enrollment.borrow().is_some() || !matches!(
             app.engine.borrow_mut().snapshot().state,
             State::Off | State::Failed
         ) {
@@ -1091,7 +1447,7 @@ unsafe fn import(hwnd: HWND, app: &App, path: PathBuf) {
         let first = !app.settings.get() && app.active.get().is_none();
         let n = if first {
             match profiles::slots() {
-                Ok((None, filled)) => match filled.iter().position(|&used| !used) {
+                Ok((None, slots)) => match slots.iter().position(Option::is_none) {
                     Some(i) => i as u8 + 1,
                     None => {
                         page(hwnd, app, true);
@@ -1111,25 +1467,18 @@ unsafe fn import(hwnd: HWND, app: &App, path: PathBuf) {
         } else {
             slot(app)
         };
-        if !first && profiles::exists(n)
-            && message(
-                hwnd,
-                tr(
-                    "Seçili profil değiştirilsin mi?",
-                    "Replace the selected profile?",
-                ),
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-            ) != IDYES
-        {
-            return;
-        }
-        let result = if first {
-            profiles::import_first(n, &path)
-        } else {
-            profiles::import(n, &path)
-        };
-        if let Err(e) = result {
-            if e.kind() == io::ErrorKind::AlreadyExists {
+        let previous = if first { None } else { app.profile_slots.borrow()[usize::from(n - 1)].clone() };
+        let Some(choice) = dialogs::import_choice(requested_connect && first, || {
+            dialogs::profile(hwnd, n, previous.as_ref())
+        }) else { return };
+        if app.stop_epoch.get() != epoch || app.restoring.get()
+            || !idle(app.engine.borrow_mut().snapshot().state) { return; }
+        if let Err(e) = profiles::import(n, &path, first, previous.as_ref(), choice.name) {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                message(hwnd, tr("Profil listesi değişti. Yuvayı yeniden seç.", "Profiles changed. Select the slot again."), MB_OK | MB_ICONWARNING);
+                refresh_profiles(app);
+                refresh(hwnd, app);
+            } else if e.kind() == io::ErrorKind::AlreadyExists {
                 message(
                     hwnd,
                     tr(
@@ -1146,13 +1495,14 @@ unsafe fn import(hwnd: HWND, app: &App, path: PathBuf) {
         refresh_profiles(app);
         SendMessageW(app.slots, CB_SETCURSEL, (n - 1) as usize, 0);
         page(hwnd, app, false);
-        if first && app.active.get() == Some(n) {
+        if choice.connect && app.stop_epoch.get() == epoch && !app.restoring.get() && app.active.get() == Some(n) {
             connect(hwnd, app);
         }
         refresh(hwnd, app);
     }
 }
 unsafe fn connect(hwnd: HWND, app: &App) {
+    if app.restoring.get() { return; }
     unsafe {
         let result = app.engine.borrow_mut().start();
         if let Err(e) = result {
@@ -1160,42 +1510,96 @@ unsafe fn connect(hwnd: HWND, app: &App) {
         }
     }
 }
-// Only a deliberate click on the acceptance command can create a device.
-// The packaged panel has a v6 controls manifest. Development builds may not.
-unsafe fn first_connection(hwnd: HWND, app: &App) {
+// The hyperlink opens only the built-in terms URL and never selects a profile.
+unsafe extern "system" fn profile_link(hwnd: HWND, msg: u32, _: WPARAM, _: LPARAM, data: isize) -> i32 {
+    let _ = data;
+    if msg == windows_sys::Win32::UI::Controls::TDN_HYPERLINK_CLICKED as u32 {
+        unsafe {
+            if windows_sys::Win32::UI::Shell::ShellExecuteW(
+                hwnd, w!("open"), w!("https://www.cloudflare.com/application/terms/"),
+                null(), null(), SW_SHOWNORMAL,
+            ) as isize <= 32 {
+                message(hwnd, "https://www.cloudflare.com/application/terms/", MB_OK);
+            }
+        }
+    }
+    0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProfileChoice { Create, Manual, Cancel }
+
+fn profile_choice(choice: i32, epoch: u64, current_epoch: u64, restoring: bool) -> ProfileChoice {
+    if epoch != current_epoch || restoring { return ProfileChoice::Cancel; }
+    match choice {
+        101 => ProfileChoice::Create,
+        103 => ProfileChoice::Manual,
+        _ => ProfileChoice::Cancel,
+    }
+}
+
+fn fallback_choice(button: i32) -> i32 {
+    match button {
+        IDYES => 101,
+        IDNO => 103,
+        _ => IDCANCEL,
+    }
+}
+
+// Development builds without v6 common controls still offer both paths.
+unsafe fn profile_fallback(hwnd: HWND, disclosure: &str) -> i32 {
+    unsafe {
+        let prompt = format!("{disclosure}\n\nhttps://www.cloudflare.com/application/terms/\n\n{}",
+            tr("Profil oluşturmak ve Cloudflare koşullarını kabul etmek için Evet'i, kendi .conf dosyanı kullanmak için Hayır'ı seç.",
+               "Choose Yes to create a profile and accept Cloudflare's terms, or No to use your own .conf file."));
+        fallback_choice(message(hwnd, &prompt, MB_YESNOCANCEL | MB_DEFBUTTON3 | MB_ICONQUESTION))
+    }
+}
+
+unsafe fn profile_dialog(hwnd: HWND, capture: bool) -> Option<i32> {
     use windows_sys::Win32::{
         System::LibraryLoader::GetProcAddress,
-        UI::Controls::{TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CANCEL_BUTTON, TDF_USE_COMMAND_LINKS},
+        UI::Controls::{TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CANCEL_BUTTON,
+            TDF_CALLBACK_TIMER, TDF_ENABLE_HYPERLINKS, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_USE_COMMAND_LINKS},
     };
     unsafe {
-        show(hwnd);
-        if app.filled.get().contains(&true) {
-            page(hwnd, app, true);
-            return;
-        }
-        page(hwnd, app, false);
-        let title = wide(tr("Bu bilgisayar için profil oluştur", "Create a profile for this PC"));
+        let title = wide(tr("Nasıl bağlanmak istersin?", "How would you like to connect?"));
         let disclosure = tr(
             "RouteLeap, Cloudflare’ın resmî istemcisi değildir. Bu deneysel seçenek Cloudflare WARP’a yeni bir cihaz kaydeder. Cloudflare IP adresini, açık anahtarını ve onay zamanını görür. Özel anahtar bu bilgisayarda şifreli saklanır.",
             "RouteLeap is not an official Cloudflare client. This experimental option registers a new WARP device. Cloudflare sees your IP address, public key and consent time. Your private key stays encrypted on this PC.",
         );
-        let content = wide(disclosure);
-        let accept = wide(tr("Cloudflare koşullarını kabul et ve bağlan", "Accept Cloudflare terms and connect"));
-        let read = wide(tr("Kullanım koşullarını oku", "Read the terms of service"));
-        let manual = wide(tr("Kendi .conf dosyamı seç", "Choose my .conf file"));
+        let content = wide(tr(
+            "Profil oluşturduğunda Cloudflare WARP'a cihaz kaydı yapılır; IP adresin, açık anahtarın ve onay zamanın paylaşılır.",
+            "Creating a profile registers a device with Cloudflare WARP and shares your IP address, public key and consent time.",
+        ));
+        let details = wide(disclosure);
+        let show_details = wide(tr("Hangi bilgiler paylaşılır?", "What information is shared?"));
+        let hide_details = wide(tr("Ayrıntıları gizle", "Hide details"));
+        let terms = wide(tr(
+            "Profil oluşturarak <a href=\"terms\">Cloudflare WARP koşullarını</a> kabul edersin.",
+            "By creating a profile, you accept the <a href=\"terms\">Cloudflare WARP terms</a>.",
+        ));
+        let accept = wide(tr("Profil oluştur (Önerilen)\nRouteLeap profili hazırlar ve bağlanır.", "Create a profile (Recommended)\nRouteLeap sets up your profile and connects."));
+        let manual = wide(tr("Kendi profilini kullan\nWireGuard dosyanı (.conf) seç ve bağlan.", "Use your own profile\nChoose your WireGuard file (.conf) and connect."));
         let buttons = [
             TASKDIALOG_BUTTON { nButtonID: 101, pszButtonText: accept.as_ptr() },
-            TASKDIALOG_BUTTON { nButtonID: 102, pszButtonText: read.as_ptr() },
             TASKDIALOG_BUTTON { nButtonID: 103, pszButtonText: manual.as_ptr() },
         ];
         let config = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: hwnd,
-            dwFlags: TDF_USE_COMMAND_LINKS,
+            dwFlags: TDF_USE_COMMAND_LINKS | TDF_ENABLE_HYPERLINKS | TDF_POSITION_RELATIVE_TO_WINDOW
+                | if capture { TDF_CALLBACK_TIMER } else { 0 },
             dwCommonButtons: TDCBF_CANCEL_BUTTON,
             pszWindowTitle: w!("RouteLeap"),
             pszMainInstruction: title.as_ptr(),
             pszContent: content.as_ptr(),
+            pszFooter: terms.as_ptr(),
+            pszExpandedInformation: details.as_ptr(),
+            pszCollapsedControlText: show_details.as_ptr(),
+            pszExpandedControlText: hide_details.as_ptr(),
+            pfCallback: Some(profile_link),
+            lpCallbackData: if capture { 1 } else { 0 },
             cButtons: buttons.len() as u32,
             pButtons: buttons.as_ptr(),
             nDefaultButton: IDCANCEL,
@@ -1203,39 +1607,52 @@ unsafe fn first_connection(hwnd: HWND, app: &App) {
         };
         let mut choice = IDCANCEL;
         let module = GetModuleHandleW(w!("comctl32.dll"));
-        if let Some(proc) = GetProcAddress(module, c"TaskDialogIndirect".as_ptr().cast()) {
-            let dialog: unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32
-                = std::mem::transmute(proc);
-            if dialog(&config, &mut choice, null_mut(), null_mut()) < 0 {
-                choice = IDCANCEL;
-            }
-        } else {
-            let prompt = format!("{disclosure}\n\nhttps://www.cloudflare.com/application/terms/\n\n{}",
-                tr("Koşulları kabul edip bağlanmak istiyor musun?", "Accept these terms and connect?"));
-            if message(hwnd, &prompt, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
-                choice = 101;
-            }
+        let displayed = !module.is_null()
+            && GetProcAddress(module, c"TaskDialogIndirect".as_ptr().cast()).is_some_and(|proc| {
+                let dialog: unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32
+                    = std::mem::transmute(proc);
+                dialog(&config, &mut choice, null_mut(), null_mut()) >= 0
+            });
+        displayed.then_some(choice)
+    }
+}
+
+// Only an explicit choice can start enrollment or import.
+unsafe fn first_connection(hwnd: HWND, app: &App) {
+    unsafe {
+        if app.restoring.get() { return; }
+        let epoch = app.stop_epoch.get();
+        show(hwnd);
+        if app.filled.get().contains(&true) {
+            page(hwnd, app, true);
+            return;
         }
-        match choice {
-            102 => {
-                if windows_sys::Win32::UI::Shell::ShellExecuteW(
-                    hwnd, w!("open"), w!("https://www.cloudflare.com/application/terms/"),
-                    null(), null(), SW_SHOWNORMAL,
-                ) as isize <= 32 {
-                    message(hwnd, "https://www.cloudflare.com/application/terms/", MB_OK);
+        page(hwnd, app, false);
+        let choice = match profile_dialog(hwnd, false) {
+            Some(choice) => choice,
+            None => {
+                if app.stop_epoch.get() != epoch || app.restoring.get() { return; }
+                profile_fallback(hwnd, tr(
+                    "RouteLeap, Cloudflare’ın resmî istemcisi değildir. Bu deneysel seçenek Cloudflare WARP’a yeni bir cihaz kaydeder. Cloudflare IP adresini, açık anahtarını ve onay zamanını görür. Özel anahtar bu bilgisayarda şifreli saklanır.",
+                    "RouteLeap is not an official Cloudflare client. This experimental option registers a new WARP device. Cloudflare sees your IP address, public key and consent time. Your private key stays encrypted on this PC.",
+                ))
+            }
+        };
+        match profile_choice(choice, epoch, app.stop_epoch.get(), app.restoring.get()) {
+            ProfileChoice::Manual => {
+                if let Some(path) = choose_file(hwnd, false)
+                    && app.stop_epoch.get() == epoch
+                {
+                    import(hwnd, app, path, true);
                 }
                 return;
             }
-            103 => {
-                if let Some(path) = choose_file(hwnd, false) {
-                    import(hwnd, app, path);
-                }
-                return;
-            }
-            101 => {}
-            _ => return,
+            ProfileChoice::Create => {}
+            ProfileChoice::Cancel => return,
         }
-        let job = std::thread::Builder::new().name("profile-enrollment".into()).spawn(enroll::cloudflare);
+        let cancel = app.cancel_enrollment.clone();
+        cancel.store(false, std::sync::atomic::Ordering::Release);
+        let job = std::thread::Builder::new().name("profile-enrollment".into()).spawn(move || enroll::cloudflare(&cancel));
         match job {
             Ok(job) => app.enrollment.replace(Some(job)),
             Err(e) => return error(hwnd, e),
@@ -1264,9 +1681,10 @@ unsafe fn finish_enrollment(hwnd: HWND, app: &App) {
         }
         refresh_profiles(app);
         refresh(hwnd, app);
+        if app.cancel_enrollment.load(std::sync::atomic::Ordering::Acquire) { return; }
         let failure = match result {
+            Err(enroll::Failure::Canceled) => return,
             Ok(n) if app.active.get() == Some(n) => {
-                message(hwnd, tr("Cloudflare cihaz kaydı tamamlandı ve profil yerel olarak kaydedildi. Bu, tünel bağlantısı veya TLS doğrulaması değildir.", "Cloudflare device registration completed and the profile was saved locally. This does not establish tunnel connectivity or verify TLS."), MB_OK | MB_ICONINFORMATION);
                 SendMessageW(app.slots, CB_SETCURSEL, usize::from(n - 1), 0);
                 if app.connect_after.get() {
                     connect(hwnd, app);
@@ -1289,17 +1707,23 @@ unsafe fn finish_enrollment(hwnd: HWND, app: &App) {
                 "Cloudflare did not return a compatible WireGuard profile.",
             ).to_owned(),
         };
-        let prompt = format!("{failure}\n\n{}", tr("Kendi .conf dosyanı seçmek ister misin?", "Choose your own .conf file instead?"));
+        let epoch = app.stop_epoch.get();
+        let action = if app.connect_after.get() {
+            tr("Kendi .conf dosyanı seçip bağlanmak ister misin?", "Choose your own .conf file and connect instead?")
+        } else {
+            tr("Kendi .conf dosyanı seçmek ister misin?", "Choose your own .conf file instead?")
+        };
+        let prompt = format!("{failure}\n\n{action}");
         if message(hwnd, &prompt, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES
+            && app.stop_epoch.get() == epoch
             && let Some(path) = choose_file(hwnd, false)
+            && app.stop_epoch.get() == epoch
         {
-            if !app.connect_after.get() {
-                page(hwnd, app, true);
-            }
-            import(hwnd, app, path);
+            import(hwnd, app, path, app.connect_after.get());
         }
     }
 }
+
 
 unsafe fn tray_menu(hwnd: HWND, app: &App) -> usize {
     unsafe {
@@ -1336,24 +1760,9 @@ unsafe fn tray_menu(hwnd: HWND, app: &App) -> usize {
             if snapshot.state == State::Stopping {
                 EnableMenuItem(menu, STOP as u32, MF_BYCOMMAND | MF_GRAYED);
             }
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                RECOVER,
-                wide(tr(
-                    "Acil durdur\tCtrl+Alt+F10",
-                    "Emergency stop\tCtrl+Alt+F10",
-                ))
-                .as_ptr(),
-            );
-        } else {
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                REPAIR_DNS,
-                wide(tr("Geçici DNS kurallarını temizle…", "Clean up temporary DNS rules…")).as_ptr(),
-            );
         }
+        AppendMenuW(menu, MF_STRING, RECOVER, wide(restore::label(app.hotkey.get(), true)).as_ptr());
+        AppendMenuW(menu, MF_STRING, DOCTOR, wide(tr("Bağlantı Doktoru", "Connection Doctor")).as_ptr());
         let enabled = crate::daily::startup(None).unwrap_or(false);
         AppendMenuW(
             menu,
@@ -1386,18 +1795,6 @@ unsafe fn tray_menu(hwnd: HWND, app: &App) -> usize {
         selected
     }
 }
-unsafe fn confirm_all(hwnd: HWND, name: &str) -> io::Result<()> {
-    let (count, revision) = routeleap::routing::all_matches(name)?;
-    let question = if EN.get() {
-        format!("Always use the direct path for ALL installations named {name}?\n{count} saved matches and any future installations will be affected.")
-    } else {
-        format!("{name} adlı TÜM kurulumlar her zaman doğrudan bağlansın mı?\nKayıtlı {count} eşleşme ve gelecekteki kurulumlar etkilenecek.")
-    };
-    if unsafe { message(hwnd, &question, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) } == IDYES {
-        routeleap::routing::exclude_all(name, revision)?;
-    }
-    Ok(())
-}
 
 unsafe fn row_actions(hwnd: HWND, app: &App, key: &routeleap::routing::Key) -> io::Result<()> {
     use routeleap::routing;
@@ -1422,13 +1819,24 @@ unsafe fn row_actions(hwnd: HWND, app: &App, key: &routeleap::routing::Key) -> i
         DestroyMenu(menu);
         let selected = || {
             let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
-            index >= 0 && app.exceptions_page.get() == exception
-                && app.route_rows.borrow().get(index as usize).is_some_and(|row| row.contains(key))
+            app.routes_page.get() && index >= 0 && app.exceptions_page.get() == exception
+                && app.route_rows.borrow().get(index as usize).is_some_and(|row| !row.protected && row.contains(key))
         };
         if !selected() { return Ok(()); }
         match action {
             1 | 2 => routing::change_row(key, exception, action == 2),
-            3 => confirm_all(hwnd, &key.name),
+            3 => {
+                let (count, revision) = routing::all_matches(&key.name)?;
+                let prompt = if EN.get() {
+                    format!("Always use the direct path for ALL installations named {}?\n{count} saved matches and any future installations will be affected.", key.name)
+                } else {
+                    format!("{} adlı TÜM kurulumlar her zaman doğrudan bağlansın mı?\nKayıtlı {count} eşleşme ve gelecekteki kurulumlar etkilenecek.", key.name)
+                };
+                if message(hwnd, &prompt, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES && selected() {
+                    routing::exclude_all(&key.name, revision)?;
+                }
+                Ok(())
+            }
             4 => {
                 let original = if routing::needs_original(key, exception)? {
                     if message(hwnd, tr(
@@ -1455,12 +1863,15 @@ unsafe fn row_actions(hwnd: HWND, app: &App, key: &routeleap::routing::Key) -> i
 unsafe fn dispatch(hwnd: HWND, app: &App, launch: Launch) {
     unsafe {
         let state = app.engine.borrow_mut().snapshot().state;
-        if launch != Launch::Login { show(hwnd); }
-        if app.enrollment.borrow().is_some() { return; }
+        if !launch.background() { show(hwnd); }
+        if app.enrollment.borrow().is_some() || app.restoring.get() { return; }
         match launch.request(state, app.active.get().is_some()) {
             Request::Show => return,
             Request::Ensure => {
-                let result = app.engine.borrow_mut().ensure_connected();
+                let result = app.engine.borrow_mut().ensure_connected(launch == Launch::Login);
+                if launch == Launch::Login && result.is_ok() {
+                    app.discord.login(hwnd, app);
+                }
                 if let Err(e) = result {
                     show(hwnd);
                     error(hwnd, e);
@@ -1475,13 +1886,24 @@ unsafe fn dispatch(hwnd: HWND, app: &App, launch: Launch) {
 
 unsafe fn manual_stop(hwnd: HWND, app: &App, emergency: bool) {
     // Don't let a queued explicit Connect or a late enrollment restart us.
+    app.stop_epoch.set(app.stop_epoch.get().wrapping_add(1));
     app.inbox.take(Launch::Connect);
+    app.inbox.take(Launch::Login);
+    app.inbox.take(Launch::Resume);
+    app.discord.cancel();
+    unsafe { app.discord.render(hwnd, app); }
     app.connect_after.set(false);
+    app.cancel_enrollment.store(true, std::sync::atomic::Ordering::Release);
     let result = app.engine.borrow_mut().stop();
     unsafe {
-        if emergency && crate::automatic::emergency_stop().is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
-            message(hwnd, tr("Acil durdurma doğrulanamadı. Oturum raporunu kontrol et.",
-                "Emergency stop unconfirmed. Check the session report."), MB_OK | MB_ICONWARNING);
+        if emergency {
+            app.restoring.set(true);
+            restore::render(hwnd, app);
+            EnableWindow(app.toggle, 0);
+            if crate::automatic::emergency_stop().is_err() {
+                message(hwnd, tr("İşçiye acil sinyal iletilemedi. Normal durdurma ve temizlik bekleniyor.",
+                    "Worker signal failed. Waiting for normal shutdown and cleanup."), MB_OK | MB_ICONWARNING);
+            }
         }
         if let Err(e) = result {
             message(hwnd, failure_text(e.kind(), Failure::Storage), MB_OK | MB_ICONWARNING);
@@ -1489,13 +1911,56 @@ unsafe fn manual_stop(hwnd: HWND, app: &App, emergency: bool) {
     }
 }
 
+unsafe fn queued_command(hwnd: HWND, app: &App, id: usize) -> bool {
+    unsafe {
+        if matches!(id, ROUTE_REMOVE | DIAGNOSE | COVER) {
+            let Some((action, exceptions, row)) = app.route_pending.take() else { return false };
+            if action != id || exceptions != app.exceptions_page.get()
+                || selected_route(hwnd, app).is_none_or(|current| !current.same_target(&row))
+            { return false; }
+        }
+        command(hwnd, app, id)
+    }
+}
+
+unsafe fn route_key(hwnd: HWND, app: &App, key: usize, ctrl: bool) -> bool {
+    if !app.routes_page.get() { return false; }
+    unsafe {
+        let search = GetDlgItem(hwnd, ROUTE_SEARCH as _);
+        if ctrl && key == usize::from(b'F') {
+            SetFocus(search);
+            SendMessageW(search, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+            return true;
+        }
+        if GetFocus() != search { return false; }
+        if key == VK_ESCAPE as usize && GetWindowTextLengthW(search) > 0 {
+            text(search, "");
+            return true;
+        }
+        if key != VK_RETURN as usize { return false; }
+        let list = GetDlgItem(hwnd, ROUTE_LIST as _);
+        if SendMessageW(list, LB_GETCOUNT, 0, 0) > 0 {
+            if SendMessageW(list, LB_GETCURSEL, 0, 0) < 0 {
+                SendMessageW(list, LB_SETCURSEL, 0, 0);
+            }
+            route_selection(hwnd, app);
+            SetFocus(list);
+        }
+        true
+    }
+}
+
 unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
     unsafe {
         // A dialog or a queued command can outlive the state that enabled it.
+        if app.restoring.get() && matches!(id, TOGGLE | DISCORD_STARTUP | DISCORD_CHECK | TRY_NOW | IMPORT | SELECT | DELETE | MAINTENANCE | DOCTOR_NETWORK | DOCTOR_TUNNEL) {
+            return false;
+        }
         if matches!(id, SELECT | DELETE) && !idle(app.engine.borrow_mut().snapshot().state) {
             return false;
         }
-        if app.enrollment.borrow().is_some() && !matches!(id, QUIT | UPDATE_EXIT | SHOW) {
+        if app.enrollment.borrow().is_some()
+            && !matches!(id, QUIT | UPDATE_EXIT | SHOW | DOCTOR | DOCTOR_RETRY | DOCTOR_NETWORK | DOCTOR_COPY | SETTINGS) {
             if matches!(id, TOGGLE | STOP | RECOVER) {
                 manual_stop(hwnd, app, id == RECOVER);
                 text(app.toggle, tr("Yalnızca kaydedilecek", "Saving only"));
@@ -1514,34 +1979,38 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 route_page(hwnd, app);
                 return false;
             }
-            DOCTOR => {
-                start_doctor(hwnd, app, None);
+            DOCTOR | DOCTOR_RETRY | DOCTOR_NETWORK | DOCTOR_TUNNEL => {
+                if id == DOCTOR { show(hwnd); }
+                start_doctor(hwnd, app, id, None);
                 return false;
             }
             DOCTOR_CANCEL => {
+                if !app.doctor_page.get() || app.report.borrow().is_some() { return false; }
                 routeleap::doctor::cancel_observation();
                 refresh(hwnd, app);
                 return false;
             }
             ROUTE_LIST => {
-                let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
-                let is_app = index >= 0 && app.route_rows.borrow().get(index as usize).is_some_and(|row| row.key.app);
-                text(GetDlgItem(hwnd, DIAGNOSE as _), if is_app {
-                    tr("Uygulamayı gözlemle", "Observe application")
-                } else { tr("Tanıla ve Onar", "Diagnose and repair") });
+                route_selection(hwnd, app);
                 return false;
             }
             DOCTOR_COPY => {
-                if copy_summary(hwnd, app.report.borrow().as_deref()).is_err() {
-                    message(hwnd, tr("Özet panoya kopyalanamadı.", "Could not copy the summary to the clipboard."), MB_OK | MB_ICONWARNING);
-                } else {
-                    message(hwnd, tr("Panoya kopyalandı.", "Copied to the clipboard."), MB_OK | MB_ICONINFORMATION);
-                }
+                let report = app.report.borrow();
+                let issue = doctor_problem(app).map(|problem|
+                    format!("RouteLeap {}\r\nDoctor: {problem:?}", env!("CARGO_PKG_VERSION")));
+                let pending = app.doctor_job.borrow().is_some().then_some("RouteLeap\r\nDoctor: starting");
+                let result = copy_summary(hwnd, report.as_deref().or(pending).or(issue.as_deref()));
+                text(GetDlgItem(hwnd, DOCTOR_COPY as _), if result.is_ok() {
+                    tr("Kopyalandı · Tekrar kopyala", "Copied · Copy again")
+                } else { tr("Pano kullanılamıyor · Yeniden dene", "Clipboard unavailable · Retry") });
                 return false;
             }
             ADD_APP => {
+                if !app.routes_page.get() { return false; }
+                let exception = app.exceptions_page.get();
                 if let Some(path) = choose_app(hwnd) {
-                    match routeleap::routing::add_app(&path, app.exceptions_page.get()) {
+                    if !app.routes_page.get() || app.exceptions_page.get() != exception { return false; }
+                    match routeleap::routing::add_app(&path, exception) {
                         Ok(()) => update_routes(hwnd, app),
                         Err(e) => error(hwnd, e),
                     }
@@ -1549,16 +2018,17 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 return false;
             }
             DIAGNOSE | COVER => {
-                let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
-                let selected = if index >= 0 { app.route_rows.borrow().get(index as usize).cloned() } else { None };
+                if !app.routes_page.get() || app.exceptions_page.get() { return false; }
+                let selected = selected_route(hwnd, app);
                 if let Some(row) = selected {
                     let Some(key) = row.target(hwnd, app, id) else { return false };
                     let name = &key.name;
                     if id == DIAGNOSE {
-                        start_doctor(hwnd, app, Some(key));
+                        start_doctor(hwnd, app, id, Some(key));
                     } else if key.app {
                         message(hwnd, tr("Alt alan adları yalnızca siteler için kapsanabilir.", "Subdomains apply only to sites."), MB_OK | MB_ICONINFORMATION);
                     } else if message(hwnd, tr("Bu sitenin tüm alt alan adları da kapsansın mı?", "Include all subdomains of this site?"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES {
+                        if app.exceptions_page.get() || selected_route(hwnd, app).is_none_or(|current| !current.same_target(&row)) { return false; }
                         if let Err(e) = routeleap::routing::cover(name) { error(hwnd, e); }
                         update_routes(hwnd, app);
                     }
@@ -1577,8 +2047,12 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 return false;
             }
             ROUTE_ACTIVE | ROUTE_EXCEPTIONS => {
+                if !app.routes_page.get() || route_tab_selected(id, app.exceptions_page.get()) { return false; }
+                app.route_rows.borrow_mut().clear();
+                SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_RESETCONTENT, 0, 0);
                 app.exceptions_page.set(id == ROUTE_EXCEPTIONS);
                 text(GetDlgItem(hwnd, ROUTE_SEARCH as _), "");
+                text(GetDlgItem(hwnd, ROUTE_INPUT as _), "");
                 route_page(hwnd, app);
                 return false;
             }
@@ -1587,11 +2061,13 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 return false;
             }
             ROUTE_REFRESH => {
+                if !app.routes_page.get() { return false; }
                 routeleap::routing::request_sample();
                 update_routes(hwnd, app);
                 return false;
             }
             ROUTE_ADD => {
+                if !app.routes_page.get() { return false; }
                 let input = GetDlgItem(hwnd, ROUTE_INPUT as _);
                 let mut value = [0u16; 254];
                 let len = GetWindowTextW(input, value.as_mut_ptr(), value.len() as i32);
@@ -1599,7 +2075,21 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 let name = name.trim();
                 let is_app = name.to_ascii_lowercase().ends_with(".exe");
                 let result = if app.exceptions_page.get() {
-                    if is_app { confirm_all(hwnd, name) } else { routeleap::routing::exclude_site(name) }
+                    if is_app {
+                        match routeleap::routing::all_matches(name) {
+                            Ok((count, revision)) => {
+                                let prompt = if EN.get() {
+                                    format!("Always use the direct path for ALL installations named {name}?\n{count} saved matches and any future installations will be affected.")
+                                } else {
+                                    format!("{name} adlı TÜM kurulumlar her zaman doğrudan bağlansın mı?\nKayıtlı {count} eşleşme ve gelecekteki kurulumlar etkilenecek.")
+                                };
+                                if message(hwnd, &prompt, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES
+                                    || !app.routes_page.get() || !app.exceptions_page.get() { return false; }
+                                routeleap::routing::exclude_all(name, revision)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else { routeleap::routing::exclude_site(name) }
                 } else {
                     routeleap::routing::add_site(name)
                 };
@@ -1622,8 +2112,7 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 return false;
             }
             ROUTE_REMOVE => {
-                let index = SendMessageW(GetDlgItem(hwnd, ROUTE_LIST as _), LB_GETCURSEL, 0, 0);
-                let selected = if index >= 0 { app.route_rows.borrow().get(index as usize).cloned() } else { None };
+                let selected = selected_route(hwnd, app);
                 if let Some(row) = selected {
                     let Some(key) = row.target(hwnd, app, id) else { return false };
                     if row.protected {
@@ -1640,6 +2129,7 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 return false;
             }
             ROUTE_RESET => {
+                if !app.routes_page.get() || app.exceptions_page.get() { return false; }
                 let plan = match routeleap::routing::reset_preview() {
                     Ok(value) => value,
                     Err(e) => { error(hwnd, e); return false; }
@@ -1650,6 +2140,7 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                     format!("Öğrenilen {} yol silinsin mi?\n{} manuel site, uygulama, kapsam ve istisna kaydı korunacak.", plan.removed, plan.kept)
                 };
                 if message(hwnd, &prompt, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES {
+                    if !app.routes_page.get() || app.exceptions_page.get() { return false; }
                     match routeleap::routing::reset(plan) {
                         Ok(epoch) if app.engine.borrow_mut().snapshot().state == State::Active => {
                             app.reset_wait.set(Some((epoch, std::time::Instant::now())));
@@ -1676,47 +2167,48 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 return false;
             }
             CURRENT if app.active.get().is_none() => {
-                if let Some(path) = choose_file(hwnd, false) {
-                    import(hwnd, app, path);
+                let epoch = app.stop_epoch.get();
+                if let Some(path) = choose_file(hwnd, false)
+                    && app.stop_epoch.get() == epoch
+                {
+                    import(hwnd, app, path, false);
                 }
                 return false;
             }
             UPDATE | UPDATE_BADGE | BETA => {
-                let mut updater = app.updater.borrow_mut();
                 if id == BETA {
                     let enabled = SendMessageW(GetDlgItem(hwnd, BETA as _), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    updater.set_beta(enabled);
-                } else if updater.available().is_some() {
-                    updater.install();
-                } else if id == UPDATE {
-                    updater.check();
+                    app.updater.borrow_mut().set_beta(enabled);
+                } else {
+                    let offer = app.updater.borrow().offer();
+                    if let Some(offer) = offer {
+                        if let Some(download) = offer.confirm(|version, beta| dialogs::update(hwnd, version, beta)) {
+                            app.updater.borrow_mut().install(download);
+                        }
+                    } else if id == UPDATE {
+                        app.updater.borrow_mut().check();
+                    }
                 }
-                drop(updater);
                 update_labels(hwnd, app);
                 return false;
             }
             SETTINGS | CURRENT => {
+                if app.enrollment.borrow().is_some() && !app.doctor_page.get() { return false; }
                 page(hwnd, app, !app.settings.get());
                 return false;
             }
-            THEME => {
-                app.dark.set(!app.dark.get());
-                // ComCtl32 v6 otherwise paints black checkbox text over our dark card.
-                let theme = if app.dark.get() { w!("") } else { null() };
-                for id in [STARTUP, BETA] {
-                    windows_sys::Win32::UI::Controls::SetWindowTheme(
-                        GetDlgItem(hwnd, id as i32), theme, theme,
-                    );
+            THEME | LANGUAGE => {
+                if id == THEME {
+                    app.dark.set(!app.dark.get());
+                } else {
+                    EN.set(!EN.get());
+                    app.last.set(None);
+                    labels(hwnd);
+                    page(hwnd, app, true);
                 }
-                InvalidateRect(hwnd, null(), 1);
-                for (child, ..) in &app.controls {
-                    InvalidateRect(*child, null(), 1);
-                }
-            }
-            LANGUAGE => {
-                EN.set(!EN.get());
-                labels(hwnd);
-                page(hwnd, app, true);
+                preferences::theme(hwnd, app);
+                preferences::save(hwnd, app);
+                SetFocus(GetDlgItem(hwnd, id as _));
             }
             HEALTH => {
                 routeleap::routing::request_sample();
@@ -1724,8 +2216,10 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 let s = snapshot.session;
                 let [p50, p95, p99, max] = s.ipc_in_us;
                 let state = presentation::title(snapshot);
-                let last_error = snapshot.error.map(|kind| (kind, snapshot.failure)).or(app.last_error.get())
-                    .map_or(tr("yok", "none"), |(kind, failure)| failure_text(kind, failure));
+                let last_error = snapshot.last_error.map_or_else(|| tr("yok", "none").to_owned(), |(generation, at, kind, failure)| {
+                    let age = windows_sys::Win32::System::SystemInformation::GetTickCount64().saturating_sub(at) / 1000;
+                    format!("#{generation} · {age} {} · {}", tr("sn önce", "s ago"), failure_text(kind, failure))
+                });
                 let mut report = format!(
                     "RouteLeap {} · {state}\n{}\n\n{} ↑ / ↓ (B): {} / {}\n{}: {}\nUDP ↑ / ↓: {} / {}\n{}: {} / {}\n{}: {} / {}\n{}: {} / {}\nIPC ↓ p50 / p95 / p99 / max (µs): {}",
                     env!("CARGO_PKG_VERSION"),
@@ -1753,15 +2247,10 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                         format!("{p50} / {p95} / {p99} / {max}")
                     },
                 );
-                if snapshot.state == State::Active {
-                    report.push_str("\n\n");
-                    report.push_str(match routeleap::routing::internet() {
-                        "verified" => tr("Tünel hazır · İnternet doğrulandı.", "Tunnel ready · Internet verified."),
-                        "dns-failed" => tr("İnternet kontrolü başarısız: DNS.", "Internet check failed: DNS."),
-                        "tls-failed" => tr("İnternet kontrolü başarısız: TLS.", "Internet check failed: TLS."),
-                        "no-path" => tr("İnternet kontrolü başarısız: yol yok.", "Internet check failed: no path."),
-                        _ => tr("İnternet kontrol ediliyor.", "Checking internet."),
-                    });
+                report.push_str("\n\n");
+                report.push_str(presentation::detail(snapshot, app.active.get().is_some(), app.filled.get().contains(&true)));
+                if snapshot.last_success.is_some() {
+                    report.push_str(&format!("\n{}: #{}", tr("Son tünel doğrulamasının nesli", "Last tunnel proof generation"), snapshot.last_success_generation));
                 }
                 report.push_str(if app.active.get().is_some() { tr(
                     "\n\nYerel profil: seçili ve bu Windows hesabında saklı. Sağlayıcı kayıt durumu ayrıca doğrulanmadı.",
@@ -1770,31 +2259,28 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                     "\n\nYerel profil: seçili profil yok. Sağlayıcı kayıt durumu bilinmiyor.",
                     "\n\nLocal profile: none selected. Provider registration status is unknown.",
                 ) });
-                let products = security_products();
-                if !products.is_empty() {
-                    report.push_str(&format!("\n{}: {}. {}", tr("Güvenlik yazılımı kayıtları bulundu", "Security software registry entries found"), products.join(", "), tr("Bu bilgi tek başına çakışma göstermez.", "This does not by itself indicate a conflict.")));
-                }
                 app.history.borrow().describe(&mut report);
                 let mut report = report.replace('\n', "\r\n");
+                for info in [s.health.description(EN.get()), snapshot.checks.description(EN.get())] {
+                    report.push_str("\r\n\r\n");
+                    report.push_str(&info);
+                }
                 report.push_str("\r\n\r\n");
                 report.push_str(&crate::daily::timeline(EN.get()));
                 show(hwnd);
                 doctor_page(hwnd, app, Some(report));
                 return false;
             }
-            REPAIR_DNS => {
-                if matches!(app.engine.borrow_mut().snapshot().state, State::Off | State::Failed) {
-                    match crate::automatic::repair_dns() {
-                        Ok(()) => message(hwnd, tr(
-                            "RouteLeap’in geçici DNS kuralları temizlendi. DNS önbelleği yenilendi.",
-                            "RouteLeap temporary DNS rules were cleared and the DNS cache refreshed.",
-                        ), MB_OK | MB_ICONINFORMATION),
-                        Err(e) if e.raw_os_error() == Some(1223) => return false,
-                        Err(_) => message(hwnd, tr(
-                            "Temizlik doğrulanamadı. Diğer RouteLeap oturumlarını kapatıp yeniden dene.",
-                            "Cleanup was not verified. Close other RouteLeap sessions and try again.",
-                        ), MB_OK | MB_ICONWARNING),
+            MAINTENANCE => {
+                if let Err(e) = crate::maintenance::open() {
+                    let cancelled = e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(1223);
+                    let help = if cancelled {
+                        tr("Yönetici onayı iptal edildi. Değişiklik yapılmadı.", "Administrator approval cancelled. Nothing changed.")
+                    } else {
+                        tr("Çevrimdışı bakım aracı bulunamadı veya doğrulanamadı. Doğrulanmış RouteLeap kurucusunu açıp Onar / kaldır’ı seç.",
+                            "Offline maintenance is missing or could not be verified. Open a verified RouteLeap installer and choose Repair / remove.")
                     };
+                    message(hwnd, help, MB_OK | if cancelled { MB_ICONINFORMATION } else { MB_ICONWARNING });
                 }
                 return false;
             }
@@ -1819,8 +2305,11 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 }
             }
             IMPORT => {
-                if let Some(path) = choose_file(hwnd, false) {
-                    import(hwnd, app, path);
+                let epoch = app.stop_epoch.get();
+                if let Some(path) = choose_file(hwnd, false)
+                    && app.stop_epoch.get() == epoch
+                {
+                    import(hwnd, app, path, false);
                 }
             }
             SELECT => {
@@ -1829,17 +2318,31 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 }
             }
             DELETE => {
-                if message(
-                    hwnd,
-                    tr("Seçili profil silinsin mi?", "Delete the selected profile?"),
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                ) == IDYES && let Err(e) = profiles::remove(slot(app)) {
-                    error(hwnd, e);
+                let n = slot(app);
+                let selected = app.profile_slots.borrow()[usize::from(n - 1)].clone();
+                if let Some(profile) = selected {
+                    let label = dialogs::slot_label(n, &profile.name);
+                    let prompt = format!("{label}\n\n{}", tr("Bu profil silinsin mi?", "Delete this profile?"));
+                    if message(hwnd, &prompt, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
+                        && let Err(e) = profiles::remove(&profile)
+                    {
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            message(hwnd, tr("Profil listesi değişti. Yuvayı yeniden seç.", "Profiles changed. Select the slot again."), MB_OK | MB_ICONWARNING);
+                        } else {
+                            error(hwnd, e);
+                        }
+                    }
                 }
+            }
+            DISCORD_STARTUP | DISCORD_CHECK => {
+                if app.settings.get() && !app.routes_page.get() && !app.doctor_page.get() {
+                    app.discord.command(hwnd, app, id);
+                }
+                return false;
             }
             STARTUP => {
                 let result = crate::daily::startup(None).and_then(|enabled| crate::daily::startup(Some(!enabled)));
-                refresh_preferences(hwnd);
+                refresh_preferences(hwnd, app);
                 if let Err(e) = result { error(hwnd, e); }
             }
             _ => {}
@@ -1857,6 +2360,7 @@ pub(crate) enum Launch {
     Panel,
     Connect,
     Login,
+    Resume,
 }
 
 
@@ -1879,6 +2383,20 @@ pub(crate) fn run(launch: Launch) -> io::Result<()> {
         result
     }
 }
+unsafe fn hotkey_warning(hwnd: HWND, app: &App) {
+    if app.hotkey_warned.get() { return; }
+    unsafe {
+        show(hwnd);
+        if message(hwnd, tr(
+            "Ctrl+Alt+F10 kaydedilemedi. Acil durdurma için panel veya tepsiden “İnternetimi geri getir”i seç.",
+            "Ctrl+Alt+F10 could not be registered. For an emergency stop, choose “Restore my internet” in the panel or tray menu.",
+        ), MB_OK | MB_ICONWARNING) == IDOK {
+            app.hotkey_warned.set(true);
+            preferences::save(hwnd, app);
+        }
+    }
+}
+
 unsafe fn update_labels(hwnd: HWND, app: &App) {
     use crate::update::Status;
     let updater = app.updater.borrow();
@@ -1893,31 +2411,45 @@ unsafe fn update_labels(hwnd: HWND, app: &App) {
             Status::Disabled => tr("Güncelleme kanalı henüz açılmadı", "Update channel not configured"),
             Status::Checking => tr("Kontrol ediliyor…", "Checking…"),
             Status::Current => tr("Güncel · Tekrar kontrol et", "Up to date · Check again"),
-            Status::Installing => tr("Güncelleme doğrulanıyor…", "Verifying update…"),
-            Status::Failed => updater.error().unwrap_or(tr("Güncelleme başarısız · Yeniden dene", "Update failed · Retry")),
+            Status::Installing => tr("Güncelleme indiriliyor ve doğrulanıyor…", "Downloading and verifying update…"),
+            Status::Cancelled => tr("Yönetici onayı iptal edildi · Sürümü gör", "Admin approval cancelled · View version"),
+            Status::Failed => match updater.error() {
+                Some(io::ErrorKind::PermissionDenied) => tr("Güncelleme izni verilmedi", "Update permission denied"),
+                Some(io::ErrorKind::TimedOut) => tr("İşlem zaman aşımına uğradı", "Update timed out"),
+                Some(io::ErrorKind::InvalidData) => tr("Güncelleme doğrulanamadı", "Update verification failed"),
+                _ => tr("Güncelleme başarısız · Yeniden dene", "Update failed · Retry"),
+            },
             Status::Idle | Status::Available => tr("Güncellemeleri kontrol et", "Check for updates"),
         };
-        if let Some(version) = version.filter(|_| !busy && state != Status::Failed) {
-            text(button, &format!("{} · v{version}", tr("Güncelle", "Update")));
-            text(badge, tr("Güncelleme var", "Update available"));
+        if let Some(version) = version.filter(|_| state == Status::Available) {
+            text(button, &format!("{} · v{version}", tr("Sürüm bilgileri", "Version details")));
         } else {
             text(button, caption);
         }
+        text(badge, match state {
+            Status::Cancelled => tr("İptal edildi", "Cancelled"),
+            Status::Failed => tr("Güncelleme hatası", "Update failed"),
+            _ => tr("Güncelleme var", "Update available"),
+        });
         let visible = version.is_some() && !busy && !app.settings.get() && !app.routes_page.get() && !app.doctor_page.get();
+        if !visible && GetFocus() == badge { SetFocus(app.toggle); }
         ShowWindow(badge, if visible { SW_SHOWNA } else { SW_HIDE });
         EnableWindow(button, (!busy && state != Status::Disabled).into());
-        EnableWindow(beta, (!busy).into());
+        EnableWindow(beta, (!busy && state != Status::Disabled).into());
         SendMessageW(beta, BM_SETCHECK, if updater.beta() { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
     }
 }
 
 unsafe fn labels(hwnd: HWND) {
     for (id, label) in [
-        (THEME, tr("Tema", "Theme")),
         (ROUTES, tr("Yollar", "Routes")),
         (DOCTOR, tr("Bağlantı Doktoru", "Connection Doctor")),
         (DOCTOR_COPY, tr("Anonim teşhis özeti kopyala", "Copy anonymous diagnostic summary")),
         (DOCTOR_CANCEL, tr("Gözlemi iptal et", "Cancel observation")),
+        (DOCTOR_RETRY, tr("Yeniden dene", "Run again")),
+        (DOCTOR_NETWORK, tr("Ağ testi…", "Network test…")),
+        (DOCTOR_TUNNEL, tr("Tüneli sına", "Check tunnel")),
+        (MAINTENANCE, tr("Onar / kaldır…", "Repair / remove…")),
         (ADD_APP, tr("+ Uygulama (.exe) ekle", "+ Add application (.exe)")),
         (DIAGNOSE, tr("Tanıla ve Onar", "Diagnose and repair")),
         (COVER, tr("Alt alan adlarını da kapsa", "Include subdomains")),
@@ -1927,9 +2459,9 @@ unsafe fn labels(hwnd: HWND) {
         (ROUTE_ADD, tr("Ekle", "Add")),
         (ROUTE_REMOVE, tr("Doğrudan / kaldır", "Direct / remove")),
         (ROUTE_REFRESH, tr("Yenile", "Refresh")),
-        (ROUTE_RESET, tr("Öğrenileni sil", "Reset learned")),
+        (ROUTE_RESET, tr("Öğrenilenleri sil", "Reset learned")),
         (FILTERS, tr("Gelişmiş filtreler", "Advanced filters")),
-        (LANGUAGE, tr("English", "Türkçe")),
+        (LANGUAGE, tr("&English", "&Türkçe")),
         (PROFILES, tr("WireGuard &profilleri", "WireGuard &profiles")),
         (PREFERENCES, tr("Tercihler", "Preferences")),
         (IMPORT, tr("İçe aktar…", "Import…")),
@@ -1944,12 +2476,133 @@ unsafe fn labels(hwnd: HWND) {
                 "IPv4 · UDP 2408 / 51820.\r\nDisconnect to change profiles or DNS filters.",
             ),
         ),
+        (DISCORD_STARTUP, tr("Discord’u bağlantı hazır olunca aç", "Open Discord when the connection is ready")),
+        (DISCORD_CHECK, tr("Tekrar kontrol et", "Check again")),
         (STARTUP, tr("Windows ile başlat", "Start with Windows")),
         (BETA, tr("Betaları dahil et", "Include beta releases")),
     ] {
         unsafe {
             text(GetDlgItem(hwnd, id as i32), label);
         }
+    }
+}
+
+unsafe fn create_view(hwnd: HWND, icon: HICON, inbox: Inbox, prefs: profiles::PanelPreferences) -> App {
+    unsafe {
+        EN.set(prefs.english);
+        let mut app = App {
+            engine: RefCell::new(Engine::default()),
+            inbox,
+            discord: discord::Coordinator::new(prefs.discord_startup),
+            route_pending: RefCell::default(),
+            notice: Cell::new(Notice::Quiet),
+            hotkey: Cell::new(false),
+            restoring: Cell::new(false),
+            restore_job: RefCell::default(),
+            stop_epoch: Cell::new(0),
+            success_age: Cell::new(0),
+            report: RefCell::default(),
+            updater: std::cell::LazyCell::new(|| RefCell::new(crate::update::Updater::new())),
+            icon,
+            tray: Cell::new(false),
+            taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
+            stats: null_mut(),
+            toggle: null_mut(),
+            slots: null_mut(),
+            controls: Vec::new(),
+            fonts: Cell::new([null_mut(); 5]),
+            settings: Cell::new(false),
+            routes_page: Cell::new(false),
+            exceptions_page: Cell::new(false),
+            doctor_page: Cell::new(false),
+            doctor_view: Cell::new(u64::MAX),
+            doctor_problem: Cell::new(None),
+            doctor_target: RefCell::default(),
+            doctor_action: Cell::new(DOCTOR),
+            doctor_run: Cell::default(),
+            doctor_job: RefCell::default(),
+            route_view: Cell::new(0),
+            reset_wait: Cell::new(None),
+            stats_view: Cell::new(u64::MAX),
+            saved_count: Cell::new(0),
+            active_count: Cell::new(0),
+            route_rows: RefCell::default(),
+            scale: Cell::new(96),
+            history: RefCell::default(),
+            dark: Cell::new(prefs.dark),
+            tray_explained: Cell::new(prefs.tray_explained),
+            hotkey_warned: Cell::new(prefs.hotkey_warned),
+            profile_slots: RefCell::default(),
+            last: Cell::new(None),
+            active: Cell::new(None),
+            filled: Cell::new([false; 8]),
+            enrollment: RefCell::default(),
+            cancel_enrollment: Default::default(),
+            connect_after: Cell::new(false),
+            emergency_pending: Cell::new(false),
+        };
+        let button = w!("BUTTON");
+        let label = w!("STATIC");
+        let tab = WS_TABSTOP;
+        let center = 1; // SS_CENTER
+        control(hwnd, &mut app, label, "RouteLeap", 0, TITLE, [65, 8, 170, 28]);
+        control(hwnd, &mut app, label, concat!("v", env!("CARGO_PKG_VERSION")), 0, VERSION, [66, 36, 150, 21]);
+        control(hwnd, &mut app, button, "", tab, UPDATE_BADGE, [242, 12, 196, 40]);
+        control(hwnd, &mut app, button, "", tab, SETTINGS, [448, 12, 132, 40]);
+        app.toggle = status::create(hwnd, &mut app.controls);
+        control(hwnd, &mut app, button, "", tab, CURRENT, [80, 378, 440, 38]);
+        control(hwnd, &mut app, button, "", tab | BS_AUTOCHECKBOX as u32 | BS_PUSHLIKE as u32, LEARNING, [56, 421, 250, 42]);
+        control(hwnd, &mut app, button, "", tab, LEARNING_SUMMARY, [310, 421, 234, 42]);
+        app.stats = control(hwnd, &mut app, label, "", center, STATS, [36, 470, 528, 22]);
+        control(hwnd, &mut app, label, "", center, DISCORD_PROGRESS, [40, 495, 520, 41]);
+        control(hwnd, &mut app, label, "", 0, PROFILES, [40, 78, 510, 24]);
+        app.slots = control(hwnd, &mut app, w!("COMBOBOX"), "", tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL, SLOTS, [40, 115, 298, 240]);
+        control(hwnd, &mut app, button, "", tab, SELECT, [348, 106, 100, 40]);
+        control(hwnd, &mut app, button, "", tab, DELETE, [456, 106, 104, 40]);
+        control(hwnd, &mut app, button, "", tab, IMPORT, [40, 153, 520, 40]);
+        control(hwnd, &mut app, label, "", 0, HINT, [40, 201, 520, 43]);
+        control(hwnd, &mut app, label, "", 0, PREFERENCES, [40, 283, 230, 26]);
+        control(hwnd, &mut app, button, "", tab, MAINTENANCE, [358, 273, 202, 38]);
+        let checkbox = tab | BS_AUTOCHECKBOX as u32;
+        control(hwnd, &mut app, button, "", checkbox, STARTUP, [40, 314, 250, 26]);
+        control(hwnd, &mut app, button, "", checkbox, BETA, [313, 314, 247, 26]);
+        control(hwnd, &mut app, button, "", checkbox, DISCORD_STARTUP, [40, 349, 350, 27]);
+        control(hwnd, &mut app, button, "", tab, DISCORD_CHECK, [391, 344, 169, 37]);
+        control(hwnd, &mut app, label, "", 0, DISCORD_NOTE, [40, 381, 520, 54]);
+        control(hwnd, &mut app, button, "", tab, UPDATE, [40, 440, 520, 40]);
+        control(hwnd, &mut app, button, "", tab, THEME, [40, 488, 130, 42]);
+        control(hwnd, &mut app, button, "", tab, LANGUAGE, [177, 488, 140, 42]);
+        control(hwnd, &mut app, button, "", tab, FILTERS, [324, 488, 236, 42]);
+        let route_tab = tab | BS_RADIOBUTTON as u32 | BS_PUSHLIKE as u32;
+        control(hwnd, &mut app, button, "", route_tab | WS_GROUP, ROUTE_ACTIVE, [36, 73, 260, 38]);
+        control(hwnd, &mut app, button, "", route_tab, ROUTE_EXCEPTIONS, [304, 73, 260, 38]);
+        control(hwnd, &mut app, label, "", 0, ROUTE_LABEL, [40, 113, 520, 21]);
+        control(hwnd, &mut app, w!("EDIT"), "", tab | WS_GROUP | WS_BORDER | ES_AUTOHSCROLL as u32, ROUTE_SEARCH, [40, 139, 268, 29]);
+        control(hwnd, &mut app, button, "", tab, ROUTE_REFRESH, [312, 135, 84, 37]);
+        control(hwnd, &mut app, button, "", tab, ROUTE_RESET, [399, 135, 165, 37]);
+        control(hwnd, &mut app, w!("LISTBOX"), "", tab | WS_BORDER | WS_VSCROLL | LBS_NOINTEGRALHEIGHT as u32 | LBS_NOTIFY as u32, ROUTE_LIST, [40, 177, 520, 193]);
+        let read_only = tab | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32;
+        control(hwnd, &mut app, w!("EDIT"), "", read_only, ROUTE_DETAIL, [40, 375, 520, 51]);
+        control(hwnd, &mut app, button, "", tab, ROUTE_REMOVE, [36, 430, 154, 39]);
+        control(hwnd, &mut app, button, "", tab, DIAGNOSE, [192, 430, 184, 39]);
+        control(hwnd, &mut app, button, "", tab, COVER, [378, 430, 186, 39]);
+        let input = control(hwnd, &mut app, w!("EDIT"), "", tab | WS_BORDER | ES_AUTOHSCROLL as u32, ROUTE_INPUT, [40, 491, 220, 31]);
+        SendMessageW(input, EM_LIMITTEXT, 253, 0);
+        control(hwnd, &mut app, button, "", tab, ROUTE_ADD, [264, 486, 144, 41]);
+        control(hwnd, &mut app, button, "", tab, ADD_APP, [410, 486, 154, 41]);
+        control(hwnd, &mut app, label, "", 0, DOCTOR_TITLE, [40, 79, 520, 32]);
+        control(hwnd, &mut app, w!("EDIT"), "", read_only, DOCTOR_TEXT, [40, 120, 520, 315]);
+        control(hwnd, &mut app, button, "", tab, DOCTOR_COPY, [36, 440, 293, 41]);
+        control(hwnd, &mut app, button, "", tab, DOCTOR_RETRY, [332, 440, 232, 41]);
+        control(hwnd, &mut app, button, "", tab, DOCTOR_CANCEL, [332, 440, 232, 41]);
+        control(hwnd, &mut app, button, "", tab, DOCTOR_NETWORK, [36, 486, 258, 41]);
+        control(hwnd, &mut app, button, "", tab, DOCTOR_TUNNEL, [298, 486, 266, 41]);
+        control(hwnd, &mut app, button, "", tab, HEALTH, [16, 592, 146, 42]);
+        control(hwnd, &mut app, button, "", tab, ROUTES, [166, 592, 126, 42]);
+        control(hwnd, &mut app, button, "", tab, DOCTOR, [296, 592, 182, 42]);
+        control(hwnd, &mut app, button, "", tab, QUIT, [482, 592, 102, 42]);
+        labels(hwnd);
+        app
     }
 }
 
@@ -1993,97 +2646,9 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
             UnregisterClassW(CLASS, instance);
             return Err(e);
         }
-        let mut app = App {
-            engine: RefCell::new(Engine::default()),
-            inbox,
-            notice: Cell::new(Notice::Quiet),
-            last_error: Cell::new(None),
-            success_age: Cell::new(0),
-            report: RefCell::default(),
-            updater: std::cell::LazyCell::new(|| RefCell::new(crate::update::Updater::new())),
-            icon,
-            tray: Cell::new(false),
-            taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
-            stats: null_mut(),
-            toggle: null_mut(),
-            slots: null_mut(),
-            controls: Vec::new(),
-            fonts: Cell::new([null_mut(); 5]),
-            settings: Cell::new(false),
-            routes_page: Cell::new(false),
-            exceptions_page: Cell::new(false),
-            doctor_page: Cell::new(false),
-            doctor_view: Cell::new(u64::MAX),
-            doctor_job: RefCell::default(),
-            route_view: Cell::new(0),
-            reset_wait: Cell::new(None),
-            stats_view: Cell::new(u64::MAX),
-            saved_count: Cell::new(0),
-            active_count: Cell::new(0),
-            route_rows: RefCell::default(),
-            scale: Cell::new(96),
-            history: RefCell::default(),
-            dark: Cell::new(false),
-            last: Cell::new(None),
-            active: Cell::new(None),
-            filled: Cell::new([false; 8]),
-            enrollment: RefCell::default(),
-            connect_after: Cell::new(false),
-            emergency_pending: Cell::new(false),
-        };
-        let button = w!("BUTTON");
-        let label = w!("STATIC");
-        let tab = WS_TABSTOP;
-        let center = 1; // SS_CENTER
-        control(hwnd, &mut app, label, "RouteLeap", 0, TITLE, [65, 9, 120, 27]);
-        control(hwnd, &mut app, label, concat!("v", env!("CARGO_PKG_VERSION")), 0, VERSION, [66, 36, 118, 20]);
-        control(hwnd, &mut app, button, "", tab, UPDATE_BADGE, [185, 14, 130, 36]);
-        app.toggle = status::create(hwnd, &mut app.controls);
-        control(hwnd, &mut app, button, "", tab, CURRENT, [42, 355, 368, 40]);
-        app.stats = control(hwnd, &mut app, label, "", center, STATS, [22, 433, 408, 25]);
-        control(hwnd, &mut app, button, "", tab | BS_AUTOCHECKBOX as u32 | BS_PUSHLIKE as u32, LEARNING, [32, 397, 205, 34]);
-        control(hwnd, &mut app, button, "", tab, LEARNING_SUMMARY, [241, 397, 179, 34]);
-        control(hwnd, &mut app, button, "", tab, SETTINGS, [320, 14, 110, 36]);
-        control(hwnd, &mut app, label, "", 0, PROFILES, [40, 87, 348, 24]);
-        app.slots = control(
-            hwnd, &mut app, w!("COMBOBOX"), "",
-            tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL, SLOTS, [40, 123, 208, 240],
-        );
-        control(hwnd, &mut app, button, "", tab, SELECT, [256, 118, 74, 34]);
-        control(hwnd, &mut app, button, "", tab, DELETE, [338, 118, 74, 34]);
-        control(hwnd, &mut app, button, "", tab, IMPORT, [40, 162, 372, 38]);
-        control(hwnd, &mut app, label, "", 0, HINT, [40, 210, 372, 43]);
-        control(hwnd, &mut app, label, "", 0, PREFERENCES, [40, 279, 335, 23]);
-        let checkbox = tab | BS_AUTOCHECKBOX as u32;
-        control(hwnd, &mut app, button, "", checkbox, STARTUP, [40, 307, 193, 27]);
-        control(hwnd, &mut app, button, "", checkbox, BETA, [235, 307, 177, 27]);
-        control(hwnd, &mut app, button, "", tab, UPDATE, [40, 345, 372, 40]);
-        control(hwnd, &mut app, button, "", tab, THEME, [40, 395, 102, 40]);
-        control(hwnd, &mut app, button, "", tab, LANGUAGE, [150, 395, 110, 40]);
-        control(hwnd, &mut app, button, "", tab, FILTERS, [268, 395, 144, 40]);
-        control(hwnd, &mut app, button, "", tab, HEALTH, [12, 474, 108, 36]);
-        control(hwnd, &mut app, button, "", tab, ROUTES, [122, 474, 126, 36]);
-        control(hwnd, &mut app, button, "", tab, DOCTOR, [250, 474, 126, 36]);
-        control(hwnd, &mut app, button, "", tab, ROUTE_ACTIVE, [40, 70, 180, 34]);
-        control(hwnd, &mut app, button, "", tab, ROUTE_EXCEPTIONS, [226, 70, 186, 34]);
-        control(hwnd, &mut app, label, "", 0, ROUTE_LABEL, [40, 108, 372, 25]);
-        control(hwnd, &mut app, w!("EDIT"), "", tab | WS_BORDER | ES_AUTOHSCROLL as u32, ROUTE_SEARCH, [40, 133, 372, 28]);
-        control(hwnd, &mut app, w!("LISTBOX"), "", tab | WS_BORDER | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY as u32, ROUTE_LIST, [40, 165, 372, 78]);
-        let route_input = control(hwnd, &mut app, w!("EDIT"), "", tab | WS_BORDER | ES_AUTOHSCROLL as u32, ROUTE_INPUT, [40, 249, 246, 30]);
-        SendMessageW(route_input, EM_LIMITTEXT, 253, 0);
-        control(hwnd, &mut app, button, "", tab, ROUTE_ADD, [292, 245, 120, 38]);
-        control(hwnd, &mut app, button, "", tab, ADD_APP, [40, 284, 230, 35]);
-        control(hwnd, &mut app, button, "", tab, ROUTE_REFRESH, [276, 284, 136, 35]);
-        control(hwnd, &mut app, button, "", tab, ROUTE_REMOVE, [40, 322, 230, 35]);
-        control(hwnd, &mut app, button, "", tab, ROUTE_RESET, [276, 322, 136, 35]);
-        control(hwnd, &mut app, button, "", tab, DIAGNOSE, [40, 360, 180, 35]);
-        control(hwnd, &mut app, button, "", tab, COVER, [225, 360, 187, 35]);
-        control(hwnd, &mut app, w!("EDIT"), "", tab | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32, DOCTOR_TEXT, [40, 90, 372, 250]);
-        control(hwnd, &mut app, button, "", tab, DOCTOR_COPY, [40, 350, 372, 38]);
-        control(hwnd, &mut app, button, "", tab, DOCTOR_CANCEL, [40, 394, 372, 34]);
-        control(hwnd, &mut app, button, "", tab, QUIT, [378, 474, 62, 36]);
-        labels(hwnd);
+        let mut app = create_view(hwnd, icon, inbox, profiles::PanelPreferences::load());
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut app as *mut App) as isize);
+        preferences::theme(hwnd, &app);
         // Prove that the window can dispatch a posted message, not just that
         // CreateProcess succeeded. Defer all mutable state and network work.
         let timer = SetTimer(hwnd, 1, 1000, None);
@@ -2112,7 +2677,7 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
             return Err(error);
         }
         DragAcceptFiles(hwnd, 1);
-        load_profiles(&app, launch == Launch::Login);
+        load_profiles(&app, launch.background());
         let active = app.active.get();
         if let Some(n) = active {
             SendMessageW(app.slots, CB_SETCURSEL, (n - 1) as usize, 0);
@@ -2120,21 +2685,24 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
         layout(hwnd, &app);
         page(hwnd, &app, false);
         refresh(hwnd, &app);
-        if launch != Launch::Login || !app.tray.get() {
+        if !launch.background() || !app.tray.get() {
             ShowWindow(hwnd, SW_SHOW);
             SetFocus(app.toggle);
         }
         // panel_ready has authenticated setup and received its commit. Do not
         // start a worker while the candidate can still be rolled back.
-        if first_launch || launch == Launch::Login {
-            dispatch(hwnd, &app, Launch::Login);
-        } else if launch == Launch::Connect {
+        if first_launch {
+            dispatch(hwnd, &app, Launch::Resume);
+        } else if launch != Launch::Panel {
             dispatch(hwnd, &app, launch);
         }
         let mut foreground = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd;
         routeleap::routing::set_foreground(foreground);
         // Session 0 cannot receive the interactive desktop's hotkeys.
         let hotkey = RegisterHotKey(hwnd, RECOVER as i32, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F10.into()) != 0;
+        app.hotkey.set(hotkey);
+        restore::render(hwnd, &app);
+        if !hotkey { hotkey_warning(hwnd, &app); }
         app.updater.borrow_mut().tick();
         update_labels(hwnd, &app);
         let mut sampled = std::time::Instant::now();
@@ -2149,7 +2717,7 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                 if n == 0 {
                     break Ok(());
                 }
-                let hotkey_stop = msg.hwnd == hwnd && msg.message == WM_HOTKEY && msg.wParam == RECOVER;
+                let hotkey_stop = hotkey && msg.hwnd == hwnd && msg.message == WM_HOTKEY && msg.wParam == RECOVER;
                 if app.emergency_pending.replace(false) || hotkey_stop {
                     command(hwnd, &app, RECOVER);
                     if hotkey_stop { continue; }
@@ -2157,10 +2725,9 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                 if msg.hwnd == hwnd && msg.message == EVENT {
                     let event = msg.wParam as u32;
                     if event == WM_CLOSE {
-                        tray::sync(hwnd, &app, true);
-                        if app.tray.get() { ShowWindow(hwnd, SW_HIDE); }
+                        preferences::close(hwnd, &app);
                     } else if event == WM_TIMER {
-                        for request in [Launch::Panel, Launch::Connect, Launch::Login] {
+                        for request in [Launch::Panel, Launch::Connect, Launch::Resume, Launch::Login] {
                             if app.inbox.take(request) { dispatch(hwnd, &app, request); }
                         }
                         if windows_sys::Win32::System::Threading::WaitForSingleObject(resume.as_raw_handle(), 0) == 0 {
@@ -2171,12 +2738,16 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                         }
                         finish_enrollment(hwnd, &app);
                         finish_doctor(hwnd, &app);
+                        restore::poll(hwnd, &app);
+                        app.discord.tick(hwnd, &app);
                         let snapshot = app.engine.borrow_mut().snapshot();
+                        app.history.borrow_mut().update(snapshot);
                         let upkeep = maintenance.elapsed().as_secs() >= 10;
                         let changed = app.last.get().is_none_or(|previous|
                             previous.state != snapshot.state || previous.error != snapshot.error || previous.failure != snapshot.failure
                                 || previous.retry_secs != snapshot.retry_secs || previous.manually_stopped != snapshot.manually_stopped
-                                || previous.generation != snapshot.generation || (previous.outage_secs < 60 && snapshot.outage_secs >= 60));
+                                || previous.generation != snapshot.generation || previous.session.health != snapshot.session.health
+                                || previous.recent != snapshot.recent || (previous.outage_secs < 60 && snapshot.outage_secs >= 60));
                         if app.enrollment.borrow().is_none()
                             && (app.active.get().is_none() || snapshot.failure == Failure::Profile)
                             && (upkeep || app.last.get().is_none_or(|s| s.state != snapshot.state || s.failure != snapshot.failure))
@@ -2206,23 +2777,20 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                                 sampled = std::time::Instant::now();
                             }
                         }
-                    } else if event == WM_DPICHANGED {
+                    } else if matches!(event, WM_DPICHANGED | WM_EXITSIZEMOVE | WM_DISPLAYCHANGE) {
                         layout(hwnd, &app);
                     } else if event == app.taskbar && event != 0 {
                         tray::sync(hwnd, &app, true);
                     } else if event == WM_DROPFILES {
                         let drop = msg.lParam as HDROP;
                         let len = DragQueryFileW(drop, 0, null_mut(), 0);
-                        if len > 0 && DragQueryFileW(drop, u32::MAX, null_mut(), 0) == 1 {
+                        let selected = if (1..32768).contains(&len) && DragQueryFileW(drop, u32::MAX, null_mut(), 0) == 1 {
                             let mut path = vec![0u16; len as usize + 1];
-                            DragQueryFileW(drop, 0, path.as_mut_ptr(), len + 1);
-                            import(
-                                hwnd,
-                                &app,
-                                PathBuf::from(std::ffi::OsString::from_wide(&path[..len as usize])),
-                            );
-                        }
+                            (DragQueryFileW(drop, 0, path.as_mut_ptr(), len + 1) == len)
+                                .then(|| PathBuf::from(std::ffi::OsString::from_wide(&path[..len as usize])))
+                        } else { None };
                         DragFinish(drop);
+                        if let Some(path) = selected { import(hwnd, &app, path, false); }
                     } else {
                         let id = if event == WM_COMMAND {
                             msg.lParam as usize
@@ -2235,10 +2803,13 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                         } else {
                             0
                         };
-                        if id != 0 && command(hwnd, &app, id) {
+                        if id != 0 && queued_command(hwnd, &app, id) {
                             break Ok(());
                         }
                     }
+                } else if msg.message == WM_KEYDOWN && route_key(hwnd, &app, msg.wParam,
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0) {
+                    continue;
                 } else if msg.message == WM_KEYDOWN
                     && GetDlgCtrlID(GetFocus()) as usize != SLOTS
                     && msg.wParam == VK_ESCAPE as usize
@@ -2254,6 +2825,7 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                     && GetDlgCtrlID(GetFocus()) as usize != ROUTE_LIST
                     && GetDlgCtrlID(GetFocus()) as usize != ROUTE_INPUT
                     && GetDlgCtrlID(GetFocus()) as usize != ROUTE_SEARCH
+                    && GetDlgCtrlID(GetFocus()) as usize != ROUTE_DETAIL
                     && GetDlgCtrlID(GetFocus()) as usize != DOCTOR_TEXT
                 {
                     if msg.lParam & (1 << 30) == 0 {
@@ -2265,10 +2837,12 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                 }
             }
         };
+        app.discord.cancel();
         if hotkey { UnregisterHotKey(hwnd, RECOVER as i32); }
         if timer != 0 {
             KillTimer(hwnd, 1);
         }
+        app.cancel_enrollment.store(true, std::sync::atomic::Ordering::Release);
         app.engine.borrow_mut().shutdown();
         DragAcceptFiles(hwnd, 0);
         tray::remove(hwnd, &app);

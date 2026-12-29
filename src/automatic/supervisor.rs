@@ -37,6 +37,8 @@ const START_TEMPORARY: u8 = 8;
 const START_BRIDGE: u8 = 9;
 #[cfg(feature = "dev-live")]
 const ALLOW: u8 = 10;
+#[cfg(feature = "dev-live")]
+const ARM_DNS: u8 = 12;
 const SELECT: u8 = 7;
 #[cfg(feature = "dev-live")]
 use super::bridge::{self, Change, Feedback};
@@ -64,12 +66,33 @@ pub(super) fn now() -> u64 {
 // transport error into a successful emergency stop.
 #[cfg(feature = "dev-live")]
 struct BridgeStop {
-    event: OwnedHandle,
+    event: Arc<OwnedHandle>,
     local: bool,
+}
+
+// Never extend the worker lifetime or reopen the event by name after exit.
+#[cfg(feature = "desktop")]
+static OWN_STOP: std::sync::Mutex<std::sync::Weak<OwnedHandle>> =
+    std::sync::Mutex::new(std::sync::Weak::new());
+
+#[cfg(feature = "desktop")]
+pub(super) fn signal_own_worker() -> io::Result<()> {
+    let own = OWN_STOP.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+    if let Some(event) = own && unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "dev-live")]
 impl BridgeStop {
+    fn own(event: OwnedHandle) -> Self {
+        let event = Arc::new(event);
+        #[cfg(feature = "desktop")]
+        { *OWN_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&event); }
+        Self { event, local: false }
+    }
+
     fn external(&self) -> bool {
         !self.local
             && unsafe {
@@ -88,6 +111,7 @@ impl BridgeStop {
         Ok(())
     }
 }
+
 
 
 pub(super) struct Worker {
@@ -168,7 +192,7 @@ impl Worker {
             terminal: None,
             _install: install,
             #[cfg(feature = "dev-live")]
-            stop: BridgeStop { event: stop, local: false },
+            stop: BridgeStop::own(stop),
             #[cfg(not(feature = "dev-live"))]
             _stop: stop,
         };
@@ -339,6 +363,12 @@ impl Worker {
         Ok(report.stats)
     }
 
+    #[cfg(feature = "dev-live")]
+    pub(super) fn arm_dns(&mut self) -> io::Result<()> {
+        let report = self.exchange([ARM_DNS, 0, 0])?;
+        self.active(report).map(drop)
+    }
+
     pub(super) fn tick(&mut self) -> io::Result<Stats> {
         let report = self.exchange([RENEW, 0, 0])?;
         self.active(report)
@@ -481,6 +511,17 @@ impl Commands {
                 let ip = std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&command[3..7]).unwrap());
                 let ttl = u32::from_le_bytes(command[7..].try_into().unwrap());
                 Ok(Operation::Allow(ip, ttl))
+            }
+            #[cfg(feature = "dev-live")]
+            ARM_DNS if self.trial.and_then(|t| t.bridge).is_some_and(|s| s.selective && s.automatic) => {
+                let sent = u64::from_le_bytes(command[3..].try_into().unwrap());
+                if sent & watchdog::ARM_DNS != 0 || !authorized() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                self.guardian.write_all(&(sent | watchdog::ARM_DNS).to_le_bytes())?;
+                // Reuse the ordinary empty bridge reply. This only confirms
+                // delivery; NrptEffective is signaled by the guardian alone.
+                Ok(Operation::Renew)
             }
             FINISH if self.trial.is_some() => Ok(Operation::Finish),
             RENEW => {

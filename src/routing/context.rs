@@ -19,6 +19,7 @@ static PERMISSION: RwLock<Option<Scope>> = RwLock::new(None);
 pub(crate) struct Scope {
     suffixes: Vec<String>,
     unrestricted: bool,
+    proxy: bool,
     profile: Option<std::time::SystemTime>,
 }
 
@@ -58,9 +59,10 @@ fn proxy() -> bool {
 impl Scope {
     pub(crate) fn sample(profile: bool) -> io::Result<Self> {
         let mut hint = NL_NETWORK_CONNECTIVITY_HINT::default();
+        let proxy = proxy();
         let unrestricted = unsafe { GetNetworkConnectivityHint(&mut hint) } == 0
             && hint.ConnectivityLevel == NetworkConnectivityLevelHintInternetAccess
-            && !proxy();
+            && !proxy;
         let mut size = 16_384;
         for _ in 0..3 {
             if size > 1_048_576 {
@@ -109,15 +111,20 @@ impl Scope {
             return Ok(Self {
                 suffixes,
                 unrestricted,
+                proxy,
                 profile,
             });
         }
         Err(io::ErrorKind::WouldBlock.into())
     }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn same_policy(&self, other: &Self) -> bool {
+        self.proxy == other.proxy && self.suffixes == other.suffixes && self.profile == other.profile
+    }
     pub(crate) fn install(&self) {
         *PERMISSION.write().unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
     }
-    fn permits(&self, name: &str) -> bool {
+    pub(crate) fn permits(&self, name: &str) -> bool {
         if !self.unrestricted
             || !name.contains('.')
             || !crate::client_hello::valid_name(name.as_bytes())

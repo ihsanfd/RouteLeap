@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Protected, fixed-name upgrade transaction. Never infer ownership from names.
-use super::{MARKER, cleanup, create, hash, inspect, invalid, lock_dir, regular, wait_idle};
+use super::{Inventory, cleanup, create, exists, inspect, invalid, lock_dir, regular, wait_idle};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -13,14 +13,12 @@ pub(super) struct Journal {
 }
 
 pub(super) fn prior_identity(dir: &Path) -> io::Result<[u8; 32]> {
-    inspect(dir)?;
-    hash(&fs::read(dir.join(MARKER))?)
+    Ok(Inventory::verified(dir)?.identity)
 }
 
 impl Journal {
-    pub fn begin(root: &Path, stage: &Path, installed: &Path, state: [u8; 6]) -> io::Result<Self> {
+    pub fn begin(root: &Path, stage: &Path, previous: [u8; 32], state: [u8; 6]) -> io::Result<Self> {
         inspect(stage)?;
-        let previous = prior_identity(installed)?;
         let dir = root.join("RouteLeap.transaction");
         #[cfg(not(routeleap_install_fixture))]
         super::scm::create_stage(&dir)?;
@@ -73,7 +71,7 @@ impl Journal {
 
     pub fn remove(self) -> io::Result<()> {
         let guard = lock_dir(&self.dir)?;
-        if self.stage.try_exists()? {
+        if exists(&self.stage)? {
             inspect(&self.stage)?;
             cleanup(&self.stage)?;
         }
@@ -104,12 +102,12 @@ fn valid_service_state(state: [u8; 6]) -> bool {
 // error asking the caller to invoke setup again deliberately.
 pub(super) fn recover(root: &Path, dir: &Path, previous: &Path) -> io::Result<bool> {
     let transaction = root.join("RouteLeap.transaction");
-    if !transaction.try_exists()? {
+    if !exists(&transaction)? {
         return Ok(false);
     }
     let guard = lock_dir(&transaction)?;
     #[cfg(not(routeleap_install_fixture))]
-    super::scm::validate_acl(&transaction)?;
+    crate::maintenance::validate_acl(&transaction)?;
     for entry in fs::read_dir(&transaction)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -127,7 +125,7 @@ pub(super) fn recover(root: &Path, dir: &Path, previous: &Path) -> io::Result<bo
             regular(&entry.path())?;
         }
         #[cfg(not(routeleap_install_fixture))]
-        super::scm::validate_acl(&entry.path())?;
+        crate::maintenance::validate_acl(&entry.path())?;
     }
     let candidate = transaction.join("candidate");
     let state_path = transaction.join("state");
@@ -139,11 +137,14 @@ pub(super) fn recover(root: &Path, dir: &Path, previous: &Path) -> io::Result<bo
     {
         return Err(invalid("Kurtarma kaydı geçersiz / Invalid recovery record"));
     }
+    let has_previous = exists(previous)?;
+    let has_candidate = exists(&candidate)?;
+    let installed = exists(dir)?;
     if !regular(&state_path)? {
-        if previous.try_exists()? || candidate.try_exists()? || !dir.try_exists()? {
+        if has_previous || has_candidate || !installed {
             return Err(invalid("Kurtarma kaydı eksik / Missing recovery record"));
         }
-        inspect(dir)?;
+        Inventory::verified(dir)?;
         // A committed transaction removes its state only after the verified
         // backup is gone. This also resumes a crash during journal cleanup.
         if committed {
@@ -156,8 +157,8 @@ pub(super) fn recover(root: &Path, dir: &Path, previous: &Path) -> io::Result<bo
     if fs::metadata(&state_path)?.len() != 38 {
         // State is persisted before the first rename or SCM control. A torn
         // initial write is disposable only if neither of those could have begun.
-        if !previous.try_exists()? && !candidate.try_exists()? && !committed && dir.try_exists()? {
-            inspect(dir)?;
+        if !has_previous && !has_candidate && !committed && installed {
+            Inventory::verified(dir)?;
             fs::remove_file(&state_path)?;
             drop(guard);
             fs::remove_dir(transaction)?;
@@ -171,34 +172,34 @@ pub(super) fn recover(root: &Path, dir: &Path, previous: &Path) -> io::Result<bo
     if !valid_service_state(state) {
         return Err(invalid("Kurtarma durumu geçersiz / Invalid recovery state"));
     }
-    if candidate.try_exists()? {
+    if has_candidate {
         inspect(&candidate)?;
     }
-    if previous.try_exists()? && prior_identity(previous)? != expected {
+    if has_previous && prior_identity(previous)? != expected {
         return Err(invalid(
             "Önceki kurulum değişti / Previous installation changed",
         ));
     }
-    if dir.try_exists()? {
+    if installed && (has_previous || committed) {
         inspect(dir)?;
     }
     if committed {
-        if !dir.try_exists()? || candidate.try_exists()? {
+        if !installed || has_candidate {
             return Err(invalid(
                 "Tamamlanmış kurulum doğrulanamadı / Committed installation cannot be verified",
             ));
         }
-        if previous.try_exists()? {
+        if has_previous {
             wait_idle(previous)?;
             cleanup(previous)?;
         }
     } else {
-        if !previous.try_exists()? && (!dir.try_exists()? || prior_identity(dir)? != expected) {
+        if !has_previous && (!installed || prior_identity(dir)? != expected) {
             return Err(invalid(
                 "Önceki kurulum eksik / Previous installation missing",
             ));
         }
-        if previous.try_exists()? && dir.try_exists()? && candidate.try_exists()? {
+        if has_previous && installed && has_candidate {
             return Err(invalid(
                 "Kurtarma konumu belirsiz / Ambiguous recovery state",
             ));
@@ -207,18 +208,18 @@ pub(super) fn recover(root: &Path, dir: &Path, previous: &Path) -> io::Result<bo
         let mut service = super::scm::Registration::open(dir)?;
         #[cfg(not(routeleap_install_fixture))]
         service.recover(dir, state)?;
-        if previous.try_exists()? {
-            if dir.try_exists()? {
+        if has_previous {
+            if installed {
                 wait_idle(dir)?;
                 fs::rename(dir, &candidate)?;
             }
             fs::rename(previous, dir)?;
         }
-        inspect(dir)?;
+        if prior_identity(dir)? != expected {
+            return Err(invalid("Önceki kurulum değişti / Previous installation changed"));
+        }
         #[cfg(not(routeleap_install_fixture))]
         service.restore(true, true)?;
-        #[cfg(not(routeleap_install_fixture))]
-        super::record_recovered(dir)?;
     }
     drop(guard);
     Journal {

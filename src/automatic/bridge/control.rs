@@ -351,6 +351,7 @@ pub(crate) enum Change {
     Poll,
     Probe(u8, Option<(Ipv4Addr, u16)>),
     Probe6(u8, Option<(Ipv6Addr, u16)>),
+    Audit(u8, Option<(IpAddr, u16)>),
     Add(u16, String, u64),
     Associate(u16, u64),
     Map(u16, Ipv4Addr, u32, u64),
@@ -398,6 +399,18 @@ impl Change {
                 b[12..].get_mut(..names.len()).ok_or(io::ErrorKind::InvalidInput)?
                     .copy_from_slice(names.as_bytes());
                 (7, u16::from(rules.game), names.len() as u64)
+            }
+            Self::Audit(index, endpoint) => {
+                if *index >= 4 { return Err(io::ErrorKind::InvalidInput.into()); }
+                if let Some((ip, port)) = endpoint {
+                    if *port == 0 || !crate::client_hello::public(*ip) || super::known_block_page(*ip) {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    put_ip(&mut b[12..29], *ip);
+                    (20, u16::from(*index), u64::from(*port))
+                } else {
+                    (20, u16::from(*index), 0)
+                }
             }
             Self::Probe(index, endpoint) => {
                 if *index >= 4 {
@@ -499,6 +512,10 @@ impl Change {
         let public6 = crate::client_hello::public(ip6.into()) && !super::known_block_page(ip6.into());
         let tag6 = u64::from_le_bytes(b[28..36].try_into().unwrap());
         match b[1] {
+            20 if slot < 4 && value == 0 && b[12..29].iter().all(|&v| v == 0) =>
+                Ok(Self::Audit(slot as u8, None)),
+            20 if slot < 4 && (1..=65535).contains(&value) =>
+                Ok(Self::Audit(slot as u8, Some((get_ip(&b[12..29])?, value as u16)))),
             17 if slot == 0 && public6 && (1..=86_400).contains(&value) => Ok(Self::Direct6(ip6, value as u32, tag6)),
             18 if slot < 4 && value == 0 && ip6.is_unspecified() => Ok(Self::Probe6(slot as u8, None)),
             18 if slot < 4 && public6 && (1..=65535).contains(&value) =>

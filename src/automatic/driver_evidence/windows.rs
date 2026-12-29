@@ -134,6 +134,116 @@ impl Service {
     }
 }
 
+// This inspection is read-only: neither a matching SCM entry nor a device is
+// authority to stop a shared driver.
+#[cfg(feature = "desktop")]
+pub(in crate::automatic) fn removal(install_dir: &Path) -> std::io::Result<()> {
+    use std::{io, os::windows::ffi::OsStringExt, ffi::OsString, ptr::null_mut};
+    use windows_sys::Win32::{
+        Storage::FileSystem::QueryDosDeviceW,
+        System::ProcessStatus::{EnumDeviceDrivers, GetDeviceDriverBaseNameW, GetDeviceDriverFileNameW},
+    };
+
+    let expected = install_dir.join("WinDivert64.sys");
+    let expected = expected.to_str().ok_or_else(|| io::Error::new(
+        io::ErrorKind::InvalidInput, "Installation driver path is not valid Unicode"))?;
+    if !install_dir.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Installation path is not absolute"));
+    }
+    let service = Service::open(false)
+        .map_err(|error| io::Error::other(format!("WinDivert service inspection unavailable: {error}")))?;
+    if let Some(service) = &service {
+        let mut buf = [0u64; 1024];
+        let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        let mut needed = 0;
+        if unsafe { QueryServiceConfigW(service.0, config, size_of_val(&buf) as u32, &mut needed) } == 0 {
+            return Err(io::Error::new(io::ErrorKind::Other, "WinDivert service identity is unavailable"));
+        }
+        let config = unsafe { &*config };
+        let image = text(&buf, size_of_val(&buf), config.lpBinaryPathName)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "WinDivert service path is unknown"))?;
+        if service_path(&image, expected) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "Installation WinDivert service is still present"));
+        }
+        let image = image.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&image);
+        let image = image.strip_prefix(r"\??\").unwrap_or(image);
+        if !Path::new(image).is_absolute() || image.contains('"') {
+            return Err(io::Error::new(io::ErrorKind::Other, "WinDivert service path cannot be compared"));
+        }
+    }
+
+    // An absent SCM entry and absent device establish that WinDivert is not
+    // active, including when Windows masks the kernel driver inventory.
+    if service.is_none() && super::super::divert::require_absent().is_ok() {
+        return Ok(());
+    }
+
+    let drive = install_dir.components().next().and_then(|c| c.as_os_str().to_str())
+        .filter(|s| s.len() == 2 && s.as_bytes()[1] == b':')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Installation is not on a local drive"))?;
+    let drive_name: Vec<u16> = drive[..2].encode_utf16().chain(Some(0)).collect();
+    let mut device = vec![0u16; 32768];
+    let n = unsafe { QueryDosDeviceW(drive_name.as_ptr(), device.as_mut_ptr(), device.len() as u32) } as usize;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::Other, "Installation volume identity is unavailable"));
+    }
+    let end = device[..n].iter().position(|&c| c == 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "Installation volume identity is invalid"))?;
+    let mut nt = OsString::from_wide(&device[..end]);
+    nt.push(&expected[2..]);
+    let nt = nt.to_string_lossy();
+    let mut dos = OsString::from(r"\??\");
+    dos.push(expected);
+    let dos = dos.to_string_lossy();
+
+    let mut bases = vec![null_mut(); 16384];
+    let mut needed = 0u32;
+    let bytes = (bases.len() * size_of::<*mut std::ffi::c_void>()) as u32;
+    if unsafe { EnumDeviceDrivers(bases.as_mut_ptr(), bytes, &mut needed) } == 0
+        || needed == 0 || needed > bytes
+        || !(needed as usize).is_multiple_of(size_of::<*mut std::ffi::c_void>())
+    {
+        return Err(io::Error::new(io::ErrorKind::Other, "Driver inventory is unavailable"));
+    }
+    bases.truncate(needed as usize / size_of::<*mut std::ffi::c_void>());
+    let mut name = vec![0u16; 32768];
+    for base in bases {
+        if base.is_null() {
+            return Err(io::Error::new(io::ErrorKind::Other, "Driver inventory is masked or incomplete"));
+        }
+        let n = unsafe { GetDeviceDriverBaseNameW(base, name.as_mut_ptr(), name.len() as u32) } as usize;
+        if n == 0 || n >= name.len() - 1 {
+            return Err(io::Error::new(io::ErrorKind::Other, "Driver name is unavailable"));
+        }
+        if !OsString::from_wide(&name[..n]).to_string_lossy().eq_ignore_ascii_case("WinDivert64.sys") {
+            continue;
+        }
+        let n = unsafe { GetDeviceDriverFileNameW(base, name.as_mut_ptr(), name.len() as u32) } as usize;
+        if n == 0 || n >= name.len() - 1 {
+            return Err(io::Error::new(io::ErrorKind::Other, "Loaded WinDivert path is unavailable"));
+        }
+        let loaded = OsString::from_wide(&name[..n]);
+        let loaded = loaded.to_string_lossy();
+        if removal_path_matches(&loaded, expected, &dos, &nt) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "Installation WinDivert driver is still loaded"));
+        }
+        if !loaded.starts_with(r"\Device\") && !loaded.starts_with(r"\??\")
+            && !Path::new(loaded.as_ref()).is_absolute()
+        {
+            return Err(io::Error::new(io::ErrorKind::Other, "Loaded WinDivert path cannot be compared"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "desktop", windows))]
+fn removal_path_matches(loaded: &str, expected: &str, dos: &str, nt: &str) -> bool {
+    loaded.eq_ignore_ascii_case(expected)
+        || loaded.eq_ignore_ascii_case(dos)
+        || loaded.eq_ignore_ascii_case(nt)
+}
+
+
 struct Event(EVT_HANDLE);
 impl Drop for Event {
     fn drop(&mut self) {

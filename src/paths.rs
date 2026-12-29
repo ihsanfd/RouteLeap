@@ -32,9 +32,13 @@ pub fn hr(value: i32) -> io::Result<()> {
 }
 
 pub fn folder(id: &GUID) -> io::Result<PathBuf> {
+    folder_for(id, null_mut())
+}
+
+pub(crate) fn folder_for(id: &GUID, token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<PathBuf> {
     let mut ptr = null_mut();
     unsafe {
-        hr(SHGetKnownFolderPath(id, 0, null_mut(), &mut ptr))?;
+        hr(SHGetKnownFolderPath(id, 0, token, &mut ptr))?;
         if ptr.is_null() {
             return Err(invalid("Missing known folder"));
         }

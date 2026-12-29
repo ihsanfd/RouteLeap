@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A durable rule is not an IP lease. Revalidate on this network before publishing it.
 use super::{Resolve, ResolveAll, Worker, now, probe, decision, race};
-use crate::routing::{self, Route};
+use crate::routing::{self, Check, Connectivity, Outcome, Route};
 use crate::doctor;
 use crate::{
     automatic::bridge::{Change, Feedback, FlowEvent, SLOTS, Signal},
@@ -275,8 +275,8 @@ enum ResultKind {
     Preflight(DnsCheck, (Option<std::net::IpAddr>, probe::Tls)),
     Direct6(DnsCheck6, Instant),
     Family(DnsCheck6, std::net::Ipv6Addr, bool, Instant),
-    DoctorAddress(Option<String>, Option<Ipv4Addr>, Option<Instant>),
-    DoctorResult(Option<String>, Ipv4Addr, doctor::Inspection, Option<bool>, Option<Instant>),
+    DoctorAddress(u64, Option<String>, Option<Ipv4Addr>, Option<Instant>),
+    DoctorResult(u64, Option<String>, Ipv4Addr, doctor::Inspection, Option<bool>, Option<Instant>),
     Direct(Option<(Ipv4Addr, bool)>, Vec<Ipv4Addr>, Instant, Option<Instant>),
     Tunnel(Ipv4Addr, probe::Verification, Vec<Ipv4Addr>, Instant),
     Refresh(String, Vec<Ipv4Addr>, Option<Instant>),
@@ -291,6 +291,7 @@ struct Probe {
 pub(super) struct Learning {
     entries: Vec<Option<Entry>>,
     app_exclusions: BTreeSet<String>,
+    discord_excluded: Option<bool>,
     saved_apps: HashSet<u64>,
     monitor: health::Monitor,
     jobs: [Option<Probe>; WIDTH],
@@ -313,7 +314,7 @@ pub(super) struct Learning {
     revisions: (u64, u64),
     labels: Vec<(u64, routing::Install)>,
     exact_exclusions: BTreeSet<routing::Digest>,
-    last_proof: Option<Instant>,
+    health: Connectivity,
     view_dirty: bool,
     seeds: std::vec::IntoIter<String>,
     learning: bool,
@@ -331,11 +332,11 @@ pub(super) struct Learning {
     parked: std::collections::VecDeque<DnsCheck>,
     stagger: Duration,
 }
-fn connect_status(valid_tls: bool, path_proven: bool) -> &'static str {
+fn connect_status(valid_tls: bool, path_proven: bool) -> Outcome {
     match (valid_tls, path_proven) {
-        (_, false) => "no-path",
-        (false, true) => "tls-failed",
-        (true, true) => "verified",
+        (_, false) => Outcome::NoPath,
+        (false, true) => Outcome::Tls,
+        (true, true) => Outcome::Verified,
     }
 }
 
@@ -498,6 +499,29 @@ fn grant(worker: &mut Worker, slot: u16, ip: std::net::IpAddr, expiry: Instant,
         && revisions == routing::revisions() && now() < until))
 }
 
+fn discord_name(name: &str) -> bool {
+    ["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media"]
+        .iter().any(|suffix| name.eq_ignore_ascii_case(suffix)
+            || name.len() > suffix.len()
+                && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
+                && name.get(name.len() - suffix.len()..).is_some_and(|tail| tail.eq_ignore_ascii_case(suffix)))
+}
+
+fn discord_app(name: &str) -> bool {
+    ["discord", "discord.exe", "discordcanary", "discordcanary.exe",
+        "discordptb", "discordptb.exe"].iter().any(|s| name.eq_ignore_ascii_case(s))
+}
+
+fn discord_status(current: bool, exception: bool, unavailable: bool, pending: bool)
+    -> crate::automatic::split::DiscordPolicy {
+    use crate::automatic::split::DiscordPolicy;
+    if !current { DiscordPolicy::Pending }
+    else if exception { DiscordPolicy::Exception }
+    else if unavailable { DiscordPolicy::Unavailable }
+    else if pending { DiscordPolicy::Pending }
+    else { DiscordPolicy::Applied }
+}
+
 fn keep_route(entry: &Entry, active: bool, required: bool) -> bool {
     // TLS to a physical edge does not demonstrate that the target's content
     // is available there. It cannot revoke an issued alias or a saved choice.
@@ -546,7 +570,8 @@ impl Learning {
             revisions: (u64::MAX, routing::revisions().1),
             labels: Vec::new(),
             exact_exclusions: BTreeSet::new(),
-            last_proof: None,
+            health: Connectivity::default(),
+            discord_excluded: None,
             view_dirty: false,
             // Limit unsolicited refresh traffic; all other rules warm on demand via DNS.
             seeds: if resolve_all.is_some() {
@@ -605,10 +630,24 @@ impl Learning {
         }
     }
 
-    pub(super) fn restoring(&self) -> bool {
-        now().saturating_sub(self.start) < RESTORE_BUDGET && (self.seeds.len() > 0 ||
-            self.entries.iter().flatten().any(|e| e.signal.reason == CACHED
-                && matches!(e.state, State::Suspected | State::Verifying)))
+    pub(super) fn discord_policy(&self, options: &crate::automatic::bridge::Routing)
+        -> crate::automatic::split::DiscordPolicy {
+        let revisions = routing::revisions();
+        let exception = options.direct.iter().any(|name| discord_app(name))
+            || self.discord_excluded == Some(true);
+        let pending = (now().saturating_sub(self.start) < RESTORE_BUDGET
+                && self.seeds.as_slice().iter().any(|name| discord_name(name)))
+            || self.entries.iter().flatten().any(|entry| discord_name(&entry.signal.name)
+                && matches!(entry.state, State::Suspected | State::Verifying | State::RecheckingDirect))
+            || self.dns_inflight.keys().any(|key| discord_name(&key.0))
+            || self.waiting.iter().chain(self.parked.iter()).any(|q| discord_name(&q.name))
+            || self.waiting6.iter().any(|q| discord_name(&q.name));
+        discord_status(self.revisions == revisions, exception,
+            self.discord_excluded.is_none() || options.game || !self.learning, pending)
+    }
+
+    pub(super) fn policy_revision(&self) -> (u64, u64) {
+        self.revisions
     }
 
     fn restore(&mut self, worker: &mut Worker, time: u64) -> io::Result<()> {
@@ -677,7 +716,7 @@ impl Learning {
                 }
             }
         }
-        routing::publish_current(self.revisions, self.last_proof, rows);
+        routing::publish_current(self.revisions, self.health.proof, rows);
         routing::request_sample();
     }
 
@@ -721,7 +760,7 @@ impl Learning {
                     _ => (),
                 }
             }
-            doctor::cancel();
+            doctor::cancel_current();
             self.monitor = health::Monitor::default();
         }
         let excluded: BTreeSet<_> = routing::app_exclusions().into_iter().collect();
@@ -788,6 +827,11 @@ impl Learning {
         routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?.names
             .retain(|name| !reset && !routing::direct(name));
         self.view_dirty = true;
+        // Cache the read-only verdict at the worker acknowledgment boundary,
+        // not on every heartbeat. Never change a route for the launcher.
+        self.discord_excluded = routing::exceptions().ok().map(|items| items.iter().any(|(key, _)| {
+            if key.app { discord_app(&key.name) } else { discord_name(&key.name) }
+        }));
         self.revisions = revisions;
         if self.resolve_all.is_some() {
             for name in additions {
@@ -817,7 +861,7 @@ impl Learning {
         self.labels.clear();
         self.saved_apps.clear();
         self.healthy_until = Arc::default();
-        self.last_proof = None;
+        self.health = Connectivity::default();
         self.stagger = Duration::from_millis(85);
         self.monitor = health::Monitor::default();
     }
@@ -825,9 +869,13 @@ impl Learning {
     fn concurrency(&self) -> usize {
         self.jobs.iter().flatten().count()
     }
-    pub(super) fn heartbeat(&mut self, bytes: [u64; 2]) -> Option<Instant> {
-        self.monitor.sample(now(), bytes, self.last_proof);
-        self.last_proof
+    pub(super) fn heartbeat(&mut self, bytes: [u64; 2]) -> Connectivity {
+        self.health.network = self.revisions.1;
+        if let Some(check) = self.healthy_until.latest() && self.health.direct != Some(check) {
+            self.health.observe(check, true);
+        }
+        self.monitor.sample(now(), bytes, self.health.proof);
+        self.health
     }
     pub(super) fn active_count(&self) -> usize {
         self.last.installed.count_ones() as usize + self.last.promoted as usize
@@ -1419,30 +1467,38 @@ impl Learning {
             ResultKind::Family(q, ip, valid, observed) => {
                 return self.finish_family(index, worker, q, ip, valid, observed);
             }
-            ResultKind::DoctorAddress(target, Some(ip), until) => {
+            ResultKind::DoctorAddress(generation, target, Some(ip), until) => {
+                if !doctor::current(generation) { return Ok(()); }
                 let name = target.as_deref().unwrap_or(CONNECT_CHECK).to_owned();
-                if routing::direct(&name) {doctor::cancel(); return Ok(());}
+                if routing::direct(&name) {doctor::cancel(generation); return Ok(());}
                 let socket=probe::Bound::new()?;
                 worker.policy(Change::Probe(index as u8, Some((ip,socket.port))))?;
                 let job=thread::Builder::new().spawn(move || {
                     let aaaa=Some(doctor::nodata(&name));
                     let deadline=Instant::now()+Duration::from_secs(4);
                     let code=socket.inspect(&name,ip,deadline);
-                    ResultKind::DoctorResult(target,ip,code,aaaa,until)
+                    ResultKind::DoctorResult(generation,target,ip,code,aaaa,until)
                 })?;
                 self.jobs[index]=Some(Probe{slot:None,job,cancelled:false});
                 return Ok(());
             }
-            ResultKind::DoctorAddress(_,None,_)=>{doctor::unresolved();return Ok(());}
-            ResultKind::DoctorResult(target,ip,code,aaaa,until)=>{
+            ResultKind::DoctorAddress(generation,target,None,_)=>{
+                if doctor::current(generation) && target.is_none() {
+                    self.health.observe(Check { at: Instant::now(), outcome: Outcome::Dns }, false);
+                }
+                doctor::unresolved(generation);
+                return Ok(());
+            }
+            ResultKind::DoctorResult(generation,target,ip,code,aaaa,until)=>{
                 let proof=worker.policy(Change::Probe(index as u8,None))?.probes & (1<<index) != 0;
+                if !doctor::current(generation) { return Ok(()); }
                 let mut conflict=false;
+                if target.is_none() {
+                    let outcome = connect_status(code.tls_ok(), proof);
+                    self.health.observe(Check { at: Instant::now(), outcome }, false);
+                    self.view_dirty = true;
+                }
                 if proof && code.tls_ok() {
-                    if target.is_none() {
-                        self.last_proof=Some(Instant::now());
-                        routing::set_internet("verified");
-                        self.view_dirty=true;
-                    }
                     if let Some(name)=&target && !routing::direct(name)
                         && let Some(slot)=self.entries.iter().position(|e|e.as_ref().is_some_and(|e| e.signal.name==*name && matches!(e.state,State::Tunneled|State::RecheckingDirect))) {
                         let left = until.map_or(0, |end| end.saturating_duration_since(Instant::now()).as_secs() as u32);
@@ -1450,18 +1506,12 @@ impl Learning {
                             conflict = worker.policy(Change::Map(slot as u16, ip, left, name_tag(&self.tags, name)))?.conflict;
                         }
                     }
-                } else if target.is_none() {
-                    if self.last_proof.is_none() {
-                        routing::set_internet(connect_status(false, proof));
-                    }
-                    self.view_dirty=true;
-                    doctor::health_failed();
                 }
-                doctor::finish(target.as_deref(),code,proof,aaaa,conflict);
+                doctor::finish(generation,target.as_deref(),code,proof,aaaa,conflict);
                 return Ok(());
             }
             ResultKind::Physical(healthy) => {
-                return match self.monitor.physical(now(), healthy, self.last_proof) {
+                return match self.monitor.physical(now(), healthy, self.health.proof) {
                     health::Verdict::Continue => Ok(()),
                     health::Verdict::Offline => Err(io::ErrorKind::NetworkUnreachable.into()),
                     health::Verdict::Tunnel => {
@@ -1482,18 +1532,16 @@ impl Learning {
                 self.jobs[index] = Some(Probe { slot: None, job, cancelled: false });
                 return Ok(());
             }
-            ResultKind::ConnectAddress(None) => "dns-failed",
+            ResultKind::ConnectAddress(None) => Outcome::Dns,
             ResultKind::ConnectTls(valid) => {
                 let inbound = worker.policy(Change::Probe(index as u8, None))?.probes;
                 connect_status(valid, inbound & (1 << index) != 0)
             }
             _ => unreachable!(),
         };
-        trace!("startup_tls={status} elapsed_ms={}", now().saturating_sub(self.start));
-        if status == "verified" {
-            self.last_proof = Some(Instant::now());
-        }
-        if self.monitor.result(now(), status, self.last_proof) {
+        trace!("startup_tls={status:?} elapsed_ms={}", now().saturating_sub(self.start));
+        self.health.observe(Check { at: Instant::now(), outcome: status }, false);
+        if self.monitor.result(now(), status, self.health.proof) {
             let servers = self.servers.clone();
             let health = self.healthy_until.clone();
             let job = thread::Builder::new().spawn(move || {
@@ -1501,8 +1549,6 @@ impl Learning {
             })?;
             self.jobs[index] = Some(Probe { slot: None, job, cancelled: false });
         }
-        // A concurrently verified route is also valid proof of tunnel reachability.
-        routing::set_internet(if self.last_proof.is_some() { "verified" } else { status });
         self.view_dirty = true;
         Ok(())
     }
@@ -1683,8 +1729,8 @@ impl Learning {
                     return Ok(());
                 }
                 self.proofs += 1;
-                self.last_proof = Some(Instant::now());
-                routing::set_internet("verified");
+                // A valid route proves transport, not DNS or general internet access.
+                self.health.proof = Some(Instant::now());
                 self.view_dirty = true;
                 if !installed { self.last = worker.policy(Change::Add(slot, e.signal.name.clone(), 0))?; }
                 let mut mapped = Mappings::default();
@@ -1825,7 +1871,7 @@ impl Learning {
         }
         if self.resolve_all.is_some()
             && let Some(index)=self.jobs.iter().position(Option::is_none)
-            && let Some(target)=doctor::next()
+            && let Some((generation,target))=doctor::next()
         {
             if let Some(name) = &target {
                 if let Some(slot) = self.entries.iter().position(|e| e.as_ref().is_some_and(|e| &e.signal.name == name)) {
@@ -1848,7 +1894,7 @@ impl Learning {
                     (resolve(name).ok().filter(|ip| crate::client_hello::public((*ip).into())
                         && !crate::automatic::known_block_page((*ip).into()) && !crate::automatic::DOH_V4.contains(ip)), None)
                 };
-                ResultKind::DoctorAddress(target,address,until)
+                ResultKind::DoctorAddress(generation,target,address,until)
             })?;
             self.jobs[index]=Some(Probe{slot:None,job,cancelled:false});
         }

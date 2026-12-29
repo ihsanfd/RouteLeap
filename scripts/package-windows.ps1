@@ -4,7 +4,8 @@
 param(
     [string]$SignedHelper,
     [string]$SignerSha256,
-    [switch]$Desktop
+    [switch]$Desktop,
+    [switch]$Lab
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -12,7 +13,11 @@ $root = [IO.Path]::GetFullPath("$PSScriptRoot/..")
 $inputs = "$root/.local/windivert-pc11"
 $packageVersion = (Select-String -LiteralPath "$root/Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+(?:-beta\.\d+)?)"$').Matches.Groups[1].Value
 if (!$packageVersion) { throw 'Invalid package version' }
-$target = "$root/.local/target/$packageVersion"
+# Keep the published inventory intact even when testing a same-version rebuild.
+$target = if ($Lab) { "$root/.local/target/windows-lab/$packageVersion" } else { "$root/.local/target/$packageVersion" }
+if ($Lab -and ($env:ROUTELEAP_UPDATE_REPO -or $env:ROUTELEAP_UPDATE_KEY)) {
+    throw 'The offline lab must not configure an update feed'
+}
 $stage = "$target/desktop-payload"
 $buildTarget = "$target/desktop"
 $rawHelper = Join-Path $target 'RouteLeapService-desktop-unsigned.exe'
@@ -102,15 +107,16 @@ function New-DesktopResources([string]$Version) {
         if (!$manifest.Contains('level="asInvoker"')) { throw 'Panel execution level missing' }
         [IO.File]::WriteAllText("$res/panel.manifest", $manifest)
         [IO.File]::WriteAllText("$res/setup.manifest", $manifest.Replace('level="asInvoker"', 'level="requireAdministrator"'))
-        foreach ($name in 'RouteLeap', 'RouteLeap-Setup', 'RouteLeapService') {
+        foreach ($name in 'RouteLeap', 'RouteLeap-Setup', 'RouteLeapService', 'Uninstall') {
             $description = switch ($name) {
                 'RouteLeap'        { 'RouteLeap' }
                 'RouteLeap-Setup'  { 'RouteLeap Setup' }
                 'RouteLeapService' { 'RouteLeap Service' }
+                'Uninstall'        { 'RouteLeap Uninstaller' }
             }
             # SCM launches the service; it needs version metadata but no UI manifest.
             $ui = if ($name -ne 'RouteLeapService') {
-                $manifestName = if ($name -eq 'RouteLeap') { 'panel.manifest' } else { 'setup.manifest' }
+                $manifestName = if ($name -eq 'RouteLeap-Setup') { 'setup.manifest' } else { 'panel.manifest' }
                 "1 ICON `"RouteLeap.ico`"`n1 24 `"$manifestName`""
             }
             @"
@@ -165,7 +171,7 @@ try {
     $metadata = & "$root/.local/rust/bin/cargo.exe" metadata --format-version 1 @featureFlags --locked --offline --filter-platform x86_64-pc-windows-gnu | ConvertFrom-Json
     $version = ($metadata.packages | Where-Object { $_.id -in $metadata.workspace_members }).version
     if ($version -cne $packageVersion) { throw 'Cargo package version mismatch' }
-    $panelRes, $setupRes, $serviceRes = New-DesktopResources $version
+    $panelRes, $setupRes, $serviceRes, $uninstallRes = New-DesktopResources $version
     $notices = [Text.StringBuilder]::new()
     [void]$notices.AppendLine('WinDivert 2.2.2-A (x64) | LGPLv3 or GPLv2').AppendLine('Copyright © Basil 2011-2022').AppendLine('Upstream: https://github.com/basil00/WinDivert').AppendLine('Bundled: WinDivert-LICENSE.txt, WinDivert-README.txt, WinDivert-2.2.2-Source.zip').AppendLine()
     [void]$notices.AppendLine('Public Suffix List | MPL-2.0 (Mozilla and contributors)').AppendLine('Source and license: https://publicsuffix.org/list/public_suffix_list.dat / https://mozilla.org/MPL/2.0/').AppendLine('Modified offline ASCII snapshot supplied in src/public-suffixes.txt.').AppendLine()
@@ -205,6 +211,9 @@ try {
     & "$root/.local/rust/bin/cargo.exe" rustc @flags --target-dir $buildTarget -- $panelRes
     $payload['RouteLeap.exe'] = [IO.File]::ReadAllBytes("$buildTarget/release/$panelBin.exe")
     Assert-X64 $payload['RouteLeap.exe'] 'panel'
+    & "$root/.local/rust/bin/cargo.exe" rustc --bin routeleap-uninstall --locked --release --offline @featureFlags --target-dir $buildTarget -- -Dwarnings $uninstallRes
+    $payload['Uninstall.exe'] = [IO.File]::ReadAllBytes("$buildTarget/release/routeleap-uninstall.exe")
+    Assert-X64 $payload['Uninstall.exe'] 'uninstall launcher'
     foreach ($item in $payload.GetEnumerator()) {
         [IO.File]::WriteAllBytes("$stage/$($item.Key)", $item.Value)
         [IO.File]::WriteAllBytes("$stage/$($item.Key).sha256", [Security.Cryptography.SHA256]::HashData($item.Value))
@@ -212,7 +221,7 @@ try {
     # Separate target tree: never replace the normal panel with a self-embedding build.
     $setupTarget = "$target/desktop-setup"
     & "$root/.local/rust/bin/cargo.exe" rustc @flags --target-dir $setupTarget -- --cfg routeleap_setup -Dwarnings $setupRes
-    foreach ($path in "$stage/RouteLeapService.exe", "$stage/RouteLeap.exe", "$setupTarget/release/$panelBin.exe") {
+    foreach ($path in "$stage/RouteLeapService.exe", "$stage/RouteLeap.exe", "$stage/Uninstall.exe", "$setupTarget/release/$panelBin.exe") {
         $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
         if ($info.ProductVersion -cne $version -or $info.FileVersion -cne $version) {
             throw "Version resource mismatch: $([IO.Path]::GetFileName($path))"

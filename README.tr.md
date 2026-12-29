@@ -2,13 +2,13 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.3.8
+# RouteLeap 0.4.0
 
 **Hangi uygulama ve sitelerin WireGuard kullanacağını seçin. Diğer bağlantılarınız kendi hattınızdan devam etsin.**
 
 Windows x64 için Rust ile geliştirildi · Kullanım istatistiği toplamaz · [English](README.md) · [AGPL-3.0](LICENSE)
 
-**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.8/RouteLeap-0.3.8-Setup.exe)** · 6,07 MB · [v0.3.8](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.8) · [İndirmeyi doğrula](#dogrulama)
+**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.0/RouteLeap-0.4.0-Setup.exe)** · 7,47 MB · [v0.4.0](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.0) · [İndirmeyi doğrula](#dogrulama)
 
 [Ubuntu Desktop 24.04 x64 için Linux ön sürümü](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.3.8-preview.1) · [Linux kurulumu ve kurtarma](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.3.8-preview.1/linux/README.md#türkçe)
 
@@ -18,19 +18,25 @@ Oyun oynarken yalnızca bir site için tünele ihtiyaç duyduğunuzu düşünün
 
 - **Akıllı öğrenme** doğrudan bağlantıyı tünelle karşılaştırır. İkisi de başarısız olursa yalnızca bu hataya dayanarak kural oluşturmaz.
 - **Etkin yollar** tüneli kullanan site ve uygulamaları gösterir. Kendiniz kural ekleyebilir veya bir hedefi istisnalara alabilirsiniz.
-- **Bağlantı Doktoru** tüneli denetler. Bir site için **Tanıla ve Onar**’ı, seçtiğiniz uygulamanın trafiğini en çok 60 saniye izlemek için **Uygulamayı gözlemle**’yi kullanın. Çift yönlü trafik ses kalitesini doğrulamaz.
+- **Yollar** ekranında **Ctrl+F** ile site veya uygulama arayın. **Enter** ile sonuçlara geçin. Seçtiğiniz kaydın ayrıntıları listenin altında görünür. Arama kutusunda **Esc** aramayı temizler.
+- **Bağlantı Doktoru** çevrimdışı çalışır. Hizmet, oturum, yerel ve etkin DNS kuralları ile UDP ve TCP yanıtlarını ayrı gösterir. Temizliğin bitmesi internetin çalıştığı anlamına gelmez. İsteğe bağlı ağ testi, iki hedefte Windows DNS ve HTTPS sonuçlarını etkinleştirmeden önce, sonra ve bağlantı kesilince karşılaştırır. İzin yalnız o panel çalışırken geçerlidir; ağ testi sorusunda **Hayır** ile iptal edilir. Bir sitenin hatası genel kesinti kanıtı değildir. Açtığınızda yerel denetim başlar. Hazır bir tünel varsa ayrıca çerezsiz bir HTTPS isteği yapılır; yönlendirmeler izlenmez ve içerik saklanmaz. Uygulama trafiğini gözlemlemek ayrıca onay ister.
+- Bağlanmadan önce WireSock’u kapatın. Aynı dosya bile iki istemcide aynı sonucu vermez: RouteLeap profildeki `DNS`, `AllowedApps`, `DisallowedApps` ve `#@ws:` talimatlarını uygulamaz. Uç nokta, etkin yollar ve DNS kapsamı ayrı karşılaştırılmalıdır.
 
 ## Kurulum
 
 Bir WireGuard profiline ihtiyacınız var. RouteLeap hazır VPN sunucusu veya hesap sunmaz.
 
 1. [Kurucuyu doğrulayın](#dogrulama), ardından açıp **Kur**’u seçin. Kurulum, `RouteLeapService` hizmetini yüklemek için yönetici onayı ister. Panel normal Windows hesabınızla çalışır.
-2. Kullanma yetkiniz olan WireGuard `.conf` dosyasını içe aktarın. Cloudflare koşullarını inceleyerek deneysel WARP kaydını da deneyebilirsiniz. Bu entegrasyon resmî değildir. Sağlayıcı kaydı reddedebilir.
-3. **Bağlan**’ı seçin. **Tünel hazır** yazısı, RouteLeap’in tünel üzerinden bir TLS bağlantısını doğruladığını gösterir. Bazı site veya uygulamalarda bağlantı sorunu devam edebilir.
+2. **Bağlan**’ı seçin. **Profil oluştur (Önerilen)** koşulları kabul ettiğinizde Cloudflare WARP’a cihaz kaydı yapar. Bu deneysel entegrasyon resmî değildir ve sağlayıcı kaydı reddedebilir. **Kendi profilini kullan** ile kullanma yetkiniz olan bir WireGuard `.conf` dosyasını seçebilirsiniz. Dosyayı panele bırakırsanız **Kaydet** bağlanmadan seçer, **Kaydet ve bağlan** bağlantıyı başlatır, **İptal** yuvayı değiştirmez.
+3. Gerekirse **Bağlan**’ı seçin. Oturum raporunda son tünel doğrulamasını, Windows DNS sonucunu ve normal internet kontrolünü ayrı inceleyebilirsiniz.
+
+**Discord** isteğe bağlıdır ve başlangıçta kapalıdır. Desteklenen masaüstü kurulumu varsa **Ayarlar → Windows ile başlat** altında açabilirsiniz. Discord’un kendi başlangıcını önce Discord’dan kapatın. Son kararınız Bağlan ise RouteLeap yalnızca Windows oturumu açıldığında en çok beş dakika bekler. Tünel, DNS ve ilgili yol doğrulanınca bir açılış isteği gönderir. Bu, Discord erişimi veya ses testi değildir. Kapatınca Discord’un bağımsız başlangıcını Discord → Kullanıcı Ayarları → Windows Ayarları’ndan tekrar açabilirsiniz.
 
 ### Bağlantıyı sürdürme
 
-**Bağlan** sonrasında ağ kesilirse RouteLeap panel gizliyken de yeniden dener. **Bağlantıyı kes**, **Çık** veya **Ctrl+Alt+F10** bu isteği sonraki oturumlar için de iptal eder. Pencereyi gizlemek, uyku, güncelleme ve Windows’u kapatmak iptal değildir. **İşlem gerekiyor** görünürse oturum raporundaki nedeni giderin; **Şimdi dene** beklemeyi kısaltır. Yönetici tarafından durdurulmuş hizmeti uygulama açmaz.
+**Bağlan** sonrasında ağ kesilirse RouteLeap panel gizliyken de yeniden dener. **Bağlantıyı kes**, **Çıkış** veya **İnternetimi geri getir** bu isteği sonraki oturumlar için de iptal eder. Pencereyi gizlemek, uyku, güncelleme ve Windows’u kapatmak iptal değildir. Yönetici tarafından durdurulmuş hizmeti uygulama açmaz.
+
+Erişim kesilirse panelden veya tepsi menüsünden **İnternetimi geri getir**’i seçin. **Ctrl+Alt+F10** yalnız Windows kısayol kaydına izin verdiyse kullanılabilir. Kurtarma geçici RouteLeap kurallarının kaldırıldığını denetler. Windows ağ ayarlarını sıfırlamaz, internetin çalıştığını varsaymaz. DNS geçişi doğrulanamazsa veya birden çok bulgu erişim kaybına işaret ederse otomatik denemeler duraklar. **Bağlantı Doktoru**’nu inceleyip **Şimdi dene**’yi seçin veya ağ değişimini bekleyin.
 
 **Windows ile başlat** açıksa aynı hesapla oturum açtığınızda son isteğiniz Bağlan ise aynı profille devam edilir. Bağlantıyı elle kestiyseniz yalnız panel başlar. Eski `auto-login` kaydı etkinse ve henüz bir karar kaydedilmemişse ilk geçişte seçili profil kullanılır. Windows’un devre dışı bıraktığı başlangıç aşılmaz; silinen veya değiştirilen profilin yerine başkası kullanılmaz.
 
@@ -44,7 +50,11 @@ Bir WireGuard profiline ihtiyacınız var. RouteLeap hazır VPN sunucusu veya he
 | Öğrenilen yolları sıfırlamak | Onaylamadan önce sayıları kontrol edin. Elle eklediğiniz siteler, uygulamalar, alt alan tercihleri ve istisnalar korunur. |
 | Oturumu bitirmek | Sistem tepsisindeki simgeye sağ tıklayıp **Çıkış**’ı seçin. Pencereyi kapatmak yalnızca paneli gizler. |
 
-Hizmet Windows ile başlar. Bağlantı kesildiğinde paket sürücüsü ve geçici DNS kuralları kaldırılır, hizmet boşta bekler. Güncelleme ve kaldırma yönetici onayı gerektirir. Kaldırıcı, silme kutusunu işaretlemediğiniz sürece verilerinizi korur.
+Hizmet Windows ile başlar. Bağlantı kesildiğinde paket sürücüsü ve geçici DNS kuralları kaldırılır, hizmet boşta bekler. Güncelleme ve kaldırma yönetici onayı gerektirir.
+
+**Çevrimdışı bakım:** Kurulum klasöründeki `Uninstall.exe`, **Ayarlar → Onar / kaldır**, Windows **Yüklü uygulamalar** ve **Programlar ve Özellikler** aynı korumalı bakım aracını açar. İndirilen kurucuya veya internete gerek yoktur. Panel açılmıyorsa **İnternetimi geri getir**’i seçebilirsiniz. Araç eksikse veya kurulum eskiyse doğrulanmış 0.4.0 kurucusunu açın. Yarım işlem kurtarıldıysa kurucuyu yeniden açıp asıl işleminizi seçin.
+
+**Kaldır → Tamamen kaldır**, uygulama ve hizmetin yanı sıra bu hesaptaki kayıtlı profilleri, ayarları, yolları ve doğrulanan kurulum yedeklerini de siler. Verilerinizi saklamak için **Profilleri ve ayarları koruyarak kaldır**’ı seçin. İçe aktardığınız özgün dosyalar, diğer hesaplar ve sahipliği doğrulanamayan öğeler silinmez. Son ekranda kalan öğeleri ve varsa yeniden başlatma gereğini kontrol edin.
 
 ## Yönlendirme sınırları
 
@@ -60,7 +70,7 @@ Profiller ve kayıtlı kurallar Windows DPAPI ile yerel olarak şifrelenir. Rout
 
 ## İndirmeyi doğrulama
 
-Kurucunun dosya özetini [0.3.8 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.8/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
+Kurucunun dosya özetini [0.4.0 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.0/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
 
 Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen uyarı verebilir, kuruluşunuzun politikaları kurulumu engelleyebilir. [Windows indirme rehberi](ANTIVIRUS.md)
 
@@ -68,10 +78,10 @@ Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen 
 <summary>PowerShell komutu ve güncelleme kontrolleri</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.3.8-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.4.0-Setup.exe -Algorithm SHA256
 ```
 
-Panel 12 saatte bir veya isteğiniz üzerine GitHub’daki sürümleri kontrol eder. Ön sürümleri görmek için Ayarlar’da beta sürümlerini etkinleştirin. İndirme yalnızca **Güncelle**’ye bastığınızda başlar. RouteLeap yönetici onayı istemeden önce `SHA256SUMS` dosyasının Ed25519 imzasını ve kurucunun özetini doğrular. Bu kontroller Windows yayıncısının kimliğini kanıtlamaz.
+Panel 12 saatte bir veya isteğiniz üzerine GitHub’daki sürümleri kontrol eder. Ön sürümleri görmek için Ayarlar’da beta sürümlerini etkinleştirin. **Güncelleme var** kurulu ve yeni sürümü gösterir. İndirme yalnız **İndir ve kur**’u seçince başlar. RouteLeap yönetici onayı istemeden önce `SHA256SUMS` dosyasının Ed25519 imzasını ve kurucunun özetini doğrular. Bu kontroller Windows yayıncısının kimliğini kanıtlamaz.
 
 </details>
 

@@ -10,6 +10,7 @@ pub(super) struct Inbox {
     panel: OwnedHandle,
     connect: OwnedHandle,
     login: OwnedHandle,
+    resume: OwnedHandle,
 }
 
 fn signal(name: *const u16) -> io::Result<OwnedHandle> {
@@ -19,11 +20,13 @@ fn signal(name: *const u16) -> io::Result<OwnedHandle> {
 }
 
 impl Inbox {
+
     pub(super) fn open() -> io::Result<Self> {
         Ok(Self {
             panel: signal(w!("Local\\RouteLeapDailyShow"))?,
             connect: signal(w!("Local\\RouteLeapDailyConnect"))?,
             login: signal(w!("Local\\RouteLeapDailyLogin"))?,
+            resume: signal(w!("Local\\RouteLeapDailyResume"))?,
         })
     }
 
@@ -32,6 +35,7 @@ impl Inbox {
             Launch::Panel => &self.panel,
             Launch::Connect => &self.connect,
             Launch::Login => &self.login,
+            Launch::Resume => &self.resume,
         }
     }
 
@@ -56,11 +60,21 @@ pub(super) enum Request {
 }
 
 impl Launch {
+    pub(crate) fn startup(argument: &str) -> Self {
+        if argument == "recover-panel" { return Self::Resume; }
+        super::logon::issue();
+        Self::Login
+    }
+
+    pub(super) fn background(self) -> bool {
+        matches!(self, Self::Login | Self::Resume)
+    }
+
     pub(super) fn request(self, state: State, has_profile: bool) -> Request {
         match self {
             // Re-evaluate persisted intent in Engine even if profiles.dat is
             // not yet accessible. Never turn a delayed login into a click.
-            Self::Login => Request::Ensure,
+            Self::Login | Self::Resume => Request::Ensure,
             Self::Connect if idle(state) && !has_profile => Request::FirstConnection,
             Self::Connect if idle(state) => Request::Connect,
             Self::Panel | Self::Connect => Request::Show,

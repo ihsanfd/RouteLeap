@@ -41,6 +41,10 @@ pub(crate) struct Snapshot {
     pub generation: u64,
     pub retry_secs: Option<u64>,
     pub last_success: Option<SystemTime>,
+    pub last_success_generation: u64,
+    pub last_error: Option<(u64, u64, io::ErrorKind, Failure)>,
+    pub checks: routeleap::doctor::NetworkChecks,
+    pub recent: bool,
     pub outage_secs: u64,
     pub manually_stopped: bool,
 }
@@ -50,6 +54,7 @@ pub(crate) struct Snapshot {
 pub(crate) enum Failure {
     #[default]
     Other, WireSock, Nrpt, Busy, Helper, Protocol, Driver, Cleanup, Profile, ServiceStopped, Storage,
+    Access, Uncertain, RollbackUnconfirmed, HttpsAccess,
 }
 
 fn issue(error: &io::Error) -> Option<DesktopIssue> {
@@ -57,7 +62,14 @@ fn issue(error: &io::Error) -> Option<DesktopIssue> {
 }
 
 pub(crate) fn classify(error: &io::Error) -> Failure {
-    if issue(error) == Some(DesktopIssue::Cleanup) { return Failure::Cleanup; }
+    match issue(error) {
+        Some(DesktopIssue::Cleanup) => return Failure::Cleanup,
+        Some(DesktopIssue::RollbackUnconfirmed) => return Failure::RollbackUnconfirmed,
+        Some(DesktopIssue::Access) => return Failure::Access,
+        Some(DesktopIssue::HttpsAccess) => return Failure::HttpsAccess,
+        Some(DesktopIssue::Uncertain) => return Failure::Uncertain,
+        _ => (),
+    }
     let message = error.to_string().to_ascii_lowercase();
     if error.raw_os_error() == Some(1306) {
         Failure::Protocol
@@ -84,7 +96,8 @@ fn fault(error: io::Error) -> Fault {
     use io::ErrorKind::*;
     let failure = classify(&error);
     let kind = error.kind();
-    let state = if matches!(failure, Failure::ServiceStopped | Failure::Protocol | Failure::WireSock | Failure::Driver | Failure::Nrpt | Failure::Cleanup)
+    let state = if matches!(failure, Failure::ServiceStopped | Failure::Protocol | Failure::WireSock | Failure::Driver
+        | Failure::Nrpt | Failure::Cleanup | Failure::Access | Failure::HttpsAccess | Failure::Uncertain | Failure::RollbackUnconfirmed)
         || matches!(kind, PermissionDenied | InvalidInput | InvalidData | Unsupported)
         || error.raw_os_error() == Some(1060) {
         State::Blocked
@@ -130,9 +143,24 @@ impl Controller {
     fn next(&self) -> Option<Attempt> {
         let mut plan = self.lock();
         let mut offline = false;
+        let mut paused_route = None;
         while !plan.exit {
             let time = now();
             if let Some(attempt) = plan.begin(time) { return Some(attempt); }
+            if plan.paused() {
+                // Read only local state after rollback. An interface notification
+                // alone (including our own cleanup) must not reinstall the rule.
+                let current = automatic::route_state();
+                let changed = current != *paused_route.get_or_insert(current);
+                if plan.network_returned(time, changed, automatic::network_ready().is_ok()) {
+                    routeleap::doctor::refresh_network();
+                    record(Event::Network, plan.view.generation, 1);
+                    continue;
+                }
+                plan = self.changed.wait_timeout(plan, Duration::from_secs(3))
+                    .unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
             plan = match plan.due {
                 Some(due) => {
                     let mut wait = due.saturating_sub(time);
@@ -193,16 +221,21 @@ impl Controller {
             publish: &|sample| {
                 let stats = sample.unwrap_or_default();
                 let mut plan = self.lock();
-                let proof = if stats.proof == plan.view.session.proof && stats.proof.is_some() {
+                let health = stats.health;
+                let old = plan.view.session.health;
+                let changed = health.proof.is_some() && health.proof != old.proof;
+                let proof = if health.proof == old.proof && health.proof.is_some() {
                     plan.view.last_success
                 } else {
-                    stats.proof.and_then(|t| SystemTime::now().checked_sub(t.elapsed()))
+                    health.proof.and_then(|t| SystemTime::now().checked_sub(t.elapsed()))
                 };
-                let changed = stats.proof.is_some() && stats.proof != plan.view.session.proof;
                 let recovered = plan.publish(a, now(), proof, stats);
                 drop(plan);
                 if !a.cancelled() && (recovered || changed) {
                     record(Event::Verified, a.id, u64::from(recovered));
+                }
+                if !a.cancelled() && health.last_failure != old.last_failure && let Some(check) = health.last_failure {
+                    record(Event::CheckFailed, a.id, check.outcome as u64);
                 }
             },
         });
@@ -219,20 +252,27 @@ impl Controller {
     }
 
     fn run(self: Arc<Self>) {
-        let _watch = wake::Watch::new(&self);
         let random = RandomState::new();
         while let Some(attempt) = self.next() {
             let id = attempt.id;
+            routeleap::doctor::begin_attempt(id, attempt.retries);
+            let mut reconciliation = None;
             record(Event::Attempt, id, attempt.port as u64);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt(&attempt)));
             let mut failure = result.unwrap_or_else(|_| Err(Fault::blocked(io::ErrorKind::Other, Failure::Cleanup))).err();
-            if failure.is_some_and(|f| f.failure == Failure::Cleanup) && attempt.gate != Gate::Reconcile {
+            if failure.is_some_and(|f| matches!(f.failure, Failure::Cleanup | Failure::RollbackUnconfirmed))
+                && attempt.gate != Gate::Reconcile {
                 record(Event::Cleanup, id, 0);
                 // On lost worker/guardian proof, reconcile once. Never cycle a
                 // failed cleanup or force-stop another consumer's driver.
-                if split::reconcile().is_ok() {
+                reconciliation = Some(split::reconcile().is_ok());
+                if reconciliation == Some(true) {
                     record(Event::Cleanup, id, 1);
-                    failure = Some(fault(io::ErrorKind::BrokenPipe.into()));
+                    failure = Some(if failure.is_some_and(|f| f.failure == Failure::RollbackUnconfirmed) {
+                        Fault::blocked(io::ErrorKind::Other, Failure::Uncertain)
+                    } else {
+                        fault(io::ErrorKind::BrokenPipe.into())
+                    });
                 }
             }
             if let Some(f) = failure {
@@ -246,16 +286,26 @@ impl Controller {
             let view = plan.view;
             drop(plan);
             if attempt.cancelled() { record(Event::Cancelled, id, 1); }
+            routeleap::doctor::finish_connection_attempt(id, reconciliation, view.manually_stopped && !view.wanted, due.is_some());
             if view.state == State::Blocked { record(Event::Blocked, id, view.failure as u64); }
             if let Some(due) = due { record(Event::Retry, id, due.saturating_sub(time)); }
         }
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Engine {
     thread: Option<JoinHandle<()>>,
     controller: Arc<Controller>,
+    _watch: wake::Watch,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        let controller = Arc::new(Controller::default());
+        // The offline Doctor also needs cancellation when Windows changes networks.
+        let watch = wake::Watch::new(&controller);
+        Self { thread: None, controller, _watch: watch }
+    }
 }
 
 impl Engine {
@@ -283,16 +333,20 @@ impl Engine {
     pub(crate) fn start(&mut self) -> io::Result<()> {
         if self.controller.lock().view.wanted { return Ok(()); }
         let target = profiles::want_active()?;
+        routeleap::doctor::refresh_network();
         self.request(Some(target), Event::Connect)
     }
 
-    pub(crate) fn ensure_connected(&mut self) -> io::Result<()> {
+    pub(crate) fn ensure_connected(&mut self, sign_in: bool) -> io::Result<()> {
         let view = self.controller.lock().view;
         if view.wanted || view.manually_stopped { return Ok(()); }
+        let origin = if sign_in { Event::Login }
+            else if std::env::args_os().nth(1).is_some_and(|s| s.to_string_lossy().starts_with("--first-launch=")) { Event::Update }
+            else { Event::Recover };
         let mode = match status() {
             Ok(login::Status::Off) => return Ok(()),
             Ok(mode) => mode,
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => return self.request(None, Event::Login),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => return self.request(None, origin),
             Err(e) => return Err(e),
         };
         let target = match profiles::intent(mode == login::Status::Automatic) {
@@ -304,26 +358,25 @@ impl Engine {
             Ok(intent) => intent.target,
             Err(_) => None, // Profile store may not be mounted yet. The controller rechecks it.
         };
-        let origin = match std::env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
-            Some("recover-panel") => Event::Recover,
-            Some(v) if v.starts_with("--first-launch=") => Event::Update,
-            _ => Event::Login,
-        };
         self.request(target, origin)
     }
 
     pub(crate) fn stop(&mut self) -> io::Result<()> {
         let mut plan = self.controller.lock();
-        plan.cancel(true);
         let id = plan.view.generation;
+        routeleap::doctor::manual_stop(id);
+        plan.cancel(true);
         drop(plan);
         self.controller.changed.notify_one();
+        routeleap::doctor::invalidate_checks();
+        routeleap::routing::clear_connectivity();
         let saved = profiles::want_stopped();
         record(Event::Stop, id, u64::from(saved.is_ok()));
         if let Err(e) = &saved {
             let mut plan = self.controller.lock();
             plan.view.failure = Failure::Storage;
             plan.view.error = Some(e.kind());
+            plan.view.last_error = Some((id, now(), e.kind(), Failure::Storage));
             plan.view.state = State::Failed;
             record(Event::Storage, id, 0);
         }
@@ -335,6 +388,7 @@ impl Engine {
         let mut plan = self.controller.lock();
         if plan.exit { return; }
         plan.exit = true;
+        routeleap::doctor::revoke_network();
         plan.cancel(false);
         let id = plan.view.generation;
         drop(plan);
@@ -345,12 +399,38 @@ impl Engine {
     pub(crate) fn try_now(&mut self) {
         let mut plan = self.controller.lock();
         if plan.wake(now(), true) {
+            routeleap::doctor::refresh_network();
             record(Event::RetryNow, plan.view.generation, 1);
             self.controller.changed.notify_one();
         }
     }
 
-    pub(crate) fn snapshot(&mut self) -> Snapshot { self.controller.lock().snapshot(now()) }
+    pub(crate) fn drained(&self) -> bool { self.controller.lock().drained() }
+
+    pub(crate) fn restored(&self, clean: bool) {
+        let mut plan = self.controller.lock();
+        plan.restored(now(), clean);
+        record(Event::Restore, plan.view.generation, u64::from(clean));
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        self.current().0
+    }
+
+    pub(crate) fn current(&self) -> (Snapshot, Option<Target>) {
+        let plan = self.controller.lock();
+        let mut view = plan.snapshot(now());
+        let target = plan.requested_profile();
+        drop(plan);
+        view.checks = routeleap::doctor::network_checks();
+        if view.session.health.network != view.checks.network {
+            view.session.health = routeleap::routing::Connectivity {
+                network: view.checks.network, ..Default::default()
+            };
+        }
+        view.recent = view.session.health.proven();
+        (view, target)
+    }
 }
 
 impl Drop for Engine {

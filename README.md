@@ -2,13 +2,13 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.3.8
+# RouteLeap 0.4.0
 
 **Choose which apps and sites use WireGuard. Keep the rest on your usual connection.**
 
 Built in Rust for Windows x64 · No analytics · [Türkçe](README.tr.md) · [AGPL-3.0](LICENSE)
 
-**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.8/RouteLeap-0.3.8-Setup.exe)** · 6.07 MB · [v0.3.8](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.3.8) · [Verify your download](#verify-your-download)
+**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.0/RouteLeap-0.4.0-Setup.exe)** · 7.47 MB · [v0.4.0](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.0) · [Verify your download](#verify-your-download)
 
 [Linux preview for Ubuntu Desktop 24.04 x64](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.3.8-preview.1) · [Linux setup and recovery](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.3.8-preview.1/linux/README.md)
 
@@ -18,19 +18,25 @@ Suppose a site needs the tunnel while you're playing a game. Add the site in Rou
 
 - **Smart learning** compares direct and tunneled connections. If both fail, that failure alone won't create a rule.
 - **Active routes** shows which sites and apps use the tunnel. Add your own choices or keep a destination direct with an exclusion.
-- **Connection doctor** checks the tunnel. Use **Diagnose and repair** for a site or **Observe application** to check a selected app’s traffic for up to 60 seconds. Traffic in both directions does not confirm voice quality.
+- In **Routes**, press **Ctrl+F** to find a site or app and **Enter** to focus the results. Select a row to see its details below the list. **Esc** clears the search field.
+- **Connection Doctor** works offline. It separates service and session state, local and effective DNS rules, and UDP and TCP replies. A clean disconnect does not prove Internet access. The optional network test compares two Windows DNS and HTTPS controls before and after activation and after removal. It runs only with consent in the current panel; choose **No** on the test prompt to revoke it. A single failed site is not proof of a general outage. Opening it starts the local check. With a ready tunnel, it also sends a cookie-free HTTPS request without following redirects or saving content. Observing an app’s traffic requires a separate confirmation.
+- Close WireSock before connecting. Even the same configuration is not a like-for-like test: RouteLeap does not apply profile `DNS`, `AllowedApps`, `DisallowedApps` or `#@ws:` directives. Compare endpoints, effective routes and DNS scope separately.
 
 ## Get started
 
 You'll need a WireGuard profile. RouteLeap doesn't include a VPN server or an account.
 
 1. [Verify the installer](#verify-your-download), then run it and choose **Install**. Setup needs administrator approval to install `RouteLeapService`. The panel runs under your normal Windows account.
-2. Import a WireGuard `.conf` file you're authorized to use. You can also try experimental WARP registration after reviewing Cloudflare's terms. This integration is unofficial and the provider may decline registration.
-3. Select **Connect**. **Tunnel ready** means RouteLeap verified a TLS connection through the tunnel. Individual sites and apps may still have their own connection issues.
+2. Choose **Connect**. **Create a profile (Recommended)** registers this device with Cloudflare WARP when you accept the terms. This experimental integration is unofficial and registration may be declined. **Use your own profile** opens the WireGuard `.conf` picker. Only use authorized files. When dropping a file, **Save** selects it without connecting, **Save and connect** connects immediately, and **Cancel** leaves the slot unchanged.
+3. Select **Connect** if needed. Check the last tunnel proof separately from Windows DNS and normal Internet access in the session report.
+
+**Discord** startup is optional and off by default. With a supported desktop installation, enable it under **Settings → Start with Windows** after turning off Discord’s own startup. If your last choice was Connect, RouteLeap waits up to five minutes at sign-in and requests launch once the tunnel, DNS and relevant policy are ready. This does not test Discord connectivity or voice. To restore independent startup, use Discord → User Settings → Windows Settings.
 
 ### Connection recovery
 
-After **Connect**, retry continues through an outage even with the panel hidden. **Disconnect**, **Quit** and **Ctrl+Alt+F10** also cancel future attempts across restarts. Hiding the window, sleep, an update or Windows shutdown does not. For **Action required**, resolve the cause in the session report; **Try now** shortens the wait. RouteLeap does not start a service stopped by an administrator.
+After **Connect**, retry continues through an outage even with the panel hidden. **Disconnect**, **Quit** and **Restore my internet** cancel future attempts across restarts. Hiding the window, sleep, an update or Windows shutdown does not. RouteLeap does not start a service stopped by an administrator.
+
+If access stops working, use **Restore my internet** in the panel or tray menu. **Ctrl+Alt+F10** is available only if Windows granted the shortcut. This stops retries and checks removal of RouteLeap temporary rules; it does not reset Windows networking or prove Internet access. If DNS activation fails or several signals indicate a possible regression, RouteLeap pauses rather than immediately repeating the change. Check **Connection Doctor**, then use **Try now** or wait for a network change.
 
 With **Start with Windows** enabled, signing in to the same account reconnects the same profile if your last request was Connect. After a manual disconnect only the panel starts. On first migration, an enabled `auto-login` with no saved decision uses the selected profile. Windows startup restrictions always apply. A removed or replaced profile is never silently substituted.
 
@@ -44,7 +50,11 @@ With **Start with Windows** enabled, signing in to the same account reconnects t
 | Clear learned routes | Check the counts before confirming. Manual sites, apps, subdomain choices and exclusions stay in place. |
 | End a session | Right-click the tray icon and choose **Quit**. Closing the window hides the panel. |
 
-The service starts with Windows. While disconnected, it stays idle without temporary DNS rules or an active packet driver. Updates and removal need administrator approval. Uninstall keeps your data unless you select the deletion checkbox.
+The service starts with Windows. While disconnected, it stays idle without temporary DNS rules or an active packet driver. Updates and removal need administrator approval.
+
+**Offline maintenance:** `Uninstall.exe` in the installation folder, **Settings → Repair / remove**, Windows **Installed apps** and **Programs and Features** open the same protected maintenance tool. Neither the download nor internet access is required. If the panel will not open, choose **Restore my internet**. If maintenance is missing or the installation is older, open a verified 0.4.0 installer. After recovering an interrupted operation, reopen Setup and choose the intended action again.
+
+**Uninstall → Remove completely** removes the app and service along with this account’s saved profiles, settings, routes and verified installation backups. To keep your data, select **Uninstall and keep profiles and settings** instead. Original imports, other accounts and items of uncertain ownership are left alone. Review the final report for retained items and any required restart.
 
 ## Routing limits
 
@@ -58,7 +68,7 @@ Profiles and saved rules are encrypted locally with Windows DPAPI. RouteLeap col
 
 ## Verify your download
 
-Compare the installer hash with [SHA256SUMS for 0.3.8](https://github.com/ihsanfd/RouteLeap/releases/download/v0.3.8/SHA256SUMS). For older versions, use the manifest attached to that release.
+Compare the installer hash with [SHA256SUMS for 0.4.0](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.0/SHA256SUMS). For older versions, use the manifest attached to that release.
 
 Setup and RouteLeapService have no Windows publisher signature. SmartScreen may warn you, and managed devices may block installation. See [Windows download guidance](ANTIVIRUS.md).
 
@@ -66,10 +76,10 @@ Setup and RouteLeapService have no Windows publisher signature. SmartScreen may 
 <summary>PowerShell command and update checks</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.3.8-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.4.0-Setup.exe -Algorithm SHA256
 ```
 
-The panel checks GitHub for releases every 12 hours or on request. Enable beta releases in Settings to see pre-releases. Downloads begin when you click **Update**. Before asking for administrator approval, RouteLeap verifies the Ed25519 signature on `SHA256SUMS` and the installer hash. These checks cover the update files and do not establish the Windows publisher's identity.
+The panel checks GitHub for releases every 12 hours or on request. Enable beta releases in Settings to see pre-releases. **Update available** shows the installed and offered versions. Only **Download and install** starts the download. Before asking for administrator approval, RouteLeap verifies the Ed25519 signature on `SHA256SUMS` and the installer hash. These checks cover the update files and do not establish the Windows publisher's identity.
 
 </details>
 

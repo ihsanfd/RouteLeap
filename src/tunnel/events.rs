@@ -22,6 +22,7 @@ pub enum Event {
     Connect = 1, Login, Update, Recover, Stop, Shutdown, Attempt, ServiceReady,
     WorkerReady, Network, Resume, Verified, Failure, Cleanup, Retry, Blocked,
     RetryNow, Port, Stalled, Disabled, Storage, GuardFailed, Cancelled,
+    DnsBound, DnsReady, DnsEffective, DnsAnswer, CheckFailed, Restore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +135,7 @@ pub(crate) fn flow(code: u8, token: u64, detail: u64) {
 }
 
 pub fn timeline(english: bool) -> String {
-    const LABELS: [(&str, &str); 24] = [
+    const LABELS: [(&str, &str); 30] = [
         ("?", "?"), ("Bağlan", "Connect"), ("Oturum açma", "Login"), ("Güncelleme", "Update"),
         ("Panel kurtarma", "Panel recovery"), ("Kullanıcı durdurdu", "Stopped by user"),
         ("Kapanış", "Shutdown"), ("Deneme / port sırası", "Attempt / port index"),
@@ -145,6 +146,10 @@ pub fn timeline(english: bool) -> String {
         ("Veri akışı durdu", "No tunnel traffic"), ("Sürdürme kapalı", "Resume disabled"),
         ("Kayıt hatası", "Storage error"), ("Koruma başlatılamadı", "Recovery guard unavailable"),
         ("İptal edildi", "Cancelled"),
+        ("DNS soketi açıldı", "DNS socket bound"), ("Yerel DNS yanıtladı", "Local DNS answered"),
+        ("DNS ilkesi etkin", "DNS policy effective"), ("İlk normal DNS yanıtı", "First regular DNS reply"),
+        ("Kontrol başarısız (1=DNS 2=TLS 3=yol 4=doğrudan)", "Check failed (1=DNS 2=TLS 3=path 4=direct)"),
+        ("Geçici kural temizliği (1=doğrulandı)", "Temporary rule cleanup (1=verified)"),
     ];
     const PATHS: [(&str, &str); 14] = [("?", "?"), ("Yeni tünel akışı", "New tunnel flow"),
         ("Tünel yanıtı", "Tunnel response"), ("Mevcut tünel akışı", "Reused tunnel flow"),
@@ -154,8 +159,8 @@ pub fn timeline(english: bool) -> String {
         ("Doğrudan sıfırlandı", "Direct reset"),
         ("Siteye özel adres kullanılmadı", "No site-specific address"),
         ("Doğrudan TLS başlangıcında TCP sıfırlandı", "Direct TCP reset during TLS startup")];
-    const FAILURES: [&str; 12] = ["other", "WireSock", "NRPT", "busy", "service", "protocol", "driver",
-        "cleanup", "profile", "service-stopped", "storage", "unknown"];
+    const FAILURES: [&str; 13] = ["other", "WireSock", "NRPT", "busy", "service", "protocol", "driver",
+        "cleanup", "profile", "service-stopped", "storage", "access-regression", "baseline-unknown"];
     let label = |pair: &(&'static str, &'static str)| if english { pair.1 } else { pair.0 };
     let journal = log();
     let mut text = String::from(if english { "Local events (UTC, newest first)\r\n" } else { "Yerel olaylar (UTC, son olay önce)\r\n" });

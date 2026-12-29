@@ -5,7 +5,7 @@ mod service;
 #[cfg(all(windows, feature = "dev-live"))]
 pub(crate) mod bridge;
 #[cfg(all(windows, feature = "dev-live"))]
-mod nrpt;
+pub(crate) mod nrpt;
 #[cfg(windows)]
 mod divert;
 #[cfg(all(windows, feature = "dev-live"))]
@@ -14,6 +14,12 @@ pub(crate) use divert::publisher;
 mod driver_evidence;
 #[cfg(windows)]
 mod owner;
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) use owner::shell_storage;
+#[cfg(all(windows, feature = "desktop"))]
+pub use watchdog::network::snapshot as route_state;
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) use watchdog::network::{Routes, internet_hint};
 mod packet;
 #[cfg(any(windows, test))]
 mod safety;
@@ -32,7 +38,7 @@ mod approval;
 #[cfg(windows)]
 mod launch;
 
-// Fixed public controls, independent of saved rules and field trials.
+// Built-in connectivity controls never come from saved routes or browsing history.
 pub const DIAGNOSTIC_HOSTS: [&str; 4] = [
     "www.mozilla.org",
     "www.microsoft.com",
@@ -73,22 +79,25 @@ pub fn known_block_page(ip: std::net::IpAddr) -> bool {
     ip.to_canonical() == std::net::IpAddr::from([195, 175, 254, 2])
 }
 
-/// Request a cooperative drain. A successful signal alone is not proof of cleanup.
+/// Only the panel that created the event can request this drain. Looking up
+/// the global name here could stop an unrelated session during startup.
 #[cfg(all(windows, feature = "desktop"))]
 pub fn emergency_stop() -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
-    unsafe {
-        let event = OpenEventW(EVENT_MODIFY_STATE, 0, watchdog::STOP_EVENT);
-        if event.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let event = OwnedHandle::from_raw_handle(event);
-        if SetEvent(event.as_raw_handle()) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    supervisor::signal_own_worker()
+}
+
+/// Setup runs elevated. Use exactly the service's orphan cleanup, including
+/// its worker exclusion and guardian check. Never stop a driver or service.
+#[cfg(all(windows, feature = "desktop"))]
+pub fn restore_offline() -> io::Result<()> {
+    service::cleanup()
+}
+
+/// Verify network rollback while the setup service remains paused and idle.
+/// Returns false if driver evidence is inconclusive. Never stops another driver.
+#[cfg(all(windows, feature = "desktop"))]
+pub fn verify_removal(install_dir: &std::path::Path) -> io::Result<bool> {
+    service::verify_removal(install_dir)
 }
 
 #[cfg(windows)]
@@ -194,7 +203,7 @@ pub struct Stats {
     pub reset_hops: Option<[u8; 2]>,
 }
 
-const WORKER_VERSION: u32 = 0x524c_000a;
+const WORKER_VERSION: u32 = 0x524c_000b;
 const HOPS: usize = 14 * size_of::<u32>();
 type WorkerFrame = [u8; HOPS + 2];
 

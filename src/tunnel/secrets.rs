@@ -71,12 +71,38 @@ impl Drop for Output {
     }
 }
 
+#[cfg(feature = "desktop")]
+thread_local! {
+    static SHELL_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only the synchronous intent transaction can borrow this authorization.
+/// It neither opens the profile store nor changes packet/service admission.
+#[cfg(feature = "desktop")]
+pub(super) fn shell_stop(base: &std::path::Path) -> io::Result<()> {
+    crate::automatic::shell_storage(base).ok_or(io::ErrorKind::PermissionDenied)?;
+    let _tree = crate::paths::lock_tree(base)?;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { SHELL_STOP.set(false); }
+    }
+    if SHELL_STOP.replace(true) { return Err(io::ErrorKind::WouldBlock.into()); }
+    let _reset = Reset;
+    super::profiles::record_stop(base)
+}
+
+fn storage_principal() -> bool {
+    #[cfg(feature = "desktop")]
+    if SHELL_STOP.get() { return true; }
+    crate::automatic::standard_user()
+}
+
 fn user_scope(interactive: bool) -> io::Result<()> {
     interactive.then_some(()).ok_or(io::ErrorKind::PermissionDenied.into())
 }
 
 pub(super) fn protect(bytes: &mut [u8]) -> io::Result<Vec<u8>> {
-    user_scope(crate::automatic::standard_user())?;
+    user_scope(storage_principal())?;
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
         pbData: bytes.as_mut_ptr(),
@@ -100,7 +126,7 @@ pub(super) fn protect(bytes: &mut [u8]) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn unprotect(bytes: &[u8], max: usize) -> io::Result<Sensitive<Vec<u8>>> {
-    user_scope(crate::automatic::standard_user())?;
+    user_scope(storage_principal())?;
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
         pbData: bytes.as_ptr().cast_mut(),

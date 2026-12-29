@@ -33,6 +33,10 @@ impl Drop for Graphics {
     }
 }
 
+pub(super) fn fit_scale(dpi: i32, w: i32, h: i32, available_w: i32, available_h: i32) -> i32 {
+    dpi.min((available_h - 8) * 96 / h).min((available_w - 8) * 96 / w).max(48)
+}
+
 pub(super) unsafe fn fit(hwnd: HWND, w: i32, h: i32) -> i32 {
     unsafe {
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -52,10 +56,7 @@ pub(super) unsafe fn fit(hwnd: HWND, w: i32, h: i32) -> i32 {
             );
         }
         let r = info.rcWork;
-        let scale = (dpi as i32)
-            .min((r.bottom - r.top - bh - 8) * 96 / h)
-            .min((r.right - r.left - bw - 8) * 96 / w)
-            .max(72);
+        let scale = fit_scale(dpi as i32, w, h, r.right - r.left - bw, r.bottom - r.top - bh);
         let (width, height) = (w * scale / 96 + bw, h * scale / 96 + bh);
         let mut current = RECT::default();
         GetWindowRect(hwnd, &mut current);
@@ -121,7 +122,7 @@ fn color(rgb: u32) -> u32 {
     rgb.swap_bytes() >> 8
 }
 fn card(id: usize) -> bool {
-    !matches!(id, TITLE | VERSION | SETTINGS | STATS | HEALTH | QUIT)
+    !matches!(id, TITLE | VERSION | SETTINGS | UPDATE_BADGE | RECOVER | HEALTH | ROUTES | DOCTOR | QUIT)
 }
 
 pub(super) unsafe fn colors(app: &App, dc: HDC, child: HWND) -> LRESULT {
@@ -133,7 +134,7 @@ pub(super) unsafe fn colors(app: &App, dc: HDC, child: HWND) -> LRESULT {
         SetBkColor(dc, bg);
         SetTextColor(
             dc,
-            color(if matches!(id, VERSION | HINT | DETAILS | TIMING | STATS) {
+            color(if matches!(id, VERSION | HINT | DETAILS | TIMING | STATS | ROUTE_DETAIL | ROUTE_LABEL | DISCORD_NOTE) {
                 p.muted
             } else {
                 p.ink
@@ -365,19 +366,30 @@ pub(super) unsafe fn paint(hwnd: HWND, app: &App, dc: HDC) {
                 c.pill([19, 13, 40, 40], 10, 0xf7fffc);
             }
             if app.routes_page.get() || app.doctor_page.get() {
-                c.pill([20, 64, 412, 396], 20, p.surface);
+                c.pill([20, 64, WIDTH - 40, HEIGHT - 169], 20, p.surface);
+                if app.routes_page.get() {
+                    c.fill(p.edge, |brush| {
+                        GdipFillRectangleI(c.0, brush, 40, 473, WIDTH - 80, 1);
+                    });
+                }
             } else if app.settings.get() {
-                c.pill([20, 64, 412, 200], 20, p.surface);
-                c.pill([20, 272, 412, 188], 20, p.surface);
+                c.pill([20, 64, WIDTH - 40, 190], 20, p.surface);
+                c.pill([20, 264, WIDTH - 40, 279], 20, p.surface);
             } else {
-                c.pill([20, 64, 412, 396], 24, p.surface);
+                c.pill([20, 64, WIDTH - 40, HEIGHT - 169], 24, p.surface);
+                // Fit the original illustration without stretching the flower.
+                let mut saved = 0;
+                GdipSaveGraphics(c.0, &mut saved);
+                GdipTranslateWorldTransform(c.0, 28.8, -14.0, MatrixOrderPrepend);
+                GdipScaleWorldTransform(c.0, 1.20, 1.20, MatrixOrderPrepend);
                 c.pond(
                     dark,
                     app.last.get().is_some_and(|s| s.state == State::Active),
                 );
+                GdipRestoreGraphics(c.0, saved);
             }
             c.fill(p.edge, |brush| {
-                GdipFillRectangleI(c.0, brush, 24, 462, 404, 1);
+                GdipFillRectangleI(c.0, brush, 24, HEIGHT - 64, WIDTH - 48, 1);
             });
             drop(c);
             let unit = |n: i32| (n * app.scale.get() + 48) / 96;
@@ -454,6 +466,13 @@ unsafe fn draw_button(hwnd: HWND, app: &App, dc: HDC, mut rect: RECT, hot: bool)
         let base = if card(id) { p.surface } else { p.bg };
         let (bg, ink) = if !enabled {
             (base, p.muted)
+        } else if matches!(id, ROUTE_ACTIVE | ROUTE_EXCEPTIONS) {
+            // Hover and keyboard focus must not imitate a selected tab.
+            if route_tab_selected(id, app.exceptions_page.get()) {
+                if app.dark.get() { (p.accent, p.bg) } else { (p.accent, p.surface) }
+            } else {
+                (if hot || down { p.edge } else { p.bg }, p.ink)
+            }
         } else if id == TOGGLE {
             (
                 if down {
@@ -469,9 +488,7 @@ unsafe fn draw_button(hwnd: HWND, app: &App, dc: HDC, mut rect: RECT, hot: bool)
             (p.tint, p.accent)
         } else if id == DELETE {
             (if hot { 0xfbdeda } else { 0xffefed }, 0x9e302b)
-        } else if down || hot || matches!(id, IMPORT | SELECT)
-            || (id == ROUTE_ACTIVE && !app.exceptions_page.get())
-            || (id == ROUTE_EXCEPTIONS && app.exceptions_page.get()) {
+        } else if down || hot || matches!(id, IMPORT | SELECT | ROUTE_ADD | DOCTOR_CANCEL) {
             (p.tint, p.accent)
         } else if matches!(id, QUIT | CURRENT | HEALTH) {
             (base, p.muted)
@@ -493,7 +510,8 @@ unsafe fn draw_button(hwnd: HWND, app: &App, dc: HDC, mut rect: RECT, hot: bool)
             let c = Canvas::new(dc, scale);
             let radius = if id == TOGGLE { 15 } else { 10 };
             if focused {
-                c.pill([0, 0, w, h], radius + 2, p.accent);
+                let outline = if matches!(id, ROUTE_ACTIVE | ROUTE_EXCEPTIONS) { p.muted } else { p.accent };
+                c.pill([0, 0, w, h], radius + 2, outline);
                 c.pill([2, 2, w - 4, h - 4], radius, base);
             }
             c.pill([3, 3, w - 6, h - 6], radius - 1, bg);
@@ -528,7 +546,8 @@ unsafe fn draw_button(hwnd: HWND, app: &App, dc: HDC, mut rect: RECT, hot: bool)
             label.as_ptr(),
             n,
             &mut rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+                if matches!(id, THEME | LANGUAGE) { 0 } else { DT_NOPREFIX },
         );
         SelectObject(dc, old);
     }

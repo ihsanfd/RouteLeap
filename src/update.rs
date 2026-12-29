@@ -261,16 +261,17 @@ pub(crate) enum Status {
     Current,
     Available,
     Installing,
+    Cancelled,
     Failed,
 }
 
-fn error_label(error: &io::Error) -> &'static str {
-    match error.kind() {
-        io::ErrorKind::Interrupted => "Yönetici onayı iptal edildi / Administrator approval cancelled",
-        io::ErrorKind::PermissionDenied => "İzin verilmedi / Permission denied",
-        io::ErrorKind::TimedOut => "İşlem zaman aşımına uğradı / Operation timed out",
-        io::ErrorKind::InvalidData => "Güncelleme doğrulanamadı / Update verification failed",
-        _ => "Güncelleme tamamlanamadı / Update could not be completed",
+// No borrow of the updater spans the UI's nested dialog message loop.
+pub(crate) struct Offer(Release);
+pub(crate) struct Download(Release);
+
+impl Offer {
+    pub(crate) fn confirm(self, ask: impl FnOnce(&str, bool) -> bool) -> Option<Download> {
+        ask(self.0.number(), self.0.is_beta()).then_some(Download(self.0))
     }
 }
 
@@ -280,7 +281,7 @@ pub(crate) struct Updater {
     cache: Cache,
     status: Status,
     work: Option<JoinHandle<io::Result<Option<Cache>>>>,
-    error: Option<String>,
+    error: Option<io::ErrorKind>,
 }
 
 impl Updater {
@@ -323,8 +324,8 @@ impl Updater {
         self.status
     }
 
-    pub(crate) fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    pub(crate) fn error(&self) -> Option<io::ErrorKind> {
+        self.error
     }
 
     pub(crate) fn beta(&self) -> bool {
@@ -351,6 +352,7 @@ impl Updater {
             return;
         }
         self.cache.beta = beta;
+        self.error = None;
         self.status = if store::save(feed, &self.cache).is_ok() {
             self.resting()
         } else {
@@ -371,7 +373,7 @@ impl Updater {
                 self.status = status;
             }
             Err(error) => {
-                self.error = Some(error_label(&error).into());
+                self.error = Some(error.kind());
                 self.status = Status::Failed;
             }
         }
@@ -388,15 +390,19 @@ impl Updater {
         self.start(Status::Checking, move || feed.check(cache).map(Some));
     }
 
-    pub(crate) fn install(&mut self) {
-        if self.work.is_some() {
-            return;
-        }
-        let (Some(feed), Some(release)) = (&self.feed, self.cache.selected(&self.current)) else {
-            return;
-        };
+    pub(crate) fn offer(&self) -> Option<Offer> {
+        if self.work.is_some() { return None; }
+        self.cache.selected(&self.current).cloned().map(Offer)
+    }
+
+    fn reviewed(&self, Download(release): Download) -> Option<Release> {
+        (self.work.is_none() && self.cache.selected(&self.current)?.tag == release.tag)
+            .then_some(release)
+    }
+
+    pub(crate) fn install(&mut self, download: Download) {
+        let (Some(feed), Some(release)) = (&self.feed, self.reviewed(download)) else { return };
         let feed = feed.clone();
-        let release = release.clone();
         self.start(Status::Installing, move || {
             feed.install(&release)?;
             Ok(None)
@@ -414,14 +420,13 @@ impl Updater {
                     self.resting()
                 }
                 Ok(Ok(None)) => self.resting(),
+                Ok(Err(error)) if self.status == Status::Installing
+                    && error.raw_os_error() == Some(1223) => Status::Cancelled,
                 Ok(Err(error)) => {
-                    self.error = Some(error_label(&error).into());
+                    self.error = Some(error.kind());
                     Status::Failed
                 }
-                Err(_) => {
-                    self.error = Some("Güncelleme işlemi sonlandırıldı / Update worker stopped".into());
-                    Status::Failed
-                }
+                Err(_) => Status::Failed,
             };
             true
         } else if self.feed.is_some() && self.cache.due(now()) {

@@ -8,7 +8,7 @@ use ring::{
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Seek},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -159,6 +159,21 @@ pub(super) fn save(feed: &Feed, cache: &Cache) -> io::Result<()> {
     result
 }
 
+fn verify_setup(file: &mut File, expected: &[u8; 32]) -> io::Result<()> {
+    if !(1..=MAX_SETUP as u64).contains(&file.metadata()?.len()) {
+        return Err(invalid("Invalid update size"));
+    }
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 { break; }
+        hash.update(&buf[..read]);
+    }
+    if hash.finish().as_ref() != expected { return Err(invalid("Update hash mismatch")); }
+    Ok(())
+}
+
 pub(super) fn stage(
     feed: &Feed,
     name: &str,
@@ -172,33 +187,37 @@ pub(super) fn stage(
     fs::create_dir(&dir)?;
     let guard = lock_dir(&dir)?;
     let path = dir.join(name);
-    let mut output = exclusive(&path)?;
-    let result = (|| {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+    let mut output = OpenOptions::new().write(true).access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+        .create_new(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+    // The signed manifest supplies the only digest that can authorize later
+    // cleanup. Pin the download until its account-bound receipt is durable.
+    let staged = (|| {
         download(&mut output)?;
         output.sync_all()?;
+        output.rewind()?;
+        verify_setup(&mut output, &expected)?;
+        crate::update_residue::record(&dir, name, &expected)
+    })();
+    if let Err(error) = staged {
+        let _ = crate::update_residue::remove(&output);
         drop(output);
+        drop(guard);
+        let _ = fs::remove_dir(&dir);
+        return Err(error);
+    }
+    drop(output);
+    let result = (|| {
         // The writable handle cannot be kept across image creation. Verify the
         // actual bytes *after* reopening without write/delete sharing. Every
         // ancestor and this exact file remain pinned through runas and wait.
         let mut input = pin(&path, MAX_SETUP as u64)?;
-        let mut hash = digest::Context::new(&digest::SHA256);
-        let mut buf = [0u8; 32 * 1024];
-        loop {
-            let read = input.read(&mut buf)?;
-            if read == 0 {
-                break;
-            }
-            hash.update(&buf[..read]);
-        }
-        if hash.finish().as_ref() != expected {
-            return Err(invalid("Update hash mismatch"));
-        }
+        verify_setup(&mut input, &expected)?;
         let launch = elevate;
         launch(&path)
     })();
-    let _ = fs::remove_file(&path);
     drop(guard);
-    let _ = fs::remove_dir(dir);
+    let _ = crate::update_residue::cleanup(&feed.base);
     result
 }
 
@@ -222,7 +241,7 @@ pub(super) fn elevate(path: &Path) -> io::Result<()> {
         CoUninitialize();
         if let Some(error) = start_error {
             return Err(if error.raw_os_error() == Some(1223) {
-                io::ErrorKind::Interrupted.into()
+                error
             } else {
                 io::ErrorKind::PermissionDenied.into()
             });
@@ -236,9 +255,13 @@ pub(super) fn elevate(path: &Path) -> io::Result<()> {
         let mut code = 1;
         if WaitForSingleObject(child.as_raw_handle(), INFINITE) != WAIT_OBJECT_0
             || GetExitCodeProcess(child.as_raw_handle(), &mut code) == 0
-            || code != 0
         {
-            return Err(io::Error::other("Setup failed"));
+            return Err(io::Error::last_os_error());
+        }
+        match code {
+            0 => {}
+            1223 => return Err(io::Error::from_raw_os_error(1223)),
+            _ => return Err(io::Error::other("Setup failed")),
         }
     }
     Ok(())

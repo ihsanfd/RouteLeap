@@ -35,7 +35,7 @@ struct Route {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Routes {
+pub struct Routes {
     v4: Option<Route>,
     v6: Option<Route>,
 }
@@ -93,7 +93,31 @@ fn lookup(v6: bool) -> Option<Route> {
     })
 }
 
-fn snapshot() -> Routes {
+#[cfg(feature = "desktop")]
+impl Routes {
+    pub(crate) fn available(self, v6: bool) -> bool {
+        if v6 { self.v6.is_some() } else { self.v4.is_some() }
+    }
+
+    pub(crate) fn primary_interface(self) -> Option<u32> {
+        self.v4.map(|r| r.interface)
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn internet_hint() -> Option<bool> {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::GetNetworkConnectivityHint,
+        Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintInternetAccess},
+    };
+    let mut hint = NL_NETWORK_CONNECTIVITY_HINT::default();
+    if unsafe { GetNetworkConnectivityHint(&mut hint) } != 0 || hint.ConnectivityLevel == 0 {
+        return None;
+    }
+    Some(hint.ConnectivityLevel == NetworkConnectivityLevelHintInternetAccess)
+}
+
+pub fn snapshot() -> Routes {
     Routes {
         v4: lookup(false),
         v6: lookup(true),

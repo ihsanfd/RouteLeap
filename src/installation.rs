@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Elevated setup coordinator; user-profile operations run as the interactive shell user.
+mod cache;
 mod files;
 mod ui;
+
+use files::{Counts, Probe, Shortcut, State};
 
 use crate::paths::{folder, hr, invalid, wide};
 use std::ffi::{OsStr, OsString};
@@ -33,7 +36,16 @@ use windows_sys::core::GUID;
 
 fn message(text: &str, flags: u32) -> i32 {
     let text = wide(OsStr::new(text));
-    unsafe { MessageBoxW(null_mut(), text.as_ptr(), windows_sys::w!("RouteLeap Kurulumu"), flags) }
+    unsafe { MessageBoxW(null_mut(), text.as_ptr(), windows_sys::w!("RouteLeap"), flags) }
+}
+
+fn turkish() -> bool {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x1f
+}
+
+fn tr<'a>(tr: &'a str, en: &'a str) -> &'a str {
+    if turkish() { tr } else { en }
 }
 
 fn token_elevated(token: &OwnedHandle) -> io::Result<bool> {
@@ -60,6 +72,36 @@ fn token_session(token: &OwnedHandle) -> io::Result<u32> {
     Ok(session)
 }
 
+fn logon(token: &OwnedHandle) -> io::Result<(u32, i32)> {
+    use windows_sys::Win32::Security::{TOKEN_STATISTICS, TokenStatistics};
+    let mut stats = TOKEN_STATISTICS::default();
+    let mut size = 0;
+    if unsafe {
+        GetTokenInformation(token.as_raw_handle(), TokenStatistics, (&raw mut stats).cast(),
+            size_of::<TOKEN_STATISTICS>() as u32, &mut size)
+    } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((stats.AuthenticationId.LowPart, stats.AuthenticationId.HighPart))
+}
+
+// The window class, PID and installed path alone cannot distinguish a second
+// logon or a Run As user. The SCM code also holds and rechecks the process.
+fn verify_panel_user(process: &OwnedHandle) -> io::Result<()> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let shell = ShellUser::current()?;
+    if token_elevated(&token)? || token_session(&token)? != token_session(&shell.token)?
+        || logon(&token)? != logon(&shell.token)?
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 fn elevated() -> io::Result<bool> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -70,7 +112,7 @@ fn elevated() -> io::Result<bool> {
 
 struct ShellUser {
     token: OwnedHandle,
-    desktop: PathBuf,
+    desktop: Option<PathBuf>,
     local: PathBuf,
 }
 
@@ -119,7 +161,8 @@ impl ShellUser {
             return Err(io::Error::last_os_error());
         }
         let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let desktop = Self::known_folder(&token, &FOLDERID_Desktop)?;
+        // A redirected or unavailable desktop must not block offline recovery.
+        let desktop = Self::known_folder(&token, &FOLDERID_Desktop).ok();
         let local = Self::known_folder(&token, &FOLDERID_LocalAppData)?;
         Ok(Self { token, desktop, local })
     }
@@ -127,7 +170,10 @@ impl ShellUser {
     fn known_folder(token: &OwnedHandle, id: &GUID) -> io::Result<PathBuf> {
         let mut ptr = null_mut();
         unsafe {
-            hr(SHGetKnownFolderPath(id, 0, token.as_raw_handle(), &mut ptr))?;
+            // Resolve the token's path without asking the shell to contact a
+            // redirected desktop. File operations independently lock local paths.
+            use windows_sys::Win32::UI::Shell::KF_FLAG_DONT_VERIFY;
+            hr(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, token.as_raw_handle(), &mut ptr))?;
             if ptr.is_null() { return Err(invalid("Missing known folder")); }
             let mut len = 0;
             while *ptr.add(len) != 0 { len += 1; }
@@ -255,94 +301,327 @@ fn startup(panel: &Path, action: &str) -> io::Result<bool> {
     }
 }
 
-fn remove_user(user: &ShellUser, panel: &Path, erase: bool) -> io::Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action { Install, Repair, Update, Recover, Remove, Restore }
+
+#[derive(Clone, Copy)]
+struct View {
+    probe: Probe,
+    desktop: Option<Shortcut>,
+    startup: Option<bool>,
+    data: Option<bool>,
+    registered: bool,
+    logon: (u32, i32),
+}
+
+impl View {
+    fn read(user: &ShellUser, registered: bool) -> io::Result<Self> {
+        use crate::paths::{lock_tree, lock_dir};
+        let probe = files::probe()?;
+        let panel = panel_path()?;
+        let receipt = crate::maintenance::registration::read(&crate::maintenance::directory()?);
+        user.with_user(|| {
+            let desktop = user.desktop.as_ref()
+                .and_then(|dir| files::desktop_status(dir, &user.local).ok());
+            let data = (|| -> io::Result<bool> {
+                let _locks = lock_tree(&user.local)?;
+                let dir = user.local.join("RouteLeap");
+                let _dir = match lock_dir(&dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    result => result?,
+                };
+                Ok(std::fs::read_dir(dir)?.next().transpose()?.is_some())
+            })().ok();
+            Ok(Self {
+                probe, desktop, data, registered: registered || !matches!(receipt, Ok(None)),
+                startup: startup(&panel, "status").ok(),
+                logon: logon(&user.token)?,
+            })
+        })
+    }
+
+    fn primary(self) -> Option<Action> {
+        match self.probe.state {
+            State::Absent if self.probe.shortcut == Shortcut::Changed => None,
+            State::Absent => Some(Action::Install),
+            State::Partial | State::ServiceMissing => Some(Action::Repair),
+            State::Trusted if self.probe.current => Some(Action::Repair),
+            State::Trusted => Some(Action::Update),
+            State::Interrupted => Some(Action::Recover),
+            State::Modified | State::Untrusted | State::ServiceConflict => None,
+        }
+    }
+
+    fn safe(self) -> bool {
+        matches!(self.probe.state, State::Trusted | State::Partial | State::ServiceMissing | State::Absent)
+    }
+
+    fn removable(self) -> bool {
+        self.safe() && (self.probe.state != State::Absent || self.registered
+            || self.probe.backups != 0 || self.data != Some(false)
+            || self.desktop != Some(Shortcut::Missing) || self.startup != Some(false))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    action: Action,
+    erase: bool,
+    desktop: bool,
+    startup: bool,
+}
+
+impl Request {
+    fn new(action: Action) -> Self {
+        Self { action, erase: false, desktop: false, startup: false }
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    counts: Counts,
+    cleanup: cache::Cleanup,
+    machine_done: bool,
+    data_done: bool,
+    user_clear: bool,
+    updates_clear: bool,
+    registration_clear: bool,
+    stopped: bool,
+    restored: bool,
+    phase: &'static str,
+}
+
+impl Report {
+    fn fully_removed(&self) -> bool {
+        let c = &self.counts;
+        self.machine_done && self.data_done && self.registration_clear
+            && self.user_clear && self.updates_clear && c.network == files::Network::Clear
+            && matches!(self.cleanup, cache::Cleanup::Done)
+            && c.retained_backups == 0 && c.retained_shortcuts == 0
+            && c.retained_profiles == 0 && c.retained_data == 0
+    }
+}
+
+fn remove_user(user: &ShellUser, panel: &Path, erase: bool, report: &mut Report) -> io::Result<()> {
     user.with_user(|| {
-        startup(panel, "off")?;
-        let removed = files::remove_user_data(erase, &user.local)?;
-        files::desktop_shortcut(false, &user.desktop, &user.local)?;
-        Ok(removed)
+        report.phase = tr("Oturum açma kaydı", "Sign-in entry");
+        if startup(panel, "off")? { return Err(io::ErrorKind::ResourceBusy.into()); }
+        report.phase = tr("Masaüstü kısayolu", "Desktop shortcut");
+        let desktop = user.desktop.as_deref().ok_or(io::ErrorKind::NotFound)?;
+        match files::desktop_shortcut(false, desktop, &user.local)? {
+            Shortcut::Missing => {}
+            Shortcut::Owned => report.counts.shortcuts += 1,
+            Shortcut::Changed => report.counts.retained_shortcuts += 1,
+        }
+        report.phase = tr("Bu hesabın verileri", "Data for this account");
+        files::remove_user_data(erase, &user.local, &mut report.counts)?;
+        report.phase = tr("Güncelleme dosyaları", "Update files");
+        crate::update_residue::cleanup(&user.local)?;
+        report.updates_clear = crate::update_residue::clear(&user.local)?;
+        report.phase = tr("Hesap ve başlangıç kaydı son kontrolü", "Account and sign-in verification");
+        if files::desktop_status(desktop, &user.local)? == Shortcut::Owned || startup(panel, "status")? {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        report.user_clear = files::verify_user(&user.local, erase)?;
+        report.data_done = true;
+        Ok(())
     })
 }
 
-fn interactive() -> io::Result<()> {
+fn restore(user: &ShellUser, panel: &Path, report: &mut Report) -> io::Result<()> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    report.phase = tr("Paneli güvenle kapatma", "Closing the verified panel");
+    let dir = panel.parent().unwrap();
+    let _dirs = match crate::paths::lock_tree(dir) {
+        Ok(locks) => {
+            crate::maintenance::validate_acl(dir)?;
+            match crate::maintenance::pin(panel) {
+                Ok(_file) => {
+                    crate::maintenance::validate_acl(panel)?;
+                    files::close_panel(dir, false)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            locks
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::lock_tree(dir.parent().unwrap())?,
+        Err(e) => return Err(e),
+    };
+    // Fail closed if another session still maps the image. Hold it without
+    // sharing until intent persistence and local cleanup have both finished.
+    let _idle = match OpenOptions::new().write(true).share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(panel)
+    {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let stop = user.with_user(|| routeleap::tunnel::profiles::want_stopped_at(&user.local));
+    report.stopped = stop.is_ok();
+    report.phase = tr("Geçici kuralları temizleme", "Removing temporary rules");
+    // A corrupt user store must not leave independently removable DNS rules.
+    routeleap::automatic::restore_offline()?;
+    report.restored = true;
+    report.phase = tr("Durdurma kararını kaydetme", "Saving the Stop decision");
+    stop
+}
+
+fn perform(request: Request, view: Option<View>, maintenance: bool, report: &mut Report) -> io::Result<()> {
+    report.phase = tr("Bakım kimliği ve işlem kilidi", "Maintenance identity and setup lock");
+    let _lock = cache::exclusive(maintenance)?;
+    report.phase = tr("Kurulum envanteri ve hizmet", "Installation inventory and service");
+    if let Some(before) = view {
+        if before.probe != files::probe()? { return Err(io::ErrorKind::ResourceBusy.into()); }
+        let allowed = match request.action {
+            Action::Restore => before.safe(),
+            Action::Remove => before.removable(),
+            action => before.primary() == Some(action),
+        };
+        if !allowed { return Err(io::ErrorKind::InvalidData.into()); }
+    }
+    if request.action == Action::Recover { return files::recover_only(); }
+    report.phase = tr("Etkin Windows hesabı", "Interactive Windows account");
+    let user = if view.is_some() || request.action == Action::Remove {
+        let user = ShellUser::current()?;
+        if let Some(before) = view && before.logon != logon(&user.token)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Some(user)
+    } else { None };
     let panel = panel_path()?;
-    let installed = panel.try_exists()?;
-    let user = ShellUser::current()?;
-    let (autostart, desktop) = user.with_user(|| {
-        let autostart = startup(&panel, "status")?;
-        let desktop = user.local.join("RouteLeap.desktop.sha256").try_exists()?
-            && user.desktop.join("RouteLeap.lnk").try_exists()?;
-        Ok((autostart, desktop))
-    })?;
-    match ui::show(installed, desktop, autostart)? {
-        ui::Choice::Cancel => Ok(()),
-        ui::Choice::Install { desktop: selected_desktop, startup: selected_startup } => {
-            user.with_user(|| {
-                if selected_desktop != desktop {
-                    files::desktop_shortcut(selected_desktop, &user.desktop, &user.local)?;
-                }
-                if selected_startup != autostart {
-                    startup(&panel, if selected_startup { "install" } else { "off" })?;
-                }
-                Ok(())
-            })?;
-            if ui::finished()? && !VERIFIED_LAUNCH.load(std::sync::atomic::Ordering::Acquire) {
-                user.launch_panel(&panel)?;
+    if request.action == Action::Restore {
+        return restore(user.as_ref().unwrap(), &panel, report);
+    }
+    let install = request.action != Action::Remove;
+    report.phase = tr("Korumalı bakım aracı ve Windows kaydı", "Protected maintenance tool and Windows registration");
+    let pending = cache::Pending::prepare(install)?;
+    report.phase = tr("Uygulama dosyaları, hizmet ve Başlat kısayolu", "Application files, service and Start shortcut");
+    let result = if install { files::install() } else { files::remove(request.erase, &mut report.counts) };
+    if let Err(error) = result {
+        if pending.abort().is_err() { report.cleanup = cache::Cleanup::Retained; }
+        return Err(error);
+    }
+    if !install {
+        report.phase = tr("Hizmet ve kurulum dosyalarının son kontrolü", "Service and installation verification");
+        files::verify_machine(&report.counts)?;
+    }
+    report.machine_done = true;
+    // Keep the verified maintenance entry until user cleanup also succeeds,
+    // so an interrupted removal can be resumed from Windows.
+    if !install { remove_user(user.as_ref().unwrap(), &panel, request.erase, report)?; }
+    report.phase = tr("Windows kaydı ve eski bakım aracı", "Windows registration and old maintenance tool");
+    report.cleanup = pending.commit()?;
+    if !install {
+        report.phase = tr("Windows kaldırma kaydının son kontrolü", "Uninstall registration verification");
+        if crate::maintenance::registration::read(&crate::maintenance::directory()?)?.is_some() {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        report.registration_clear = true;
+    }
+    if install && let (Some(before), Some(user)) = (view, user) {
+        user.with_user(|| {
+            if matches!(before.desktop, Some(Shortcut::Owned | Shortcut::Missing))
+                && request.desktop != (before.desktop == Some(Shortcut::Owned))
+            {
+                report.phase = tr("Masaüstü kısayolu", "Desktop shortcut");
+                let desktop = user.desktop.as_deref().ok_or(io::ErrorKind::NotFound)?;
+                files::desktop_shortcut(request.desktop, desktop, &user.local)?;
+            }
+            if before.startup.is_some_and(|enabled| enabled != request.startup) {
+                report.phase = tr("Windows ile başlatma", "Start with Windows");
+                startup(&panel, if request.startup { "install" } else { "off" })?;
             }
             Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn execute(request: Request, view: Option<View>, maintenance: bool) -> io::Result<Report> {
+    let mut report = Report::default();
+    let result = perform(request, view, maintenance, &mut report);
+    if (result.is_err() || view.is_none() || request.action != Action::Remove)
+        && let cache::Cleanup::Pending(last) = report.cleanup
+    {
+        report.cleanup = last.defer();
+    }
+    if let Err(error) = result {
+        let summary = ui::failure(&error, request.action, &report);
+        return Err(io::Error::new(error.kind(), summary));
+    }
+    if view.is_none() && (matches!(report.cleanup, cache::Cleanup::Retained) || files::inactive_repair()) {
+        let note = if files::inactive_repair() {
+            tr("Dosyalar onarıldı. Hizmet durdurulmuş durumda bırakıldı.",
+                "Files repaired. The service was left stopped.")
+        } else { tr("İşlem tamamlandı.", "Operation completed.") };
+        message(&format!("{note}{}", ui::cleanup(&report)), MB_OK | MB_ICONINFORMATION);
+    }
+    Ok(report)
+}
+
+fn interactive(maintenance: bool) -> io::Result<()> {
+    if maintenance { cache::verify_entry()?; }
+    let user = ShellUser::current()?;
+    let view = View::read(&user, maintenance)?;
+    let Some((request, mut report)) = ui::show(view, maintenance)? else { return Ok(()) };
+    match request.action {
+        Action::Remove => {
+            if let cache::Cleanup::Pending(last) = report.cleanup {
+                let complete = if last.other_files { cache::Cleanup::Retained } else { cache::Cleanup::Done };
+                let success = ui::removed(&Report { cleanup: complete, ..report });
+                let warning = ui::removed(&Report { cleanup: cache::Cleanup::Retained, ..report });
+                if last.finish(&success, &warning).is_ok() { return Ok(()); }
+                report.cleanup = last.defer();
+            }
+            message(&ui::removed(&report), MB_OK | MB_ICONINFORMATION);
         }
-        ui::Choice::Remove { erase } => {
-            let removed = remove_user(&user, &panel, erase)?;
-            let summary = match (erase, removed) {
-                (false, _) => "RouteLeap kaldırıldı. Profiller, kurallar ve yedekler korundu.",
-                (true, true) => "RouteLeap, yerel profiller, kurallar ve kurulum yedekleri silindi.",
-                (true, false) => "RouteLeap verileri silindi. Tanınmayan dosyalar korundu.",
-            };
-            message(summary, MB_OK | MB_ICONINFORMATION);
-            Ok(())
+        Action::Restore => {
+            message(tr("Durdurma kararı kaydedildi. RouteLeap’in geçici kuralları temizlendi. İnternet erişimi sınanmadı.",
+                "Stop was saved. RouteLeap temporary rules are clear. Internet access was not tested."), MB_OK | MB_ICONINFORMATION);
+        }
+        _ => {
+            let launch = !files::inactive_repair() && !VERIFIED_LAUNCH.load(std::sync::atomic::Ordering::Acquire);
+            if ui::finished(launch, &report)? { user.launch_panel(&panel_path()?)?; }
         }
     }
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
     let result = (|| {
-        if !elevated()? {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Yönetici onayı gerekiyor"));
-        }
+        if !elevated()? { return Err(io::ErrorKind::PermissionDenied.into()); }
+        // Explorer can start Setup inside the very directory being removed.
+        std::env::set_current_dir(folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)?)?;
         match args {
-            [] => interactive(),
-            [operation] if operation == "--setup-install" => files::install(),
+            [] => interactive(false),
+            [operation] if operation == "--maintenance" => interactive(true),
+            [operation] if operation == "--setup-install" => {
+                execute(Request::new(Action::Install), None, false).map(drop)
+            }
             [operation] if operation == "--setup-update" => {
                 let user = ShellUser::current()?;
-                let panel = panel_path()?;
-                files::install()?;
-                if !VERIFIED_LAUNCH.load(std::sync::atomic::Ordering::Acquire) {
-                    user.launch_panel(&panel)?;
+                execute(Request::new(Action::Update), None, false)?;
+                if !files::inactive_repair() && !VERIFIED_LAUNCH.load(std::sync::atomic::Ordering::Acquire) {
+                    user.launch_panel(&panel_path()?)?;
                 }
                 Ok(())
             }
             [operation] if operation == "--setup-uninstall-keep" => {
-                let user = ShellUser::current()?;
-                let panel = panel_path()?;
-                files::remove(false)?;
-                remove_user(&user, &panel, false).map(drop)
+                execute(Request::new(Action::Remove), None, false).map(drop)
             }
-            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "Geçersiz kurulum seçeneği")),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
         }
     })();
-    if let Err(error) = &result && error.kind() != io::ErrorKind::Interrupted {
-        let reason = match error.kind() {
-            io::ErrorKind::PermissionDenied => "İzin verilmedi / Permission denied",
-            io::ErrorKind::ResourceBusy => "RouteLeap zamanında kapanmadı. Açık iletişim kutularını kapatıp yeniden deneyin. / RouteLeap did not close in time. Close any open dialogs and retry.",
-            io::ErrorKind::TimedOut => "İşlem zaman aşımına uğradı / Operation timed out",
-            io::ErrorKind::InvalidData => "Doğrulama başarısız / Verification failed",
-            _ => "İşlem tamamlanamadı / Operation failed",
+    if let Err(error) = &result {
+        let summary = if let Some(summary) = error.get_ref().and_then(|e| e.downcast_ref::<ui::Failure>()) {
+            summary.to_string()
+        } else {
+            ui::reason(error).to_owned()
         };
-        let installed = match files::recovered_version() {
-            Some(version) => format!("Kurtarılan doğrulanmış sürüm / Verified recovered version: {version}"),
-            None => String::new(),
-        };
-        message(&format!("{reason}\n{installed}"), MB_OK | MB_ICONERROR);
+        let icon = if files::recovery_completed() || ui::cancelled(error) { MB_ICONINFORMATION } else { MB_ICONERROR };
+        message(&summary, MB_OK | icon);
     }
     result
 }

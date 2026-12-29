@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Native setup window. No operation starts until a button is chosen.
-use crate::brand;
+use super::{Action, Report, Request, Shortcut, View, cache, files};
+use crate::{brand, paths::wide};
+use std::ffi::OsStr;
 use std::{
     io,
     mem::zeroed,
@@ -13,12 +15,14 @@ use windows_sys::{
             CreateFontW, DC_BRUSH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
             DrawFocusRect, DrawTextW, FillRect, GetStockObject, HDC, HFONT, SelectObject,
             SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT, UpdateWindow,
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, InvalidateRect,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS},
             HiDpi::{
-                DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, SetProcessDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+                AdjustWindowRectExForDpi, SetProcessDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, VK_ESCAPE, VK_RETURN},
             WindowsAndMessaging::*,
@@ -36,74 +40,385 @@ const CANCEL: usize = IDCANCEL as usize;
 const TITLE: usize = 106;
 const HEADING: usize = 107;
 const DETAILS: usize = 108;
+const RESTORE: usize = 109;
+const HINT: usize = 110;
 const INSTALL_DONE: u32 = WM_APP + 1;
+const WIDTH: i32 = 620;
+const HEIGHT: i32 = 432;
 
-pub(super) enum Choice {
-    Cancel,
-    Remove { erase: bool },
-    Install { desktop: bool, startup: bool },
+fn text(s: &str) -> Vec<u16> { wide(OsStr::new(s)) }
+
+
+fn turkish() -> bool {
+    super::turkish()
 }
 
-pub(super) fn finished() -> io::Result<bool> {
+fn tr<'a>(tr: &'a str, en: &'a str) -> &'a str {
+    if turkish() { tr } else { en }
+}
+
+fn action_label(action: Action) -> &'static str {
+    match action {
+        Action::Install => tr("Kur", "Install"),
+        Action::Repair => tr("Onar", "Repair"),
+        Action::Update => tr("Güncelle", "Update"),
+        Action::Recover => tr("İşlemi kurtar", "Recover transaction"),
+        Action::Remove => tr("Kaldır", "Uninstall"),
+        Action::Restore => tr("İnternetimi geri getir", "Restore my internet"),
+    }
+}
+
+fn status(state: files::State) -> &'static str {
+    use files::State::*;
+    match state {
+        Absent => tr("Uygulama kurulu değil.", "The application is not installed."),
+        Trusted => tr("Kurulum doğrulandı.", "Installation verified."),
+        Partial => tr("Dosyalar eksik. Onarım bu paketi yükler.", "Files missing. Repair installs this package."),
+        ServiceMissing => tr("Hizmet eksik. Onarım bu paketi yükler.", "Service missing. Repair installs this package."),
+        Interrupted => tr("Yarım işlem var. Önce kurtarın.", "Interrupted operation. Recover it first."),
+        ServiceConflict => tr("Hizmet yolu veya sahibi farklı. Hizmete dokunulmadı.", "Service path or owner mismatch. Service left untouched."),
+        Modified => tr("Yönetilen dosya değişmiş. Özgün paketi doğrulayın.", "Managed file modified. Check the original package."),
+        Untrusted => tr("Envanter veya izinler doğrulanamadı. Dosyalar korundu.", "Inventory or permissions unverified. Files preserved."),
+    }
+}
+
+fn details(view: View) -> String {
+    let p = view.probe;
+    let present = |yes| if yes { tr("var", "present") } else { tr("yok", "absent") };
+    let service = if p.state == files::State::ServiceConflict {
+        tr("çakışma", "conflict")
+    } else { present(p.service) };
+    let data = view.data.map(present).unwrap_or(tr("bilinmiyor", "unknown"));
+    let shortcut = match p.shortcut {
+        Shortcut::Missing => tr("yok", "missing"),
+        Shortcut::Owned => tr("doğrulandı", "verified"),
+        Shortcut::Changed => tr("değişmiş, korunur", "changed, kept"),
+    };
+    let installed = p.version.unwrap_or("—");
+    let package = env!("CARGO_PKG_VERSION");
+    let summary = match p.state {
+        files::State::Trusted if !p.current && p.version == Some(package) =>
+            tr("Aynı sürümün farklı paketi kurulu.", "A different build of this version is installed."),
+        files::State::Absent if p.shortcut == Shortcut::Changed =>
+            tr("Başlat kısayolu başka bir öğeye ait. Kurulum durduruldu.", "Start shortcut belongs to another item. Installation blocked."),
+        state => status(state),
+    };
+    let count = if p.version.is_some() { format!("{}/{}", p.present, p.expected) } else { "—".into() };
+    if turkish() {
+        format!("{summary}\r\nKurulu: {installed} • Paket: {package} • Dosya: {count} • Hizmet: {service}\r\nBaşlat: {shortcut} • Hesap verisi: {data} • Yedek: {}\r\nProgram Files\\RouteLeap • Açık panel kapatılır.", p.backups)
+    } else {
+        format!("{summary}\r\nInstalled: {installed} • Package: {package} • Files: {count} • Service: {service}\r\nStart: {shortcut} • Account data: {data} • Backups: {}\r\nProgram Files\\RouteLeap • Setup closes the panel.", p.backups)
+    }
+}
+
+pub(super) fn cleanup(report: &Report) -> &'static str {
+    match report.cleanup {
+        cache::Cleanup::Done => "",
+        cache::Cleanup::Reboot => tr("\nEski bakım aracı yeniden başlatmada silinecek.",
+            "\nThe previous maintenance image will be deleted at restart."),
+        cache::Cleanup::Retained | cache::Cleanup::Pending(_) => tr("\nBir bakım dosyasının silindiği doğrulanamadı. Tanınmayan dosyaları elle silmeyin.",
+            "\nRemoval of one maintenance file was not confirmed. Do not manually delete unrecognized files."),
+    }
+}
+
+pub(super) fn finished(launch: bool, report: &Report) -> io::Result<bool> {
     use windows_sys::Win32::UI::Controls::{
         TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CLOSE_BUTTON, TaskDialogIndirect,
     };
-    let launch = TASKDIALOG_BUTTON { nButtonID: 101, pszButtonText: w!("RouteLeap’i başlat") };
+    let button = text(tr("RouteLeap’i başlat", "Launch RouteLeap"));
+    let heading = text(tr("İşlem tamamlandı", "Setup complete"));
+    let mut body = if files::inactive_repair() {
+        tr("Dosyalar onarıldı. Hizmet durdurulmuş durumda bırakıldı; panel açılmadı.",
+            "Files repaired. The service was left stopped and the panel was not launched.")
+    } else { tr("RouteLeap kullanıma hazır.", "RouteLeap is ready.") }.to_owned();
+    body.push_str(cleanup(report));
+    let body = text(&body);
+    let button = TASKDIALOG_BUTTON { nButtonID: 101, pszButtonText: button.as_ptr() };
     let dialog = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         pszWindowTitle: w!("RouteLeap"),
-        pszMainInstruction: w!("Bitti"),
-        pszContent: w!("RouteLeap kullanıma hazır."),
+        pszMainInstruction: heading.as_ptr(),
+        pszContent: body.as_ptr(),
         dwCommonButtons: TDCBF_CLOSE_BUTTON,
-        cButtons: 1,
-        pButtons: &launch,
+        cButtons: u32::from(launch),
+        pButtons: if launch { &button } else { null() },
         ..Default::default()
     };
     let mut choice = 0;
     crate::paths::hr(unsafe { TaskDialogIndirect(&dialog, &mut choice, null_mut(), null_mut()) })?;
-    Ok(choice == 101)
+    Ok(launch && choice == 101)
 }
 
-/// None cancels the entire operation. The verification checkbox starts unchecked.
-fn confirm_removal(parent: HWND) -> io::Result<Option<bool>> {
+// Cancel stays the default. Only the explicit full-removal command erases data.
+fn confirmed(remove: bool, choice: i32) -> Option<bool> {
+    match choice {
+        101 => Some(false),
+        102 if remove => Some(true),
+        _ => None,
+    }
+}
+
+fn confirm(parent: HWND, action: Action) -> io::Result<Option<bool>> {
+    let managed = action == Action::Remove && routeleap::tunnel::profiles::PanelPreferences::load().discord_startup;
+    confirmation(parent, action, managed, None, 0)
+}
+
+fn confirmation(parent: HWND, action: Action, managed_discord: bool,
+    callback: windows_sys::Win32::UI::Controls::PFTASKDIALOGCALLBACK, data: isize,
+) -> io::Result<Option<bool>> {
     use windows_sys::Win32::UI::Controls::{
         TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TaskDialogIndirect,
     };
-    let remove = TASKDIALOG_BUTTON { nButtonID: 101, pszButtonText: w!("Kaldır") };
+    let remove = action == Action::Remove;
+    let button = text(if remove {
+        tr("Profilleri ve ayarları koruyarak kaldır", "Uninstall and keep profiles and settings")
+    } else { action_label(action) });
+    let erase = text(tr("Tamamen kaldır", "Remove completely"));
+    let heading = text(if remove {
+        tr("RouteLeap kaldırılsın mı?", "Uninstall RouteLeap?")
+    } else { tr("Bağlantı ve yeniden denemeler durdurulsun mu?", "Stop the connection and retries?") });
+    let body = text(if remove {
+        tr("Panel kapatılır. Uygulama, hizmet, geçici kurallar, doğrulanan kısayollar ve bu hesabın başlangıç kaydı kaldırılır.\n\nTamamen kaldır seçeneği bu hesabın kayıtlı profillerini, ayarlarını, yollarını ve doğrulanan kurulum yedeklerini de kalıcı olarak siler. Özgün dosyalarınıza, diğer hesaplara ve yabancı öğelere dokunulmaz.",
+            "Setup closes the panel and removes the app, service, temporary rules, verified shortcuts and this account’s sign-in entry.\n\nRemove completely also permanently deletes this account’s saved profiles, settings, routes and verified installation backups. Original imports, other accounts and unrelated items are not changed.")
+    } else {
+        tr("Panel kapatılır, Durdur kararı kaydedilir ve yalnız RouteLeap’in geçici kuralları temizlenir. Genel ağ sıfırlanmaz. İnternet erişimi sınanmaz.",
+            "Close the panel, save Stop and clear only RouteLeap temporary rules. No network reset or internet access test.")
+    });
+    let discord = managed_discord.then(|| text(tr(
+        "Discord’un kendi açılışını geri almak için Discord → Kullanıcı Ayarları → Windows Ayarları → Discord’u Aç seçeneğini aç.",
+        "To restore independent startup, enable Open Discord in Discord → User Settings → Windows Settings.")));
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: 101, pszButtonText: button.as_ptr() },
+        TASKDIALOG_BUTTON { nButtonID: 102, pszButtonText: erase.as_ptr() },
+    ];
     let dialog = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         pszWindowTitle: w!("RouteLeap"),
         hwndParent: parent,
-        pszMainInstruction: w!("RouteLeap kaldırılsın mı?"),
-        pszContent: w!("RouteLeap açıksa otomatik kapatılır. Bağlantı kesilir; hizmet, kısayollar ve Windows başlangıç kaydı kaldırılır.\n\nProfillerin ve ayarların korunur. Aşağıdaki kutuyu işaretlersen bu hesaptaki profiller, kurallar, eski deneme verileri ve kurulum yedekleri kalıcı olarak silinir. Özgün dosyaların ve sağlayıcı hesabın etkilenmez."),
-        pszVerificationText: w!("Profillerimi, ayarlarımı ve yedekleri de sil"),
+        pszMainInstruction: heading.as_ptr(),
+        pszContent: body.as_ptr(),
+        pszFooter: discord.as_ref().map_or(null(), |v| v.as_ptr()),
+        dwFlags: if remove { windows_sys::Win32::UI::Controls::TDF_USE_COMMAND_LINKS } else { 0 },
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
         nDefaultButton: IDCANCEL,
-        cButtons: 1,
-        pButtons: &remove,
+        cButtons: if remove { 2 } else { 1 },
+        pButtons: buttons.as_ptr(),
+        pfCallback: callback,
+        lpCallbackData: data,
         ..Default::default()
     };
     let mut choice = IDCANCEL;
-    let mut checked = 0;
-    crate::paths::hr(unsafe {
-        TaskDialogIndirect(&dialog, &mut choice, null_mut(), &mut checked)
-    })?;
-    Ok((choice == 101).then_some(checked != 0))
+    crate::paths::hr(unsafe { TaskDialogIndirect(&dialog, &mut choice, null_mut(), null_mut()) })?;
+    Ok(confirmed(remove, choice))
+}
+
+fn counts(report: &Report) -> String {
+    let c = report.counts;
+    let mut lines = format!("{}: {}   •   {}: {}",
+        tr("Kaldırılan dosya", "Files removed"), c.files, tr("Hizmet", "Services removed"), c.services);
+    for (label, removed, kept) in [
+        (tr("Kısayol", "Shortcuts"), c.shortcuts, c.retained_shortcuts),
+        (tr("Yedek", "Backups"), c.backups, c.retained_backups),
+        (tr("Profil deposu", "Profile stores"), c.profiles, c.retained_profiles),
+        (tr("Diğer yerel öğeler", "Other local items"), c.data, c.retained_data),
+    ] {
+        use std::fmt::Write;
+        write!(lines, "\n{label}: {removed} {}", tr("silindi", "removed")).unwrap();
+        if report.data_done {
+            write!(lines, ", {kept} {}", tr("korundu", "kept")).unwrap();
+        }
+    }
+    if report.data_done {
+        lines.push_str(&format!("\n{}: {}", tr("Bunların içinde tanınmayan öğeler", "Unrecognized items among those kept"), c.foreign));
+    } else {
+        lines.push_str(tr("\nKalan tüm öğeler sayılmadı.", "\nRemaining items were not fully counted."));
+    }
+    lines
+}
+
+pub(super) fn removed(report: &Report) -> String {
+    let heading = if report.fully_removed() {
+        tr("Kaldırma doğrulandı.", "Removal verified.")
+    } else {
+        tr("Uygulama kaldırıldı. Korunan veya doğrulanamayan öğeler var.",
+            "Application removed. Some items were kept or could not be verified.")
+    };
+    let mut result = format!("{heading}\n\n{}", counts(report));
+    if report.machine_done && report.registration_clear && report.data_done {
+        result.push_str(tr("\nHizmet, program dosyaları ve Windows kayıtları kaldırıldı.",
+            "\nService, program files and Windows registrations are clear."));
+    }
+    match report.counts.network {
+        files::Network::Clear => result.push_str(tr("\nGeçici DNS kuralları, paket işçisi ve RouteLeap sürücüsü temiz.",
+            "\nNo temporary DNS rules, packet worker or driver from this installation remain.")),
+        files::Network::DriverUnknown => result.push_str(tr("\nDNS kuralları ve işçi temiz. Sürücü durumu doğrulanamadı. Ortak sürücülere dokunulmadı.",
+            "\nDNS rules and worker are clear. Driver state not verified. Shared drivers were not changed.")),
+        _ => result.push_str(tr("\nAğ temizliği doğrulanamadı.", "\nNetwork cleanup not verified.")),
+    }
+    if !report.updates_clear {
+        result.push_str(tr("\nDoğrulanamayan güncelleme öğeleri korundu.", "\nUnverified update items were kept."));
+    }
+    if !report.user_clear {
+        result.push_str(tr("\nBu hesabın yerel klasörü veya kısayol kaydı korundu.",
+            "\nThis account’s local folder or shortcut receipt was kept."));
+    }
+    result.push_str(cleanup(report));
+    result
+}
+
+pub(super) fn cancelled(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(1223) || e.kind() == io::ErrorKind::Interrupted
+}
+
+pub(super) fn reason(e: &io::Error) -> &'static str {
+    use io::ErrorKind::*;
+    if cancelled(e) { return tr("İşlem iptal edildi.", "Operation cancelled."); }
+    match (e.raw_os_error(), e.kind()) {
+        (Some(1062), _) => tr("Hizmet durdurulmuş. Güncellemeden önce hizmet durumunu denetleyin.", "Service stopped. Check the service before updating."),
+        (Some(32 | 33 | 1053 | 1061 | 1072 | 1224), _) | (_, ResourceBusy | TimedOut | WouldBlock) =>
+            tr("Uygulama veya hizmet meşgul. Açık iletişim kutularını kapatıp yeniden deneyin.", "Application or service busy. Close open dialogs and retry."),
+        (Some(112), _) => tr("Yeterli disk alanı yok. Yer açıp yeniden deneyin.", "Insufficient disk space. Free space and retry."),
+        (_, PermissionDenied) => tr("Erişim reddedildi. Etkin hesabı ve yönetici iznini denetleyin.", "Access denied. Check the interactive account and administrator permissions."),
+        (_, AlreadyExists) => tr("Başka bir işlem veya sahipliği farklı bir öğe var. Kurulumu kapatıp durumu yeniden denetleyin.", "Another operation or unrelated item conflicts. Close setup and check again."),
+        (_, InvalidData) => tr("Dosya, kurulum kaydı veya sahiplik doğrulanamadı. Güvenilir çevrimdışı kurucuyu açın.", "File, receipt or ownership could not be verified. Open the trusted offline installer."),
+        (_, NotFound) => tr("Gerekli öğe eksik. Güvenilir çevrimdışı kurucuyla onarın.", "Required item missing. Repair with the trusted offline installer."),
+        _ => tr("İşlem tamamlanamadı. Kurucuyu yeniden açıp durumu denetleyin.", "Operation incomplete. Reopen setup and review the current state."),
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Failure(String);
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for Failure {}
+
+pub(super) fn failure(e: &io::Error, action: Action, report: &Report) -> Failure {
+    let mut summary = if report.counts.network == files::Network::Checking {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            tr("Kurulumun sürücüsü hâlâ kullanımda. Ortak sürücüler durdurulmadı. Kullanan uygulamaları kapatıp Kaldır’ı yeniden seçin.",
+                "This installation’s driver is still in use. Shared drivers were not stopped. Close the applications using it and select Uninstall again.").to_owned()
+        } else {
+            format!("{}\n{}", tr("Paket işçisi veya geçici DNS kurallarının temizliği doğrulanamadı. İnternetimi geri getir’i seçin.",
+                "Could not verify packet worker or temporary DNS cleanup. Select Restore my internet."), reason(e))
+        }
+    } else if files::recovery_completed() {
+        tr("Yarım işlem kurtarıldı. Yeni istek uygulanmadı. Kurucuyu yeniden açıp işlemi tekrar seçin.",
+            "Interrupted transaction recovered. The new request was not performed. Reopen setup and select it again.").to_owned()
+    } else {
+        format!("{}: {}\n{}", action_label(action), report.phase, reason(e))
+    };
+    if let Some(version) = files::recovered_version() {
+        summary.push_str(&format!("\n{}: {version}", tr("Doğrulanan kurtarılmış sürüm", "Verified recovered version")));
+    }
+    if action == Action::Restore {
+        summary.push('\n');
+        summary.push_str(if report.stopped { tr("Durdur kaydedildi.", "Stop saved.") }
+            else { tr("Durdurma kararı doğrulanamadı; yeniden bağlantı mümkün.", "Stop not confirmed; reconnection is possible.") });
+        summary.push('\n');
+        summary.push_str(if report.restored { tr("Geçici kurallar temizlendi.", "Temporary rules cleared.") }
+            else { tr("Yerel temizlik doğrulanamadı.", "Local cleanup not confirmed.") });
+        summary.push_str(tr(" İnternet sınanmadı.", " Internet access not tested."));
+    } else if action == Action::Remove && !files::recovery_completed() {
+        summary.push_str(&format!("\n\n{}", counts(report)));
+        if report.machine_done {
+            summary.push_str(tr("\nUygulama kaldırıldı. Kalan adımlar için Kaldır’ı yeniden seçin.",
+                "\nApplication removed. Select Uninstall again for remaining steps."));
+        }
+    } else if report.machine_done {
+        summary.push_str(tr("\nUygulama dosyaları kuruldu. Kalan adımlar için Onar’ı seçin.",
+            "\nApplication files installed. Select Repair for remaining steps."));
+    }
+    summary.push_str(cleanup(report));
+    Failure(summary)
 }
 
 struct State {
-    choice: Choice,
+    view: View,
+    maintenance: bool,
     icon: HICON,
     dpi: i32,
+    fonts: [HFONT; 3],
     working: bool,
-    installation: Option<std::sync::mpsc::Receiver<io::Result<()>>>,
-    result: Option<io::Result<()>>,
+    installation: Option<std::sync::mpsc::Receiver<io::Result<(Request, Report)>>>,
+    result: Option<io::Result<(Request, Report)>>,
+}
+
+fn fitted_dpi(dpi: i32, work: RECT, borders: RECT) -> i32 {
+    let width = work.right - work.left - (borders.right - borders.left);
+    let height = work.bottom - work.top - (borders.bottom - borders.top);
+    dpi.min(width * 96 / WIDTH).min(height * 96 / HEIGHT).max(1)
+}
+
+unsafe fn make_fonts(dpi: i32) -> [HFONT; 3] {
+    unsafe {
+        [(15, 400), (25, 650), (21, 700)].map(|(size, weight)| {
+            CreateFontW(-size * dpi / 96, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"))
+        })
+    }
+}
+
+unsafe fn fit_window(hwnd: HWND, state: &mut State) {
+    unsafe {
+        let mut monitor: MONITORINFO = zeroed();
+        monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) == 0 {
+            return;
+        }
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut borders = RECT::default();
+        let current_dpi = GetDpiForWindow(hwnd).max(96);
+        AdjustWindowRectExForDpi(&mut borders, style, 0, 0, current_dpi);
+        let dpi = fitted_dpi(current_dpi as i32, monitor.rcWork, borders);
+        if dpi != state.dpi {
+            let fonts = make_fonts(dpi);
+            if fonts.iter().all(|f| !f.is_null()) {
+                for (id, x, y, w, h, font) in [
+                    (TITLE, 83, 26, 350, 38, 1), (HEADING, 40, 67, 540, 32, 2),
+                    (DETAILS, 40, 104, 550, 84, 0), (DESKTOP, 40, 194, 540, 26, 0),
+                    (STARTUP, 40, 224, 540, 26, 0), (HINT, 40, 254, 540, 54, 0),
+                    (RESTORE, 40, 314, 245, 38, 0), (REMOVE, 40, 374, 135, 42, 0),
+                    (CANCEL, 244, 374, 112, 42, 0), (INSTALL, 374, 374, 206, 42, 0),
+                ] {
+                    let child = GetDlgItem(hwnd, id as i32);
+                    if !child.is_null() {
+                        MoveWindow(child, x * dpi / 96, y * dpi / 96, w * dpi / 96, h * dpi / 96, 1);
+                        SendMessageW(child, WM_SETFONT, fonts[font] as usize, 1);
+                    }
+                }
+                for font in state.fonts { DeleteObject(font); }
+                state.fonts = fonts;
+                state.dpi = dpi;
+            } else {
+                for font in fonts { if !font.is_null() { DeleteObject(font); } }
+            }
+        }
+        let dpi = state.dpi;
+        let width = WIDTH * dpi / 96 + borders.right - borders.left;
+        let height = HEIGHT * dpi / 96 + borders.bottom - borders.top;
+        let mut current = RECT::default();
+        GetWindowRect(hwnd, &mut current);
+        let work = monitor.rcWork;
+        let x = current.left.max(work.left).min((work.right - width).max(work.left));
+        let y = current.top.max(work.top).min((work.bottom - height).max(work.top));
+        SetWindowPos(hwnd, null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd, null(), 1);
+    }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
         match msg {
+            WM_DPICHANGED | WM_EXITSIZEMOVE | WM_DISPLAYCHANGE if !state.is_null() => {
+                if msg == WM_DPICHANGED {
+                    let r = &*(lp as *const RECT);
+                    SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                fit_window(hwnd, &mut *state);
+                return 0;
+            }
             WM_ERASEBKGND => {
                 let dc = wp as HDC;
                 let brush = GetStockObject(DC_BRUSH);
@@ -165,14 +480,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
             WM_COMMAND if !state.is_null() && !(*state).working => match wp & 0xffff {
-                action @ (INSTALL | REMOVE) => {
+                id @ (INSTALL | REMOVE | RESTORE) => {
+                    let view = (*state).view;
+                    let maintenance = (*state).maintenance;
+                    let Some(action) = (match id {
+                        INSTALL => view.primary(),
+                        REMOVE if view.removable() => Some(Action::Remove),
+                        RESTORE if view.safe() => Some(Action::Restore),
+                        _ => None,
+                    }) else { return 0 };
                     (*state).working = true;
-                    let remove = if action == REMOVE {
-                        match confirm_removal(hwnd) {
-                            Ok(Some(erase)) => {
-                                (*state).choice = Choice::Remove { erase };
-                                Some(erase)
-                            }
+                    let mut request = Request::new(action);
+                    if matches!(action, Action::Remove | Action::Restore) {
+                        match confirm(hwnd, action) {
+                            Ok(Some(erase)) => request.erase = erase,
                             Ok(None) => {
                                 (*state).working = false;
                                 return 0;
@@ -183,40 +504,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                                 return 0;
                             }
                         }
-                    } else {
-                        (*state).choice = Choice::Install {
-                            desktop: SendMessageW(GetDlgItem(hwnd, DESKTOP as i32), BM_GETCHECK, 0, 0)
-                                == BST_CHECKED as isize,
-                            startup: SendMessageW(GetDlgItem(hwnd, STARTUP as i32), BM_GETCHECK, 0, 0)
-                                == BST_CHECKED as isize,
-                        };
-                        None
-                    };
+                    }
+                    request.desktop = SendMessageW(GetDlgItem(hwnd, DESKTOP as i32), BM_GETCHECK, 0, 0)
+                        == BST_CHECKED as isize;
+                    request.startup = SendMessageW(GetDlgItem(hwnd, STARTUP as i32), BM_GETCHECK, 0, 0)
+                        == BST_CHECKED as isize;
                     let (sender, receiver) = std::sync::mpsc::channel();
                     (*state).installation = Some(receiver);
-                    for id in [INSTALL, REMOVE, DESKTOP, STARTUP, CANCEL] {
+                    for id in [INSTALL, REMOVE, RESTORE, DESKTOP, STARTUP, CANCEL] {
                         let child = GetDlgItem(hwnd, id as i32);
                         if !child.is_null() {
                             EnableWindow(child, 0);
                         }
                     }
-                    for id in [DESKTOP, STARTUP, 0] {
+                    for id in [DESKTOP, STARTUP, HINT] {
                         ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
                     }
-                    let (heading, details) = if remove.is_some() {
-                        (w!("RouteLeap kaldırılıyor"), w!("RouteLeap kapatılıyor, geçici ağ kuralları temizleniyor.\r\nArdından hizmet ve uygulama dosyaları kaldırılacak."))
-                    } else {
-                        (w!("Kurulum sürüyor"), w!("RouteLeap hazırlanıyor. Lütfen bekleyin."))
-                    };
-                    SetWindowTextW(GetDlgItem(hwnd, HEADING as i32), heading);
-                    SetWindowTextW(GetDlgItem(hwnd, DETAILS as i32), details);
+                    SetWindowTextW(GetDlgItem(hwnd, HEADING as i32), text(action_label(action)).as_ptr());
+                    SetWindowTextW(GetDlgItem(hwnd, DETAILS as i32),
+                        text(tr("İşlem sürüyor. Lütfen bekleyin.", "Working. Please wait.")).as_ptr());
                     UpdateWindow(hwnd);
                     let window = hwnd as isize;
                     if let Err(error) = std::thread::Builder::new().spawn(move || {
-                        let result = match remove {
-                            Some(erase) => super::files::remove(erase),
-                            None => super::files::install(),
-                        };
+                        let result = super::execute(request, Some(view), maintenance).map(|r| (request, r));
                         let _ = sender.send(result);
                         PostMessageW(window as HWND, INSTALL_DONE, 0, 0);
                     }) {
@@ -257,10 +567,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 
-pub(super) fn show(installed: bool, desktop: bool, startup: bool) -> io::Result<Choice> {
+pub(super) fn show(view: View, maintenance: bool) -> io::Result<Option<(Request, Report)>> {
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
-        let mut dpi = GetDpiForSystem().max(96) as i32;
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let dpi = GetDpiForSystem().max(96) as i32;
         let instance = GetModuleHandleW(null());
         let icon = brand::make_icon();
         if icon.is_null() {
@@ -280,25 +590,17 @@ pub(super) fn show(installed: bool, desktop: bool, startup: bool) -> io::Result<
             return Err(error);
         }
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut work = RECT::default();
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) != 0 {
-            let mut borders = RECT::default();
-            AdjustWindowRectEx(&mut borders, style, 0, 0);
-            let width = work.right - work.left - (borders.right - borders.left);
-            let height = work.bottom - work.top - (borders.bottom - borders.top);
-            dpi = dpi.min(width * 96 / 580).min(height * 96 / 410).max(72);
-        }
         let mut rect = RECT {
             left: 0,
             top: 0,
-            right: 580 * dpi / 96,
-            bottom: 410 * dpi / 96,
+            right: WIDTH * dpi / 96,
+            bottom: HEIGHT * dpi / 96,
         };
         AdjustWindowRectEx(&mut rect, style, 0, 0);
         let hwnd = CreateWindowExW(
             0,
             CLASS,
-            w!("RouteLeap Kurulumu"),
+            text(tr("RouteLeap Kurulum ve Bakım", "RouteLeap Setup and Maintenance")).as_ptr(),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -315,28 +617,13 @@ pub(super) fn show(installed: bool, desktop: bool, startup: bool) -> io::Result<
             DestroyIcon(icon);
             return Err(error);
         }
-        let fonts = [(15, 400), (25, 650), (21, 700)].map(|(size, weight)| {
-            CreateFontW(
-                -size * dpi / 96,
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                w!("Segoe UI"),
-            )
-        });
+        let fonts = make_fonts(dpi);
         let mut state = State {
-            choice: Choice::Cancel,
+            view,
+            maintenance,
             icon,
             dpi,
+            fonts,
             working: false,
             installation: None,
             result: None,
@@ -346,122 +633,10 @@ pub(super) fn show(installed: bool, desktop: bool, startup: bool) -> io::Result<
                 return Err(io::Error::last_os_error());
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut State as isize);
-            let control = |class, label, style: u32, id: usize, (x, y, w, h): (i32, i32, i32, i32), font: HFONT| {
-                let child = CreateWindowExW(
-                    0, class, label, WS_CHILD | WS_VISIBLE | style,
-                    x * dpi / 96, y * dpi / 96, w * dpi / 96, h * dpi / 96,
-                    hwnd, id as _, GetModuleHandleW(null()), null(),
-                );
-                if child.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                SendMessageW(child, WM_SETFONT, font as usize, 1);
-                Ok(child)
-            };
-            control(
-                w!("STATIC"),
-                w!("RouteLeap"),
-                0,
-                TITLE,
-                (83, 26, 350, 38),
-                fonts[1],
-            )?;
-            control(
-                w!("STATIC"),
-                if installed {
-                    w!("Güncelle veya onar")
-                } else {
-                    w!("RouteLeap’i kur")
-                },
-                0,
-                HEADING,
-                (40, 87, 500, 39),
-                fonts[1],
-            )?;
-            control(
-                w!("STATIC"),
-                if installed {
-                    w!(
-                        "Kurulum konumu: Program Files\\RouteLeap\r\nRouteLeap açıksa işlemden önce otomatik kapatılır."
-                    )
-                } else {
-                    w!(
-                        "Kurulum konumu: Program Files\\RouteLeap\r\nKurulum bu bilgisayardaki tüm kullanıcılar içindir."
-                    )
-                },
-                0,
-                DETAILS,
-                (40, 134, 500, 48),
-                fonts[0],
-            )?;
-            let desk = control(
-                w!("BUTTON"),
-                w!("Masaüstü kısayolu oluştur"),
-                BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-                DESKTOP,
-                (40, 206, 480, 28),
-                fonts[0],
-            )?;
-            let start = control(
-                w!("BUTTON"),
-                w!("Windows ile başlat (önerilen)"),
-                BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-                STARTUP,
-                (40, 241, 480, 28),
-                fonts[0],
-            )?;
-            SendMessageW(
-                desk,
-                BM_SETCHECK,
-                if desktop { BST_CHECKED } else { BST_UNCHECKED } as usize,
-                0,
-            );
-            SendMessageW(
-                start,
-                BM_SETCHECK,
-                if startup { BST_CHECKED } else { BST_UNCHECKED } as usize,
-                0,
-            );
-            control(
-                w!("STATIC"),
-                w!("Etkin profil varsa oturum açıldığında bağlantı başlatılır."),
-                0,
-                0,
-                (63, 274, 480, 24),
-                fonts[0],
-            )?;
-            control(
-                w!("BUTTON"),
-                if installed {
-                    w!("Güncelle")
-                } else {
-                    w!("Kur")
-                },
-                BS_OWNERDRAW as u32 | WS_TABSTOP,
-                INSTALL,
-                (340, 340, 200, 44),
-                fonts[0],
-            )?;
-            control(
-                w!("BUTTON"),
-                w!("İptal"),
-                WS_TABSTOP,
-                CANCEL,
-                (236, 340, 92, 44),
-                fonts[0],
-            )?;
-            if installed {
-                control(
-                    w!("BUTTON"),
-                    w!("Kaldır…"),
-                    WS_TABSTOP,
-                    REMOVE,
-                    (40, 340, 100, 44),
-                    fonts[0],
-                )?;
-            }
+            let focus = controls(hwnd, view, maintenance, dpi, fonts)?;
+            fit_window(hwnd, &mut state);
             ShowWindow(hwnd, SW_SHOW);
-            SetFocus(desk);
+            SetFocus(focus);
             UpdateWindow(hwnd);
             let mut msg: MSG = zeroed();
             loop {
@@ -490,7 +665,7 @@ pub(super) fn show(installed: bool, desktop: bool, startup: bool) -> io::Result<
         if IsWindow(hwnd) != 0 {
             DestroyWindow(hwnd);
         }
-        for font in fonts {
+        for font in state.fonts {
             if !font.is_null() {
                 DeleteObject(font);
             }
@@ -498,9 +673,76 @@ pub(super) fn show(installed: bool, desktop: bool, startup: bool) -> io::Result<
         UnregisterClassW(CLASS, instance);
         DestroyIcon(icon);
         result?;
-        if let Some(installation) = state.result {
-            installation?;
-        }
-        Ok(state.choice)
+        state.result.transpose()
+    }
+}
+
+unsafe fn controls(hwnd: HWND, view: View, maintenance: bool, dpi: i32, fonts: [HFONT; 3]) -> io::Result<HWND> {
+    unsafe {
+            let control = |class, label, style: u32, id: usize, (x, y, w, h): (i32, i32, i32, i32), font: HFONT| {
+                let child = CreateWindowExW(
+                    0, class, label, WS_CHILD | WS_VISIBLE | style,
+                    x * dpi / 96, y * dpi / 96, w * dpi / 96, h * dpi / 96,
+                    hwnd, id as _, GetModuleHandleW(null()), null(),
+                );
+                if child.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                SendMessageW(child, WM_SETFONT, font as usize, 1);
+                Ok(child)
+            };
+            control(
+                w!("STATIC"),
+                w!("RouteLeap"),
+                0,
+                TITLE,
+                (83, 26, 350, 38),
+                fonts[1],
+            )?;
+            let primary = view.primary();
+            let heading = if maintenance || view.probe.state != files::State::Absent {
+                tr("Çevrimdışı bakım", "Offline maintenance")
+            } else { tr("RouteLeap’i kur", "Install RouteLeap") };
+            control(w!("STATIC"), text(heading).as_ptr(), 0, HEADING, (40, 67, 540, 32), fonts[2])?;
+            control(w!("STATIC"), text(&details(view)).as_ptr(), 0, DETAILS, (40, 104, 550, 84), fonts[0])?;
+            let desk = control(w!("BUTTON"), text(match view.desktop {
+                Some(Shortcut::Changed) => tr("Değişmiş masaüstü kısayolu korunur", "Changed desktop shortcut will be kept"),
+                None => tr("Masaüstü denetlenemedi", "Desktop unavailable"),
+                _ => tr("Masaüstü kısayolu oluştur", "Create a desktop shortcut"),
+            }).as_ptr(), BS_AUTOCHECKBOX as u32 | WS_TABSTOP, DESKTOP, (40, 194, 540, 26), fonts[0])?;
+            let start = control(w!("BUTTON"), text(if view.startup.is_some() {
+                tr("Windows ile paneli aç", "Open the panel when I sign in to Windows")
+            } else { tr("Başlangıç kaydı okunamadı", "Sign-in entry unavailable") }).as_ptr(),
+                BS_AUTOCHECKBOX as u32 | WS_TABSTOP, STARTUP, (40, 224, 540, 26), fonts[0])?;
+            let selectable = primary.is_some_and(|a| a != Action::Recover);
+            let can_desktop = selectable && matches!(view.desktop, Some(Shortcut::Missing | Shortcut::Owned));
+            EnableWindow(desk, i32::from(can_desktop));
+            EnableWindow(start, i32::from(selectable && view.startup.is_some()));
+            SendMessageW(desk, BM_SETCHECK, if view.desktop == Some(Shortcut::Owned) {
+                BST_CHECKED
+            } else { BST_UNCHECKED } as usize, 0);
+            SendMessageW(start, BM_SETCHECK, if view.startup == Some(true) {
+                BST_CHECKED
+            } else { BST_UNCHECKED } as usize, 0);
+            control(w!("STATIC"), text(tr(
+                "Panelde Bağlan’ı seç. Windows ile açılış son Bağlan kararını sürdürür.\r\nElle durdurduysan oturum açmak veya güncellemek bağlantıyı başlatmaz.",
+                "Choose Connect in the panel. Sign-in resumes your last Connect choice.\r\nAfter a manual stop, signing in or updating won’t reconnect."
+            )).as_ptr(), 0, HINT, (40, 254, 540, 54), fonts[0])?;
+            let restore = control(w!("BUTTON"), text(action_label(Action::Restore)).as_ptr(),
+                WS_TABSTOP, RESTORE, (40, 314, 245, 38), fonts[0])?;
+            EnableWindow(restore, i32::from(view.safe()));
+            if view.removable() {
+                control(w!("BUTTON"), text(tr("Kaldır…", "Uninstall…")).as_ptr(),
+                    WS_TABSTOP, REMOVE, (40, 374, 135, 42), fonts[0])?;
+            }
+            let cancel = control(w!("BUTTON"), text(tr("İptal", "Cancel")).as_ptr(),
+                WS_TABSTOP, CANCEL, (244, 374, 112, 42), fonts[0])?;
+            let mut focus = if can_desktop { desk } else if view.safe() { restore } else { cancel };
+            if let Some(action) = primary {
+                let main = control(w!("BUTTON"), text(action_label(action)).as_ptr(),
+                    BS_OWNERDRAW as u32 | WS_TABSTOP, INSTALL, (374, 374, 206, 42), fonts[0])?;
+                if action == Action::Recover { focus = main; }
+            }
+            Ok(focus)
     }
 }

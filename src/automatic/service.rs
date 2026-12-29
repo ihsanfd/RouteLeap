@@ -356,13 +356,34 @@ pub(super) fn dispatch() -> io::Result<()> {
     Ok(())
 }
 
-fn cleanup() -> io::Result<()> {
+pub(super) fn cleanup() -> io::Result<()> {
     #[cfg(feature = "dev-live")]
     {
         let _guard = super::exclusive()?;
         super::nrpt::repair()?;
     }
     Ok(())
+}
+
+#[cfg(feature = "desktop")]
+pub(super) fn verify_removal(install_dir: &std::path::Path) -> io::Result<bool> {
+    // Keep admission excluded through both DNS repair and driver inspection.
+    let _guard = super::exclusive().map_err(|error| {
+        io::Error::new(error.kind(), format!("Packet worker is active or cannot be excluded: {error}"))
+    })?;
+    #[cfg(feature = "dev-live")]
+    super::nrpt::repair().map_err(|error| {
+        io::Error::new(error.kind(), format!("DNS rollback could not be verified: {error}"))
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match super::driver_evidence::removal(install_dir) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return super::driver_evidence::removal_result(result),
+        }
+    }
 }
 fn gate() -> io::Result<File> {
     // FILE_CREATE_PIPE_INSTANCE (0x4) is intentionally absent for IU.

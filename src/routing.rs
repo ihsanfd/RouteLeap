@@ -35,21 +35,13 @@ static RESET: AtomicU64 = AtomicU64::new(0);
 static ACKNOWLEDGED: AtomicU64 = AtomicU64::new(0);
 static DATA_ID: AtomicU64 = AtomicU64::new(0);
 static VIEW_ID: AtomicU64 = AtomicU64::new(0);
-// Separate from the user's route table: connection health is not a learned rule.
-static INTERNET: RwLock<&'static str> = RwLock::new("pending");
-
-pub fn internet() -> &'static str {
-    *INTERNET.read().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) fn set_internet(status: &'static str) {
-    let mut current = INTERNET.write().unwrap_or_else(|e| e.into_inner());
-    if *current != status {
-        *current = status;
-        VIEW_ID.fetch_add(1, Ordering::Release);
-        request_sample();
-    }
-}
+#[path = "routing/connectivity.rs"]
+mod connectivity;
+pub use connectivity::{Check, Connectivity, Outcome, connectivity};
+#[cfg(feature = "desktop")]
+pub use connectivity::clear_connectivity;
+#[cfg(feature = "desktop")]
+pub(crate) use connectivity::publish as publish_connectivity;
 static FOREGROUND: AtomicBool = AtomicBool::new(true);
 static SAMPLE_REQUEST: AtomicBool = AtomicBool::new(false);
 
