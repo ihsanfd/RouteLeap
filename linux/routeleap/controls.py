@@ -3,7 +3,7 @@
 import html
 import os
 from PyQt5 import QtCore as C, QtWidgets as W
-from . import preferences, routes_ui, erase, service_ui
+from . import preferences, routes_ui, erase, service_ui, discord_login
 from .filters import Filters, protected
 from .discovery import safe_scope
 
@@ -48,11 +48,16 @@ class Controls:
         self.learned_direct = button(lambda: self.retain('direct'))
         self.learned_remove = button(self.forget_learned)
         self.learned_keep = button(lambda: self.retain('tunnel'), 'primary')
+        self.route_detail = label()
+        self.route_detail.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+        self.route_detail.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        routes_ui.shortcuts(self)
         self.learned_view.itemSelectionChanged.connect(self.enable_learned)
         self.dns_state = label()
         self.dns_state.setWordWrap(True)
         row(saved, self.route_filter, (self.learned_search, 1), self.dns_state)
         saved.addWidget(self.learned_view, 1)
+        saved.addWidget(self.route_detail)
         row(saved, self.learned_remove, None, self.learned_direct, self.learned_keep)
         settings = self.page()
         self.ads, self.trackers, self.check_tunnel, self.startup, self.night, self.beta = [W.QCheckBox() for _ in range(6)]
@@ -76,6 +81,7 @@ class Controls:
         self.notes = label()
         self.notes.setWordWrap(True)
         row(settings, self.startup, self.connect_login, None)
+        row(settings, discord_login.build(self), None)
         row(settings, self.night, self.beta, None)
         row(settings, self.check_tunnel, None)
         row(settings, self.ads, self.trackers, None)
@@ -109,6 +115,8 @@ class Controls:
         t = self.t
         erase.labels(self)
         service_ui.labels(self)
+        discord_login.labels(self)
+        self.doctor.sync()
         self.tabs.setTabText(3, t("Routes", "Yollar"))
         for i, pair in enumerate((("All routes", "Tüm yollar"), ("Active", "Etkin"),
                                   ("Exclusions", "İstisnalar"), ("Learned", "Öğrenilen"))):
@@ -123,7 +131,7 @@ class Controls:
             (self.cancel_check, "Cancel", "İptal"),
             (self.prove, "Check TLS via Cloudflare", "Cloudflare ile TLS dene"),
             (self.copy_report, "Copy summary", "Özeti kopyala"),
-            (self.cleanup, "Clean up session…", "Oturumu temizle…"),
+            (self.cleanup, "Restore my internet", "İnternetimi geri getir"),
             (self.learned_keep, "Keep in tunnel", "Tünelde tut"),
             (self.learned_direct, "Always direct", "Her zaman doğrudan"),
             (self.learned_remove, "Forget", "Unut"),
@@ -162,7 +170,8 @@ class Controls:
         self.scope.setToolTip(t("Select an eligible tunnel domain to include its subdomains.",
                                 "Alt alanları kapsamak için uygun bir tünel alan adı seçin."))
         self.test_host.setPlaceholderText(t("Site to check with HTTPS HEAD", "HTTPS HEAD ile sınanacak site"))
-        self.learned_search.setPlaceholderText(t("Search sites and applications", "Site ve uygulamalarda ara"))
+        self.learned_search.setPlaceholderText(t("Search sites and apps · Ctrl+F", "Site ve uygulamalarda ara · Ctrl+F"))
+        self.learned_search.setAccessibleName(self.learned_search.placeholderText())
         self.learned_view.setHorizontalHeaderLabels([t("Destination","Hedef"), t("Source","Kaynak"), t("Rule","Kural"), t("Result","Sonuç")])
         self.notes.setText(t("DNS controls use the local systemd-resolved IPv4 stub. Encrypted DNS can bypass them. Changes to filters apply on the next connection. Examples for .txt files include block ads.example.org, allow safe.example.org, *.ads.example.org and direct game.",
                              "DNS denetimleri yerel systemd-resolved IPv4 çözücüsünü kullanır. Şifreli DNS filtreleri atlayabilir. Filtreleri bağlantıdan önce düzenleyin. .txt dosyası örnekleri arasında block ads.example.org, allow safe.example.org, *.ads.example.org ve direct oyun bulunur."))
@@ -234,7 +243,22 @@ class Controls:
             self.toggle(emergency=True)
             self.show_report()
 
+    def pause_recovery(self, kind):
+        # The authorized helper owns cleanup. Never loop through pkexec after
+        # loss of a known-good baseline. Wait for a deliberate new connection.
+        if self.closed or self.upgrading or self.status["state"] != "ready":
+            return
+        self.emergency_stop()
+        message = (self.t("Local DNS failed twice.", "Yerel DNS iki kez yanıt vermedi.") if kind == "dns"
+                   else self.t("Both test sites failed twice.", "İki deneme sitesi de iki kez yanıt vermedi."))
+        self.notify_change(message + " " + self.t(
+            "Routing paused. Check your connection, then choose Connect.",
+            "Yönlendirme duraklatıldı. Ağınızı kontrol edip Bağlan’ı seçin."))
+
     def recover_session(self):
+        if not self.upgrading and self.status["state"] in ("ready", "connecting", "retrying"):
+            self.emergency_stop()
+            return
         if self.cleanup_task or self.status['state'] != 'offline' or self.upgrading:
             return
         t = self.t
@@ -245,6 +269,7 @@ class Controls:
             W.QMessageBox.Yes | W.QMessageBox.Cancel, W.QMessageBox.Cancel)
         if answer != W.QMessageBox.Yes or self.status['state'] != 'offline' or self.upgrading:
             return
+        self.cancel_request('emergency')
         task = C.QProcess(self)
         self.cleanup_task = task
         self.tools_state()
@@ -264,6 +289,7 @@ class Controls:
             self.log(results.get(code, t("Recovery unavailable or cancelled.", "Kurtarma başlatılamadı veya iptal edildi.")),
                      code not in (0,10))
             self.tools_state()
+            self.doctor.refresh()
         task.finished.connect(done)
         task.errorOccurred.connect(lambda err: done(-1) if err == C.QProcess.FailedToStart else None)
         task.start("/usr/bin/pkexec", ["--disable-internal-agent", "/usr/lib/routeleap/recover"])
@@ -290,6 +316,7 @@ class Controls:
             if not self.startup.isChecked():
                 raise ValueError()
             preferences.startup(True, connect=value)
+            discord_login.sync(self)
         except (OSError, ValueError):
             self.connect_login.setChecked(not value)
             self.log(self.t("Could not update login connection.", "Otomatik bağlantı değiştirilemedi."), True)
@@ -299,6 +326,7 @@ class Controls:
             preferences.startup(value)
             self.connect_login.setChecked(False)
             self.connect_login.setEnabled(value)
+            discord_login.sync(self)
         except (OSError,ValueError):
             self.startup.setChecked(not value)
             self.log(self.t("Could not update the login entry.", "Başlangıç kaydı değiştirilemedi."), True)
@@ -436,7 +464,7 @@ class Controls:
         t = self.t
         erase.state(self)
         service_ui.state(self)
-        self.cleanup.setEnabled(self.status["state"] == "offline" and self.cleanup_task is None and not self.upgrading)
+        self.cleanup.setEnabled(self.status["state"] != "disconnecting" and self.cleanup_task is None and not self.upgrading)
         self.connect_button.setEnabled(self.status["state"] != "disconnecting" and self.cleanup_task is None)
         offline = self.status['state'] == 'offline'
         ready = self.status['state'] == 'ready'
@@ -530,7 +558,7 @@ class Controls:
             f"DNS observer {flag(dns.get('active', False))} · blocked {dns.get('blocked', 0)}",
             f"WireGuard handshake {flag(status.get('handshake'))} · TLS {flag(status.get('verified'))}",
             f"Apps {flag(status.get('apps'))} · learned {status.get('learned', 0)}",
-            getattr(self, "last_report", ""), self.recovery_summary(), self.recent_events())).strip()
+            getattr(self, "last_report", ""), self.doctor.summary(), self.recovery_summary(), self.recent_events())).strip()
         W.QApplication.clipboard().setText(text)
         self.log(self.t("Summary copied without destinations or keys.", "Özet adres ve anahtar içermeden kopyalandı."))
 
@@ -539,6 +567,7 @@ class Controls:
 
     def enable_learned(self):
         selected = routes_ui.selected(self)
+        routes_ui.detail(self, selected)
         enabled = bool(selected and not selected["readonly"]) and self.status['state'] in ('offline','ready')
         for widget in (self.learned_keep, self.learned_remove, self.learned_direct):
             widget.setEnabled(enabled)

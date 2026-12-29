@@ -14,6 +14,8 @@ from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 from . import vault, preferences, profiles_ui, __version__
 
 from .controls import Controls
+from . import discord_login
+from .diagnostics import Doctor
 from .intent import Reconnect
 from . import updates, update_ui, autolearn
 
@@ -300,7 +302,8 @@ class Panel(Reconnect, Controls, W.QWidget):
         self.setWindowIcon(icon())
         self.setWindowTitle('RouteLeap · ' + _VERSION_LABEL)
         self.setStyleSheet(CSS)
-        self.resize(874, 708)
+        self.resize(914, 740)
+        self.setAcceptDrops(True)
         layout = W.QVBoxLayout(self)
         layout.setContentsMargins(22, 15, 22, 14)
         layout.setSpacing(12)
@@ -399,6 +402,7 @@ class Panel(Reconnect, Controls, W.QWidget):
         self.report_line = label()
         self.report_line.setWordWrap(True)
         diagnostics.addWidget(self.report_line)
+        self.doctor = Doctor(self, diagnostics)
         self.history = W.QPlainTextEdit()
         self.history.setReadOnly(True)
         self.history.setMaximumBlockCount(192)
@@ -406,7 +410,7 @@ class Panel(Reconnect, Controls, W.QWidget):
             self.history.setPlainText(self.recent_events())
         self.clear = button(self.clear_log)
         diagnostics.addWidget(self.history, 1)
-        self.diagnose = button(lambda: self.call(self.session.diagnose), 'primary')
+        self.diagnose = button(self.check_session, 'primary')
         self.shortcut_session = None
         self.shortcut_switch = W.QCheckBox()
         if os.environ.get('XDG_SESSION_TYPE') != 'wayland':
@@ -648,6 +652,26 @@ class Panel(Reconnect, Controls, W.QWidget):
             self.log(title + ' · ' + tag)
             update_ui.prompt(self, tag)
 
+    def dragEnterEvent(self, event):
+        if profiles_ui.drop_path(self, event.mimeData()) is not None:
+            event.setDropAction(C.Qt.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        path = profiles_ui.drop_path(self, event.mimeData())
+        if path is not None and profiles_ui.import_drop(self, path):
+            event.setDropAction(C.Qt.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def check_session(self):
+        self.doctor.refresh()
+        if self.status['state'] == 'ready':
+            self.call(self.session.diagnose)
+
     def select_profile(self):
         file, _ = W.QFileDialog.getOpenFileName(self, self.choose.text(), '', 'WireGuard (*.conf)')
         if file and file.isprintable() and file.startswith('/'):
@@ -856,7 +880,7 @@ class Panel(Reconnect, Controls, W.QWidget):
         self.launch.setEnabled(bool(self.forget.isEnabled() and ready and self.status.get('apps')
                                     and not self.config['game']))
         self.render_observation()
-        self.diagnose.setEnabled(ready)
+        self.diagnose.setEnabled(editable and self.cleanup_task is None)
         self.tools_state()
 
     @staticmethod
@@ -870,6 +894,7 @@ class Panel(Reconnect, Controls, W.QWidget):
             item.setToolTip(text.replace('&', '&amp;').replace('<', '&lt;'))
 
     def render(self):
+        self.doctor.sync()
         t, s = self.t, self.status
         state = s['state']
         self.state.setText(t('Tunnel verified', 'Tünel doğrulandı') if s.get('verified') is True else self.name(state))
@@ -955,6 +980,7 @@ class Panel(Reconnect, Controls, W.QWidget):
                 elif message == 'No usable public IPv4 address for the WireGuard hostname.':
                     message = self.t(message, 'Bu WireGuard sunucusu için kullanılabilir bir genel IPv4 adresi bulunamadı.')
                 self.log(message, event['event'] == 'error')
+        discord_login.tick(self)
 
     def toggle_shortcut(self, enabled):
         if self.shortcut_session is not None:
@@ -1008,6 +1034,7 @@ class Panel(Reconnect, Controls, W.QWidget):
             elif not self.readonly or self.resume_requested:
                 self.cancel_request('quit')
             self.closed = True
+            self.doctor.close()
             self.app_learner.clear()
             self.toggle_shortcut(False)
             if self.cache_timer.isActive():

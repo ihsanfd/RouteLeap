@@ -10,8 +10,8 @@ from .engine import validate
 from .profile import parse_profile, MAX_PROFILE_BYTES
 
 
-def read_profile(path):
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+def read_profile(path, *, nofollow=False):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | (os.O_NOFOLLOW if nofollow else 0))
     with os.fdopen(fd, "rb") as f:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("Choose a regular WireGuard profile file.")

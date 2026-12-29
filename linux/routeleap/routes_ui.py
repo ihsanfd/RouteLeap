@@ -147,3 +147,42 @@ def selected(panel):
     if panel.learned_view.selectedItems() and 0 <= idx < len(panel.route_rows):
         return panel.route_rows[idx]
     return None
+
+
+def shortcuts(panel):
+    from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+    search = panel.learned_search
+    search.setClearButtonEnabled(True)
+
+    def focus():
+        panel.tabs.setCurrentIndex(3)
+        search.setFocus()
+        search.selectAll()
+
+    def first():
+        if panel.route_rows:
+            panel.learned_view.setCurrentCell(0, 0)
+            panel.learned_view.selectRow(0)
+            panel.learned_view.setFocus()
+
+    panel.find_route = W.QShortcut(G.QKeySequence.Find, panel, activated=focus)
+    panel.clear_route = W.QShortcut(G.QKeySequence('Esc'), search, activated=search.clear,
+                                   context=C.Qt.WidgetShortcut)
+    search.returnPressed.connect(first)
+
+
+def detail(panel, item):
+    widget = panel.route_detail
+    if not item:
+        widget.clear()
+        widget.setToolTip('')
+        widget.hide()
+        return
+    rows = item.get('pair', [item])
+    info = ['  ·  '.join([r['title'], r['source'], panel.name(r['mode']), r['result']])
+            for r in rows]
+    widget.setToolTip('\n'.join(info).replace('&', '&amp;').replace('<', '&lt;'))
+    width = max(280, panel.learned_view.viewport().width() - 8)
+    from PyQt5.QtCore import Qt
+    widget.setText('\n'.join(widget.fontMetrics().elidedText(line, Qt.ElideMiddle, width) for line in info))
+    widget.show()

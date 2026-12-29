@@ -5,7 +5,7 @@ import re
 import subprocess
 import time
 
-from . import preferences
+from . import preferences, discord_login
 
 # Store only timestamps and known codes. Never persist a free-form helper message.
 CODES = frozenset(('connect', 'login', 'ready', 'verified', 'peer_dns', 'network',
@@ -37,6 +37,7 @@ class Reconnect:
     def setup_intent(self):
         self.resume_requested = False
         self.action_needed = False
+        self.discord_pending = None
         self.login_handled = False
         self.recovery_since = None
         self.notified = False
@@ -85,6 +86,7 @@ class Reconnect:
 
     def cancel_request(self, reason):
         """Do not infer a user decision from worker exit or desktop shutdown."""
+        self.discord_pending = None
         self.login_handled = True
         self.resume_requested = self.action_needed = self.notified = False
         self.recovery_since = self.retry_at = None
@@ -124,7 +126,9 @@ class Reconnect:
         if (self.closed or self.upgrading or self.shutting_down or self.cleanup_task
                 or self.status['state'] != 'offline'):
             return
+        self.discord_pending = None
         self.login_handled = True
+        previous = self.config["last_request"]
         try:
             self.session.options = preferences.options(self.config)
             idx = self.config['active']
@@ -145,6 +149,8 @@ class Reconnect:
             self.session.managed = None
         self.action_needed = False
         self.resume_requested = True
+        if resume and previous and previous == self.config['last_request']:
+            discord_login.arm(self, previous)
         self.status = {'state': 'connecting'}
         self.render()
 
@@ -178,6 +184,7 @@ class Reconnect:
             self.notified = False
             self.recovery_since = None
         elif state == 'offline' and self.resume_requested:
+            self.discord_pending = None
             # Authentication failure and process exit need user attention.
             # Never start another privileged process in an unattended retry loop.
             self.resume_requested = self.notified = False

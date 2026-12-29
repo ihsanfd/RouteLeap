@@ -109,7 +109,8 @@ class Profiles(W.QDialog):
         self.setWindowTitle(t('WireGuard profiles', 'WireGuard profilleri'))
         if first:
             self.setWindowTitle(t("First connection", "İlk bağlantı"))
-        self.resize(550, 520)
+        empty_start = first and not any(panel.config['slots'])
+        self.resize(550, 280 if empty_start else 520)
         layout = W.QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -131,8 +132,14 @@ class Profiles(W.QDialog):
         self.warp = _button(t('Register for WARP…', 'WARP’a kaydol…'), self.register)
         self.replace = _button(t("Replace…", "Değiştir…"), lambda: self.import_file(replace=True))
         self.remove = _button(t('Delete copy', 'Kopyayı sil'), self.delete)
-        actions.addWidget(self.add)
-        actions.addWidget(self.warp)
+        if empty_start:
+            self.entries.hide()
+            self.warp.setObjectName('primary')
+            layout.addWidget(self.warp)
+            layout.addWidget(self.add)
+        else:
+            actions.addWidget(self.add)
+            actions.addWidget(self.warp)
         actions.addStretch()
         actions.addWidget(self.replace)
         actions.addWidget(self.remove)
@@ -143,8 +150,9 @@ class Profiles(W.QDialog):
         self.cancel = _button(t('Close', 'Kapat'), self.reject)
         self.use = _button(t('Select profile', 'Profili seç'), self.activate, True)
         if first:
-            self.add.setText(t("Import and connect", "İçe aktar ve bağlan"))
-            self.warp.setText(t("Set up WARP…", "WARP kur…"))
+            self.add.setText(t("Use my own profile (.conf) and connect", "Kendi profilimi içe aktar ve bağlan (.conf)"))
+            self.warp.setText(t("Create a WARP profile…", "WARP profili oluştur…"))
+            self.use.setHidden(empty_start)
             self.use.setText(t("Select and connect", "Seç ve bağlan"))
             self.replace.hide()
             self.remove.hide()
@@ -381,3 +389,67 @@ def first_connection(panel):
         selected = manage(panel, first=True) == W.QDialog.Accepted and panel.config["active"] >= 0
     if selected and panel.status["state"] == "offline" and not panel.closed and not panel.upgrading:
         panel.toggle()
+
+
+def drop_path(panel, mime):
+    if (panel.status['state'] != 'offline' or panel.closed or panel.upgrading or panel.readonly
+            or panel.cleanup_task or not mime.hasUrls()):
+        return None
+    urls = mime.urls()
+    if len(urls) != 1:
+        return None
+    url = urls[0]
+    if not url.isLocalFile() or url.authority() or url.hasFragment() or url.hasQuery():
+        return None
+    name = url.toLocalFile()
+    if not name.isprintable():
+        return None
+    path = Path(name)
+    if path.is_absolute() and path.suffix.lower() == '.conf':
+        return path
+
+
+def drop_choice(panel, name):
+    t = panel.t
+    box = W.QMessageBox(panel)
+    box.setWindowTitle(t('Use my own profile', 'Kendi profilimi kullan'))
+    box.setTextFormat(C.Qt.PlainText)
+    box.setText(name)
+    box.setInformativeText(t('Save an encrypted copy and select it? The original file stays unchanged.',
+                             'Şifreli bir kopya kaydedilip seçilsin mi? Özgün dosyanız değişmez.'))
+    save = box.addButton(t('Save', 'Kaydet'), W.QMessageBox.AcceptRole)
+    connect = box.addButton(t('Save and connect', 'Kaydet ve bağlan'), W.QMessageBox.ActionRole)
+    cancel = box.addButton(t('Cancel', 'İptal'), W.QMessageBox.RejectRole)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec_()
+    if box.clickedButton() is connect:
+        return 'connect'
+    if box.clickedButton() is save:
+        return 'save'
+
+
+def import_drop(panel, path):
+    dialog = Profiles(panel)
+    try:
+        slot = dialog.free_slot()
+        if slot is None:
+            panel.log(panel.t('Check your profile slots and keyring.', 'Profil yuvalarını ve anahtarlığı kontrol edin.'), True)
+            return False
+        before = dialog.snapshot()
+        try:
+            text = client.read_profile(str(path), nofollow=True)
+        except (ValueError, OSError):
+            panel.log(panel.t('Choose a regular WireGuard .conf file.', 'Normal bir WireGuard .conf dosyası seçin.'), True)
+            return False
+        choice = drop_choice(panel, path.name)
+        if (choice not in ('save', 'connect') or not dialog.available() or panel.cleanup_task
+                or panel.shutting_down or dialog.snapshot() != before):
+            return False
+        if not dialog.store(slot, path.name[:128], text):
+            return False
+        if choice == 'connect':
+            panel.begin_connection()
+        return True
+    finally:
+        dialog.deleteLater()

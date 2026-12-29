@@ -12,7 +12,7 @@ from .filters import Filters, public_name, protected
 from .profile import parse_profile
 
 FLAGS = ("doh", "recover", "prefer_ipv4", "learning", "learn_apps", "ads", "trackers", "check_tunnel",
-         "auto_check", "dark", "preview_updates")
+         "auto_check", "dark", "preview_updates", "discord_login")
 
 
 def defaults():

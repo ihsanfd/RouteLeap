@@ -51,6 +51,97 @@ class PanelTest(unittest.TestCase):
         self.window.mode.setCurrentIndex(gui.MODES.index(mode))
         self.window.add.click()
 
+    def test_drop_only_accepts_one_local_file_while_idle(self):
+        from routeleap import profiles_ui as ui
+        mime = gui.C.QMimeData()
+        valid = gui.C.QUrl.fromLocalFile('/home/user/test.CONF')
+        for urls in ([], [valid, valid], [gui.C.QUrl('file://other/home/user/a.conf')],
+                     [gui.C.QUrl('https://example.org/a.conf')], [gui.C.QUrl('file:///tmp/b.txt')]):
+            mime.setUrls(urls)
+            self.assertIsNone(ui.drop_path(self.window, mime))
+        mime.setUrls([valid])
+        self.assertEqual(ui.drop_path(self.window, mime), Path('/home/user/test.CONF'))
+        self.window.status['state'] = 'retrying'
+        self.assertIsNone(ui.drop_path(self.window, mime))
+
+    def test_drop_cancel_store_duplicate_and_connect(self):
+        from routeleap import profiles_ui as ui
+        from test_profiles_ui import SAMPLE
+        w = self.window
+        path = self.file.parent.parent / 'Home.conf'
+        path.write_text(SAMPLE)
+        link = path.with_name('Link.conf')
+        link.symlink_to(path)
+        with patch.object(ui, 'drop_choice', return_value=None) as ask:
+            self.assertFalse(ui.import_drop(w, link))
+            ask.assert_not_called()
+            self.assertFalse(ui.import_drop(w, path))
+            self.assertIsNone(w.config['slots'][0])
+            ask.return_value = 'save'
+            self.assertTrue(ui.import_drop(w, path))
+            self.assertEqual(w.config['slots'][0]['name'], path.name)
+            self.assertNotIn(SAMPLE, self.file.read_text())
+            ask.return_value = 'connect'
+            self.assertFalse(ui.import_drop(w, path))
+            self.session.connect.assert_not_called()
+            self.assertTrue(w.save(active=-1, slots=[None] * 8))
+            self.assertTrue(ui.import_drop(w, path))
+            self.session.connect.assert_called_once()
+        self.assertEqual(path.read_text(), SAMPLE)
+
+    def test_drop_rejects_changed_state_during_confirmation(self):
+        from routeleap import profiles_ui as ui
+        from test_profiles_ui import SAMPLE
+        path = self.file.parent.parent / 'Other.conf'
+        path.write_text(SAMPLE)
+        def race(*args):
+            self.window.config['profile'] = '/tmp/different.conf'
+            return 'connect'
+        with patch.object(ui, 'drop_choice', side_effect=race):
+            self.assertFalse(ui.import_drop(self.window, path))
+        self.session.connect.assert_not_called()
+        self.assertIsNone(self.window.config['slots'][0])
+
+    def test_route_keyboard_search_and_both_results(self):
+        from PyQt5.QtTest import QTest
+        w = self.window
+        self.add('example.com')
+        self.add('www.example.com', 'direct')
+        self.add('example.org')
+        w.find_route.activated.emit()
+        self.assertEqual(w.tabs.currentIndex(), 3)
+        w.learned_search.setText('Example.com')
+        QTest.keyClick(w.learned_search, gui.C.Qt.Key_Return)
+        self.assertEqual(w.learned_view.rowCount(), 1)
+        self.assertIn('www.example.com', w.route_detail.toolTip())
+        self.assertIn('example.com', w.route_detail.text())
+        w.clear_route.activated.emit()
+        self.assertEqual(w.learned_view.rowCount(), 2)
+        w.learned_search.setText('absent')
+        self.assertTrue(w.route_detail.isHidden())
+
+    def test_offline_doctor_and_safety_pause(self):
+        w = self.window
+        with patch.object(w.doctor, 'refresh') as refresh:
+            w.diagnose.click()
+            refresh.assert_called_once()
+            self.session.diagnose.assert_not_called()
+            self.connected()
+            w.config['last_request'] = 'a' * 64
+            self.assertTrue(w.cleanup.isEnabled())
+            w.pause_recovery('dns')
+            w.pause_recovery('network')
+            self.session.disconnect.assert_called_once_with(False)
+            self.assertFalse(w.resume_requested)
+            self.assertEqual(w.status['state'], 'disconnecting')
+            self.assertFalse(w.cleanup.isEnabled())
+            self.assertEqual(w.tabs.currentIndex(), 2)
+            self.session.poll.return_value = [dict(event='status', state='offline')]
+            w.poll()
+            self.assertEqual(w.status['state'], 'offline')
+            self.assertTrue(w.cleanup.isEnabled())
+            self.assertEqual(w.config['last_request'], '')
+
     def test_connect_and_cancel(self):
         w = self.window
         self.assertIn(gui.__version__.replace('-preview.', ' Preview '), w.windowTitle())
