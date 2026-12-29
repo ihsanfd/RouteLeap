@@ -16,7 +16,7 @@ import zipfile
 
 VERSION = '@DEB_VERSION@'
 DIGEST = '@ARCHIVE_SHA256@'
-BACKUP = Path('/usr/share/routeleap/runtime.zip')
+BACKUP = Path('/usr/lib/routeleap-repair/runtime.zip')
 REPAIR = Path('/usr/sbin/routeleap-repair')
 LIMIT = 32 * 1024 * 1024
 

@@ -73,5 +73,7 @@ fi
 sudo bash tests/upgrade_integration.sh dist/*.deb
 sudo apt-get remove -y routeleap
 test ! -e /usr/lib/routeleap
+test ! -e /usr/lib/routeleap-repair
+test ! -e /usr/sbin/routeleap-repair
 test ! -e /usr/bin/routeleap
 (cd dist && sha256sum --check SHA256SUMS && cat SHA256SUMS)

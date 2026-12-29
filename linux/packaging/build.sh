@@ -49,7 +49,7 @@ import zipfile
 
 root, version = Path(sys.argv[1]), sys.argv[2]
 runtime = root / 'usr/lib/routeleap'
-archive = root / 'usr/share/routeleap/runtime.zip'
+archive = root / 'usr/lib/routeleap-repair/runtime.zip'
 archive.parent.mkdir(parents=True)
 with zipfile.ZipFile(archive, 'x') as z:
     for path in [root / 'usr/bin/routeleap', *sorted(runtime.rglob('*'))]:
