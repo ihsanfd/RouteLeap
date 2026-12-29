@@ -7,9 +7,9 @@ import subprocess
 import sys
 import tempfile
 
-OLD = "linux-v0.3.6-preview.1"
-NEW = "linux-v0.3.8-preview.1"
-OLD_SHA = "ce4bd11e94e97cb67f8d58ddc590b441f7f38540896bb6b8c39a807371f82e89"
+OLD = "linux-v0.3.8-preview.1"
+NEW = "linux-v0.4.0-preview.1"
+OLD_SHA = "35e3594053ca03747f964129c960e06872e94e5066fa380949439a666faca0e9"
 
 
 def main():
@@ -62,7 +62,7 @@ old.smoke = fail_new
 if old.transaction(previous, candidate, new) != old.RESTORED or observed != [new, old.CURRENT]:
     raise RuntimeError('Public updater failed to restore its previous package')
 startup(old.CURRENT)
-print('PASS: public 0.3.6 restored and rechecked after an injected post-start failure')
+print('PASS: public 0.3.8 restored and rechecked after an injected post-start failure')
 old.smoke = startup
 if old.transaction(previous, candidate, new) != 0:
     raise RuntimeError('Public updater failed to activate the candidate')
@@ -70,7 +70,7 @@ if old.transaction(previous, candidate, new) != 0:
             subprocess.run(["/usr/bin/python3", "-IB", "-c", code, OLD, previous, candidate, NEW],
                            cwd="/", env=u.ENV, check=True, timeout=180)
             u.smoke(NEW)
-            print("PASS: public 0.3.6 upgraded to the attested 0.3.8 preview")
+            print("PASS: public 0.3.8 upgraded to the attested 0.4.0 preview")
         finally:
             u.run("/usr/bin/dpkg", "--remove", "routeleap", timeout=45)
 

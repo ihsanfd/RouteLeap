@@ -1,0 +1,149 @@
+#!/usr/bin/python3 -IBS
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Offline runtime repair. Does not import or execute the installed application."""
+from contextlib import ExitStack
+import fcntl
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+VERSION = '@DEB_VERSION@'
+DIGEST = '@ARCHIVE_SHA256@'
+BACKUP = Path('/usr/share/routeleap/runtime.zip')
+REPAIR = Path('/usr/sbin/routeleap-repair')
+LIMIT = 32 * 1024 * 1024
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def safe(path):
+    # Walk from the root so no lookup can traverse a user-writable parent
+    # or a symlink. Never replace links, hard-linked files or special nodes.
+    for parent in reversed(path.parents):
+        st = parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and not st.st_uid and not st.st_mode & 0o022,
+                'Unsafe parent directory.')
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and not st.st_uid
+            and not st.st_mode & 0o022, 'Unsafe file ownership or type.')
+    return st
+
+
+def read(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+        return src.read(limit + 1)
+
+
+def locks(stack):
+    ns = os.stat('/proc/self/ns/net').st_ino
+    for path, lock in ((Path(f'/run/routeleap-{ns}.lock'), fcntl.flock),
+                       (Path('/var/lib/dpkg/lock-frontend'), fcntl.lockf)):
+        safe(path)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        stack.callback(os.close, fd)
+        lock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    row = subprocess.check_output(['/usr/bin/dpkg-query', '-W',
+                                   '-f=${Status} ${Architecture} ${Version}', 'routeleap'],
+                                  timeout=10, stdin=subprocess.DEVNULL)
+    require(row == f'install ok installed amd64 {VERSION}'.encode(),
+            'Installed package does not match this repair utility.')
+
+
+def payload():
+    require(safe(REPAIR) and safe(BACKUP), 'Offline repair files missing.')
+    data = read(BACKUP, LIMIT)
+    require(hashlib.sha256(data).hexdigest() == DIGEST, 'Offline archive integrity check failed.')
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        require(sum(info.file_size for info in archive.infolist()) <= LIMIT, 'Invalid archive size.')
+        for info in archive.infolist():
+            name = info.filename
+            require(re.fullmatch(r'usr/(?:bin/routeleap|lib/routeleap/(?:helper|recover|upgrade|policy|'
+                                 r'identity\.bpf\.o|routeleap/(?:[a-z0-9_]+\.py|public-suffixes\.txt)))',
+                                 name), 'Invalid archive path.')
+            path = Path('/') / name
+            require(path not in files, 'Duplicate archive entry.')
+            mode = 0o755 if path.name in ('routeleap', 'policy', 'helper', 'recover', 'upgrade') else 0o644
+            files[path] = (archive.read(info), mode)
+    require(Path('/usr/bin/routeleap') in files, 'Incomplete archive.')
+    return files
+
+
+def changed(files):
+    differences = {}
+    for path, (data, mode) in files.items():
+        st = safe(path)
+        if (not st or stat.S_IMODE(st.st_mode) != mode or st.st_gid
+                or st.st_size != len(data) or read(path, len(data)) != data):
+            differences[path] = (data, mode)
+    return differences
+
+
+def restore(files):
+    # Preflight the whole set and stage every write before replacing any file.
+    # Each rename is atomic. A power interruption can be repaired by rerunning.
+    with ExitStack() as cleanup:
+        replacements = {}
+        for path, (data, mode) in files.items():
+            fd, name = tempfile.mkstemp(prefix='.routeleap-', dir=path.parent)
+            cleanup.callback(Path(name).unlink, missing_ok=True)
+            with os.fdopen(fd, 'wb') as out:
+                out.write(data)
+                out.flush()
+                os.fchown(fd, 0, 0)
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            replacements[path] = name
+        for path, name in replacements.items():
+            os.replace(name, path)
+        for directory in {p.parent for p in replacements}:
+            fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+def main():
+    require(os.geteuid() == 0 and sys.argv[1:] in ([], ['--check']),
+            'Usage: sudo /usr/sbin/routeleap-repair [--check]')
+    os.umask(0o077)
+    os.chdir('/')
+    os.environ.clear()
+    os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LANG='C.UTF-8', HOME='/root')
+    with ExitStack() as stack:
+        locks(stack)
+        files = payload()
+        repairs = changed(files)
+        if repairs and sys.argv[1:]:
+            print(f'{len(repairs)} runtime files need repair.', file=sys.stderr)
+            return 1
+        if repairs:
+            restore(repairs)
+            require(not changed(files), 'Incomplete repair. Retry after resolving disk errors.')
+        print(f'RouteLeap {VERSION}: verified {len(files)} runtime files, restored {len(repairs)}.')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except BlockingIOError:
+        sys.exit('RouteLeap or the package manager is busy. Disconnect and try again later.')
+    except ValueError as error:
+        sys.exit(str(error))
+    except (OSError, subprocess.SubprocessError, zipfile.BadZipFile):
+        sys.exit('Offline repair failed. Check storage and reinstall the matching trusted package if needed.')

@@ -1,6 +1,6 @@
-# Windows 0.3.8 and Linux 0.3.8 Preview 1
+# Windows 0.4.0 and Linux 0.4.0 Preview 1
 
-The comparison uses the public [Windows 0.3.8 source](https://github.com/ihsanfd/RouteLeap/tree/v0.3.8). The target for this preview is Ubuntu Desktop 24.04 on x86-64. Tests run on a hosted Ubuntu VM. The operating systems use different networking, privilege, storage and update mechanisms.
+The comparison uses the public [Windows 0.4.0 source](https://github.com/ihsanfd/RouteLeap/tree/v0.4.0). The target for this preview is Ubuntu Desktop 24.04 on x86-64. Tests run on a hosted Ubuntu VM. The operating systems use different networking, privilege, storage and update mechanisms.
 
 | Windows user action | Linux implementation | Evidence and boundary |
 | --- | --- | --- |
@@ -26,7 +26,15 @@ The comparison uses the public [Windows 0.3.8 source](https://github.com/ihsanfd
 | Find, verify and install an update | Manual or opt-in 12-hour checks while running. Linux release channel, optional preview selection. GitHub provenance verification, dpkg install, startup check and rollback | Real attestation check without GitHub credentials and modified package rejection. Locally generated upgrade fixtures exercise successful and failed updates. The VM verifies the public 0.3.6 Preview 1 release and the candidate, then runs the older updater's real installation transaction and startup checks. |
 | Keep or remove data on uninstall | apt removal keeps preferences. Separate confirmed erase action for the local encrypted file, matching key and owned login entry | The VM removes a temporary encrypted file, XDG login entry and actual test keyring entry. Existing unrecognized settings are preserved. External profile files and provider accounts stay in place. |
 
-## Connection recovery and saved destinations in 0.3.8
+## Linux 0.4.0 implementation notes
+
+- Linux handles IPv6 routes and UDP flow ownership in kernel policy tables and bounded nftables sets. App exclusions reuse the last compiled addresses only while both local network snapshots and the peer match. Ownership checks request terse nft metadata. There is no Windows packet interception driver on Linux. These changes imply no measured speedup.
+- A loopback namespace checks the installed local doctor against working and unavailable UDP/TCP resolvers. A separate DNS fixture holds 24 partial TCP clients open during regular traffic. Completed frames and UDP queries still have bounded concurrency. Comparisons with external sites require consent per panel session. No automatic recovery based on a single failed site.
+- The desktop waits at sign-in only for the native Discord package, a matching saved profile and a nonconflicting route. Application and site rules are checked separately. Unit tests simulate the launch. They do not validate real Discord login or calls.
+- Offline maintenance uses a package-local archive of program files and an independent root-owned repair utility. Disconnect and exit first. Full removal uses apt. Tests exercise corrupt files, an altered archive, symlink refusal and repeated repair on a disposable Ubuntu runner.
+- Profile drop requires a local file and confirmation. First-use registration remains opt-in. Keyboard search and selected-row results retain separate actions for grouped sites.
+
+## Connection recovery and saved destinations
 
 - The desktop saves an encrypted profile fingerprint and connection intent. It resumes only for the opted-in login user. A test uses a temporary encrypted settings file and controlled authorization pipes to exercise shutdown, next login, changed profile, delayed results and manual cancellation. The VM does not simulate a complete graphical reboot with interactive credentials.
 - The installed helper test delays peer DNS, restores it, removes the peer route twice and checks actual TCP and UDP replies through WireGuard and the original interface. A separate virtual-clock test covers a day without a route. Only an authorized session can retry. A dead helper, missing permissions or changed ownership can require intervention.

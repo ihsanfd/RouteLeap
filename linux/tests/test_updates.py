@@ -19,8 +19,8 @@ def check(*rows):
 
 class ReleaseTest(unittest.TestCase):
     def test_preview_upgrade_and_current_install(self):
-        old = 'linux-v0.3.6-preview.1'
-        rows = [release('v0.3.8'), release(old), release(updates.CURRENT)]
+        old = 'linux-v0.3.8-preview.1'
+        rows = [release('v0.4.0'), release(old), release(updates.CURRENT)]
         self.assertIsNone(check(*rows))
         candidate = updates.CURRENT
         with patch.object(updates, 'CURRENT', old):

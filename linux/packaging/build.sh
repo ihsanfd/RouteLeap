@@ -38,6 +38,32 @@ PYTHON
 read -r version package <<EOF
 $metadata
 EOF
+# Build an independent, deterministic offline copy of just our runtime.
+# Never package user settings, credentials or a previous installation.
+# ZIP uses fixed timestamps, names and ordering even without SOURCE_DATE_EPOCH.
+/usr/bin/python3 -IBS - "$dest" "$version" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+import zipfile
+
+root, version = Path(sys.argv[1]), sys.argv[2]
+runtime = root / 'usr/lib/routeleap'
+archive = root / 'usr/share/routeleap/runtime.zip'
+archive.parent.mkdir(parents=True)
+with zipfile.ZipFile(archive, 'x') as z:
+    for path in [root / 'usr/bin/routeleap', *sorted(runtime.rglob('*'))]:
+        if path.is_file():
+            entry = zipfile.ZipInfo(path.relative_to(root).as_posix())
+            z.writestr(entry, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+script = Path('packaging/routeleap-repair').read_text()
+script = script.replace('@DEB_VERSION@', version).replace('@ARCHIVE_SHA256@', digest)
+target = root / 'usr/sbin/routeleap-repair'
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text(script)
+target.chmod(0o755)
+PYTHON
 cat >"$dest/DEBIAN/control" <<EOF
 Package: routeleap
 Version: $version

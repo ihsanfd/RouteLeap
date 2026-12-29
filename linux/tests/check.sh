@@ -10,6 +10,9 @@ export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 sh packaging/build.sh
 sudo apt-get install --no-install-recommends -y ./dist/*.deb
 routeleap --version
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  sudo bash tests/repair40.sh
+fi
 test "$(id -u)" != 0
 test "$(echo 'tunnel 1.1.1.1 1.1.1.1=manual' | /usr/lib/routeleap/policy)" = tunnel
 desktop-file-validate /usr/share/applications/routeleap.desktop
@@ -53,6 +56,7 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     echo "::warning::At least one public service could not be confirmed from this runner"
   }
 fi
+sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/diagnostics_integration.py
 sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/dns_integration.py
 sudo unshare --net --mount --propagation private /usr/bin/python3 -IB tests/evidence_integration.py
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
