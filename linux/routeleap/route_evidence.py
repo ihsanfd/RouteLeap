@@ -65,9 +65,12 @@ def _apply(lines):
     run(NFT, "-f", "-", data=("\n".join(lines) + "\n").encode("ascii"))
 
 
-def _read(table, handle):
+def _read(table, handle, *, identity_only=False):
     family, name = table.split()
-    rows = json.loads(run(NFT, "-j", "-a", "list", "table", family, name))["nftables"]
+    # No need to transfer or decode thousands of live tuples for an
+    # ownership check. Actual status reads still request all elements.
+    flags = ("-t",) if identity_only else ()
+    rows = json.loads(run(NFT, "-j", "-a", *flags, "list", "table", family, name))["nftables"]
     if [(r["table"]["name"], r["table"]["handle"]) for r in rows if "table" in r] != [(name, handle)]:
         raise ValueError("Observation table changed")
     out = {k: set() for k in KINDS}
@@ -105,7 +108,7 @@ class Evidence:
         else:
             # No writes to a replacement table. Refresh all observation sets in
             # the same transaction so an IP can never inherit another label.
-            _read(self.table, self.handle)
+            _read(self.table, self.handle, identity_only=True)
             for v in (4, 6):
                 for kind in ("watch", "sent", *KINDS):
                     lines.append(f"flush set {self.table} {kind}{v}")

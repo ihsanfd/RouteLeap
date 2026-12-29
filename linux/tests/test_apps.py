@@ -54,6 +54,19 @@ class TestApps(unittest.TestCase):
         self.assertEqual(apps._nft.call_count, 4)
         self.assertEqual(apps._nft.call_args, call("delete table ip rla_1000\n"))
 
+    def test_repeat_ipv6_exclusions_reuse_compilation_until_network_change(self):
+        with patch.object(apps, "_local_networks6", return_value={"2606:1234::/64"}) as prefixes:
+            dual = apps.AppRoutes(1000, "1.1.1.1", "10.99.0.1", 52123, "fd12:3456::1")
+            dual.start({"2001:4860:4860::8888", "8.8.8.8"})
+            with patch.object(apps.ipaddress, "collapse_addresses", wraps=apps.ipaddress.collapse_addresses) as collapse:
+                dual.exclude(["8.8.8.8", "2001:4860:4860::8888", "8.8.8.8"])
+                collapse.assert_not_called()
+                prefixes.return_value = {"2606:4321::/64"}
+                dual.exclude({"8.8.8.8", "2001:4860:4860::8888"})
+                self.assertEqual(collapse.call_count, 2)
+                self.assertIn("2606:4321::/64", apps._nft.call_args.args[0])
+                self.assertNotIn("2606:1234::/64", apps._nft.call_args.args[0])
+
     def test_dual_stack_exceptions_and_protocol_scope(self):
         with patch.object(apps, "_local_networks6", return_value={"2606:1234::/64"}):
             dual = apps.AppRoutes(1000, "1.1.1.1", "10.99.0.1", 52123, "fd12:3456::1")

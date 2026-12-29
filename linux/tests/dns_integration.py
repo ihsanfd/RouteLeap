@@ -94,6 +94,42 @@ except (dns.exception.Timeout, OSError):
         cwd="/", user=uid, group=uid, extra_groups=(), text=True, timeout=5).strip()
 
 
+def parallel_clients(seen):
+    """Exercise both transports for the selected user behind real stub rules."""
+    code = """
+from contextlib import ExitStack
+import socket, select, time
+import dns.query, dns.message, dns.rcode
+with ExitStack() as stack:
+    partial = []
+    stubs = ("127.0.0.53", "127.0.0.54")
+    for i in range(24):
+        sock = stack.enter_context(socket.create_connection((stubs[i%2], 53), timeout=2))
+        # Split both length prefixes and bodies, never submit a complete message.
+        sock.sendall(bytes([0]) if i % 2 else bytes([0, 96, 0, 1]))
+        partial.append(sock)
+    time.sleep(.1)
+    for i, stub in enumerate(stubs):
+        for query in (dns.query.udp, dns.query.tcp):
+            response = query(dns.message.make_query("parallel.routeleap.net", "A"),
+                             stub, timeout=1.5)
+            if response.answer[0][0].address != "93.184.216." + str(34+i):
+                raise AssertionError("independent DNS answer lost")
+            blocked = query(dns.message.make_query("hotjar.com", "A"), stub, timeout=1.5)
+            if blocked.rcode() != dns.rcode.NXDOMAIN:
+                raise AssertionError("filter inactive during concurrent queries")
+    if select.select(partial, [], [], 0)[0]:
+        raise AssertionError("the slow peers must still be open at the end of the check")
+"""
+    count = len(seen)
+    subprocess.run([sys.executable, "-IB", "-c", code], check=True, timeout=8, user=USER,
+                   group=USER, extra_groups=(), cwd="/")
+    require(seen[count:] == [("parallel.routeleap.net", stub, tcp)
+                            for stub in STUBS for tcp in (False, True)],
+            "unexpected query from an incomplete or filtered request")
+    print("PASS: 24 incomplete local TCP sessions with concurrent UDP/TCP DNS, both stubs and filters")
+
+
 def expiry():
     # Keep the very same UDP source port before/after a hard kill. A NAT
     # conntrack entry for this tuple must not strand a long-lived client.
@@ -165,6 +201,7 @@ def main():
             require(ask("hotjar.com", uid=65533) == "93.184.216.34", "other UID affected")
             require(ask("hotjar.com", port=p.port) == "unreachable", "UDP high port exposed")
             require(ask("hotjar.com", uid=65533, tcp=True, port=p.port) == "unreachable", "TCP high port exposed")
+            parallel_clients(seen)
             p.update(False, False, "")
             require(ask("hotjar.com") == "93.184.216.34", "live policy update failed")
             site, control = "chosen.routeleap.net", "untouched.routeleap.net"

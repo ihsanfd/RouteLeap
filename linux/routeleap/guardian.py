@@ -194,6 +194,22 @@ class Session:
         self.tables[kind] = name, handle
         return handle
 
+    def verify_removed(self):
+        # The ACK from a delete is not a snapshot. Check only identities that
+        # were part of this session and never mutate anything on readback.
+        _lock(self.lock)
+        for tool, records in ((ip6, self.rows6), (ip, self.rows)):
+            if records:
+                now = _rules(tool)
+                if any(saved in now.get(int(args[1]), ()) for args, saved in records.items()):
+                    raise NetworkError('RouteLeap policy still visible.')
+        for family in {self._family(k) for k in self.tables}:
+            rows = json.loads(run(NFT, '-j', 'list', 'tables', family))['nftables']
+            names = {row['table']['name'] for row in rows if 'table' in row
+                     and row['table']['family'] == family}
+            if any(name in names for kind, (name, _) in self.tables.items() if self._family(kind) == family):
+                raise NetworkError('RouteLeap table name still in use.')
+
     def cleanup(self, *, manual=False):
         self.identify()
         failed = False
@@ -233,9 +249,19 @@ class Session:
                     if manual:
                         raise
                     failed = True
+        try:
+            self.verify_removed()
+        except Exception:
+            # Manual repair can be retried while the link still proves ownership.
+            if manual:
+                raise
+            failed = True
         self.identify()
         # Only link-bound routes disappear. Never flush a policy table.
         ip('link', 'del', 'dev', IFACE)
+        links = json.loads(ip('-j', 'link', 'show'))
+        if any(r.get('ifname') == IFACE or r.get('ifindex') == self.index for r in links):
+            raise NetworkError('Could not verify RouteLeap link removal.')
         if failed:
             raise NetworkError('A session object changed or could not be removed.')
 

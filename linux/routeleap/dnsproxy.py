@@ -35,7 +35,11 @@ from . import resolver
 
 _STUBS = ("127.0.0.53", "127.0.0.54")
 _LEASE = 9
-_WORKERS = 16
+_WORKERS = 16  # UDP retains its full budget, even with a busy TCP listener.
+_TCP_WORKERS = 8
+_TCP_CLIENTS = 64
+_FRAME_LIMIT = 8
+_FRAME_TIMEOUT = 3
 _MAX_OBS = 256
 _SAVED_WAIT = 2.5
 
@@ -216,6 +220,37 @@ def _upstream(stub, data, tcp):
         return sock.recv(65535)
 
 
+class _Stream:
+    """A bounded length-prefixed DNS stream owned by the selector thread."""
+    def __init__(self, epoch, now):
+        self.epoch = epoch
+        self.left = _FRAME_LIMIT
+        self.deadline = now + _FRAME_TIMEOUT
+        self.frame = bytearray()
+        self.size = 2
+        self.task = self.reply = None
+
+    def receive(self, sock):
+        # Read exactly one frame. Pipelined bytes remain in the kernel until
+        # this answer is sent, preserving order without a per-client queue.
+        chunk = sock.recv(self.size - len(self.frame))
+        if not chunk:
+            raise EOFError()
+        self.frame.extend(chunk)
+        if len(self.frame) < self.size:
+            return None
+        if self.size == 2:
+            length = int.from_bytes(self.frame, "big")
+            if length < 12:
+                raise ValueError("Short DNS message")
+            self.size += length
+            return None
+        data = bytes(self.frame[2:])
+        self.frame.clear()
+        self.size = 2
+        return data
+
+
 class DNSProxy:
     def __init__(self, uid, ads=False, trackers=False, custom=""):
         if type(uid) is not int or not 0 < uid < 4294967295:
@@ -234,6 +269,9 @@ class DNSProxy:
         self._epoch = 0
         self._blocked = self._seen = 0
         self._slots = threading.BoundedSemaphore(_WORKERS)
+        self._tcp_slots = threading.BoundedSemaphore(_TCP_WORKERS)
+        self._clients = {}
+        self._wake_read = self._wake_write = None
         self._sockets = []
         self._thread = self._pool = self._selector = None
         self._installed = False
@@ -300,7 +338,7 @@ class DNSProxy:
     def _active(self):
         return not self._stop.is_set() and time.monotonic() < self._expires
 
-    def _resolve(self, stub, data, tcp):
+    def _resolve(self, stub, data, tcp, expected_epoch=None):
         request = dns.message.from_wire(data)
         if request.flags & dns.flags.QR or request.opcode() != dns.opcode.QUERY or len(request.question) != 1:
             return None
@@ -309,6 +347,8 @@ class DNSProxy:
         with self._lock:
             policy = self.filters
             epoch = self._epoch
+            if self._stop.is_set() or expected_epoch is not None and expected_epoch != epoch:
+                return None
             self._seen += 1
             blocked = question.rdclass == dns.rdataclass.IN and policy.blocked(name)
             if blocked:
@@ -367,35 +407,118 @@ class DNSProxy:
         except (OSError, EOFError, ValueError, dns.exception.DNSException):
             return _answer(request, dns.rcode.SERVFAIL)
 
-    def _serve(self, sock, peer, data):
-        tcp = data is None
+    def _udp(self, sock, peer, data, epoch):
         try:
-            if not peer[0].startswith("127.") or not self._active():
-                return
-            stub = sock.getsockname()[0]
-            for _ in range(8 if tcp else 1):
-                if not self._active():
-                    break
-                if tcp:
-                    data = _frame(sock)
-                    if not self._active():
-                        break
-                raw = self._resolve(stub, data, tcp)
-                if raw is None or not self._active():
-                    break
-                if tcp:
-                    _send(sock, raw)
-                else:
+            if peer[0].startswith("127.") and self._active():
+                raw = self._resolve(sock.getsockname()[0], data, False, epoch)
+                if raw is not None and epoch == self._epoch and self._active():
                     sock.sendto(raw, peer)
         except (OSError, EOFError, ValueError, dns.exception.DNSException):
             pass
         finally:
-            if tcp:
-                sock.close()
             self._slots.release()
+
+    def _drop(self, sock):
+        client = self._clients.pop(sock, None)
+        if client is None:
+            return
+        if client.task is not None:
+            client.task.cancel()
+        try:
+            self._selector.unregister(sock)
+        except KeyError:
+            pass  # Not registered while waiting for an upstream response.
+        sock.close()
+
+    def _accept(self, listener):
+        sock, peer = listener.accept()
+        if not peer[0].startswith("127.") or len(self._clients) >= _TCP_CLIENTS:
+            sock.close()
+            return
+        sock.setblocking(False)
+        client = _Stream(self._epoch, time.monotonic())
+        self._clients[sock] = client
+        try:
+            self._selector.register(sock, selectors.EVENT_READ, client)
+        except OSError:
+            self._drop(sock)
+
+    def _complete(self, task):
+        self._tcp_slots.release()
+        # Only the selector owns the client and its descriptor. A coalesced
+        # wakeup lets it process completed replies without a polling delay.
+        with self._lock:
+            if self._wake_write is not None:
+                try:
+                    os.write(self._wake_write, b"x")
+                except BlockingIOError:
+                    pass
+
+    def _stream(self, sock, client):
+        if self._clients.get(sock) is not client:
+            return
+        now = time.monotonic()
+        if client.epoch != self._epoch or now >= client.deadline or not self._active():
+            self._drop(sock)
+            return
+        try:
+            if client.reply is not None:
+                sent = sock.send(client.reply)
+                if not sent:
+                    raise EOFError()
+                client.reply = client.reply[sent:]
+                if not client.reply:
+                    client.left -= 1
+                    if not client.left:
+                        self._drop(sock)
+                        return
+                    client.reply = None
+                    client.deadline = now + _FRAME_TIMEOUT
+                    self._selector.modify(sock, selectors.EVENT_READ, client)
+                return
+            data = client.receive(sock)
+            if data is None:
+                return
+            stub = sock.getsockname()[0]
+            if not self._tcp_slots.acquire(False):
+                self._drop(sock)
+                return
+            try:
+                self._selector.unregister(sock)
+                client.deadline = now + 15
+                client.task = self._pool.submit(self._resolve, stub, data, True, client.epoch)
+            except Exception:
+                self._tcp_slots.release()
+                raise
+            client.task.add_done_callback(self._complete)
+        except BlockingIOError:
+            pass
+        except (OSError, EOFError, ValueError):
+            self._drop(sock)
+
+    def _sweep(self, now):
+        for sock, client in list(self._clients.items()):
+            if client.epoch != self._epoch or now >= client.deadline:
+                self._drop(sock)
+                continue
+            if client.task is None or not client.task.done():
+                continue
+            try:
+                raw = client.task.result()
+                if not raw or len(raw) > 65535:
+                    self._drop(sock)
+                    continue
+                client.task = None
+                client.reply = memoryview(len(raw).to_bytes(2, "big") + raw)
+                client.deadline = now + 1
+                self._selector.register(sock, selectors.EVENT_WRITE, client)
+            except Exception:
+                # A malformed response or failed lookup only closes its owner.
+                self._drop(sock)
 
     def _run(self):
         try:
+            sweep = 0
             while not self._stop.is_set():
                 now = time.monotonic()
                 if now >= self._expires:
@@ -403,22 +526,29 @@ class DNSProxy:
                 if now + 6 >= self._expires:
                     _nft(self._renew)
                     self._expires = now + _LEASE
+                if now >= sweep:
+                    self._sweep(now)
+                    sweep = now + .25
                 for key, _ in self._selector.select(0.25):
                     sock = key.fileobj
                     try:
-                        if sock.type == socket.SOCK_STREAM:
-                            sock, peer = sock.accept()
-                            data = None
+                        if sock == self._wake_read:
+                            os.read(sock, 4096)
+                            self._sweep(time.monotonic())
+                        elif key.data is not None:
+                            self._stream(sock, key.data)
+                        elif sock.type == socket.SOCK_STREAM:
+                            self._accept(sock)
                         else:
                             data, peer = sock.recvfrom(65535)
-                    except BlockingIOError:
+                            if self._slots.acquire(False):
+                                self._pool.submit(self._udp, sock, peer, data, self._epoch)
+                    except (BlockingIOError, ConnectionAbortedError):
                         continue
-                    if self._slots.acquire(False):
-                        self._pool.submit(self._serve, sock, peer, data)
-                    elif data is None:
-                        sock.close()
         finally:
             self._stop.set()
+            for sock in list(self._clients):
+                self._drop(sock)
 
     def start(self):
         if os.geteuid() != 0 or self._selector is not None or self._stop.is_set():
@@ -426,6 +556,8 @@ class DNSProxy:
         stubs = _stubs(self.uid)
         self._selector = selectors.DefaultSelector()
         try:
+            self._wake_read, self._wake_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            self._selector.register(self._wake_read, selectors.EVENT_READ)
             self.port = 0
             for address in stubs:
                 for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
@@ -437,9 +569,9 @@ class DNSProxy:
                         raise RuntimeError("No private DNS port available.")
                     sock.setblocking(False)
                     if kind == socket.SOCK_STREAM:
-                        sock.listen(_WORKERS)
+                        sock.listen(_TCP_CLIENTS)
                     self._selector.register(sock, selectors.EVENT_READ)
-            self._pool = ThreadPoolExecutor(max_workers=_WORKERS)
+            self._pool = ThreadPoolExecutor(max_workers=_WORKERS + _TCP_WORKERS)
             self._renew = (f"flush set {self.table} online\n"
                            f"add element {self.table} online {{ {', '.join(stubs)} }}\n")
             self._expires = time.monotonic() + _LEASE
@@ -468,4 +600,8 @@ class DNSProxy:
             if self._pool:
                 self._pool.shutdown(wait=False)
             with self._lock:
+                if self._wake_write is not None:
+                    os.close(self._wake_write)
+                    os.close(self._wake_read)
+                    self._wake_read = self._wake_write = None
                 self._pending.clear()

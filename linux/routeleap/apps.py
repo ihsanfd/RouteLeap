@@ -207,6 +207,7 @@ class AppRoutes:
         self.table = f"{'inet' if self.address6 else 'ip'} rla_{uid}"
         self._active = False
         self._bypass = None
+        self._compiled = None
         self._observation = None
         self._meter_installed = False
         self._report = None
@@ -218,10 +219,18 @@ class AppRoutes:
 
     def _elements(self, ips):
         # Collapse overlaps before sending nft a disjoint interval set.
-        ips = [ipaddress.ip_address(value) for value in ips]
+        # Kernel routes may change without a preference change. Re-read both
+        # local prefix sets before reusing this session's compiled nft inputs.
+        addresses = frozenset(ips)
+        local4 = frozenset(_local_networks())
+        local6 = frozenset(_local_networks6()) if self.address6 else frozenset()
+        key = addresses, local4, local6, self.endpoint, self.address, self.address6
+        if self._compiled is not None and key == self._compiled[0]:
+            return self._compiled[1].copy()
+        ips = [ipaddress.ip_address(value) for value in addresses]
         if any(getattr(a, "scope_id", None) for a in ips):
             raise ValueError("Scoped exceptions must not be routed")
-        nets = [ipaddress.IPv4Network(value) for value in (*_SPECIAL, *_local_networks())]
+        nets = [ipaddress.IPv4Network(value) for value in (*_SPECIAL, *local4)]
         nets.extend(ipaddress.IPv4Network((ipaddress.IPv4Address(ip), 32))
                     for ip in [self.endpoint, self.address] + [a for a in ips if a.version == 4])
         elements = {"bypass": ", ".join(map(str, ipaddress.collapse_addresses(nets)))}
@@ -230,9 +239,10 @@ class AppRoutes:
             # documentation ranges, the peer's local address and exceptions out.
             nets6 = [ipaddress.IPv6Network(value) for value in (
                 "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20",
-                self.address6, *_local_networks6())]
+                self.address6, *local6)]
             nets6.extend(ipaddress.IPv6Network((a, 128)) for a in ips if a.version == 6)
             elements["bypass6"] = ", ".join(map(str, ipaddress.collapse_addresses(nets6)))
+        self._compiled = key, elements.copy()
         return elements
 
     def start(self, exclusions=()):
@@ -477,6 +487,7 @@ add rule {self.table} rewrite_source meta mark {_MARK} oifname "rlwg0" ip saddr 
             _nft(f"delete table {self.table}\n")
             self._active = False
             self._bypass = None
+            self._compiled = None
             self._observation = None
             self._meter_installed = False
             self._report = None

@@ -103,3 +103,12 @@ class RouteEvidenceTest(unittest.TestCase):
         self.assertEqual(e._unique(self.engine), {ip6: "one"})
         self.engine.extra[0][0]["expires"] = e.lease_time() - 1
         self.assertEqual(e._unique(self.engine), {})
+
+    def test_terse_read_before_refresh_still_checks_ownership(self):
+        with patch.object(e, 'run', return_value=json.dumps(
+                {"nftables": [{"table": {"name": TABLE.split()[1], "handle": 999}}]})) as read, \
+                patch.object(e, '_apply') as update:
+            self.obs.invalidate()
+            self.assertIn('-t', read.call_args.args)
+            self.assertTrue(self.obs.disabled)
+            update.assert_not_called()

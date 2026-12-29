@@ -38,6 +38,10 @@ class GuardianTests(unittest.TestCase):
                 return json.dumps([self.link])
             if args == ('-N', '-j', 'rule', 'show'):
                 return json.dumps(self.rows)
+            if args == ('-j', 'link', 'show'):
+                return json.dumps([] if ('link', 'del', 'dev', 'rlwg0') in self.deletes else [self.link])
+            if args[:2] == ('rule', 'del'):
+                self.rows[:] = [r for r in self.rows if r['priority'] != int(args[3])]
             self.deletes.append(args)
 
         def nft(*args):
@@ -47,6 +51,8 @@ class GuardianTests(unittest.TestCase):
             if args[:6] == (g.NFT, '-j', '-a', 'list', 'table', 'ip'):
                 return json.dumps(dict(nftables=[dict(table=dict(
                     name=args[6], family='ip', handle=self.tables[args[6]]))]))
+            if args[1:3] == ('delete', 'table'):
+                self.tables = {name: h for name, h in self.tables.items() if h != int(args[-1])}
             self.deletes.append(args)
 
         for name, side in (('_lock', lambda fd: None), ('ip', ip), ('run', nft)):
@@ -68,6 +74,29 @@ class GuardianTests(unittest.TestCase):
             ('rule', 'del', 'priority', '16572', 'fwmark', '0x524c01', 'lookup', '48932'),
             ('rule', 'del', 'priority', '16571', 'fwmark', '0x524c02', 'lookup', 'main'),
             ('link', 'del', 'dev', 'rlwg0')])
+
+    def test_successful_ack_without_removal_is_incomplete(self):
+        session = g.Session(8, *ARM)
+        session.track('dns', DNS)
+        perform = g.run.side_effect
+        def acknowledge(*args):
+            if args[1] != 'delete':
+                return perform(*args)
+        with patch.object(g, 'run', side_effect=acknowledge), self.assertRaises(g.NetworkError):
+            session.cleanup(manual=True)
+        self.assertNotIn(('link', 'del', 'dev', 'rlwg0'), self.deletes)
+        self.assertIn(DNS[3:], self.tables)
+
+    def test_link_replacement_on_readback_is_reported_once(self):
+        session = g.Session(8, *ARM)
+        perform = g.ip.side_effect
+        def reload(*args):
+            if args == ('-j', 'link', 'show'):
+                return json.dumps([dict(ifname='rlwg0', ifindex=88)])
+            return perform(*args)
+        with patch.object(g, 'ip', side_effect=reload), self.assertRaises(g.NetworkError):
+            session.cleanup()
+        self.assertEqual(self.deletes.count(('link', 'del', 'dev', 'rlwg0')), 1)
 
     def test_changed_link_or_lock_protects_replacements(self):
         session = g.Session(8, *ARM)

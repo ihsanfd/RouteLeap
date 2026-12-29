@@ -97,7 +97,18 @@ class IPv6Tests(unittest.TestCase):
                 g.Session.restore(fd, uid, receipt)
             self.assertFalse(any("del" in c.args for tool in (ip4, ip6) for c in tool.call_args_list))
             ip6.return_value = json.dumps(v6)
-            g.Session.restore(fd, uid, receipt).cleanup(manual=True)
+            restored = g.Session.restore(fd, uid, receipt)
+            # Emulate the kernel making successful deletes visible to readback.
+            def route(rows):
+                def answer(*args):
+                    if args[:2] == ("rule", "del"):
+                        rows[:] = [row for row in rows if row["priority"] != int(args[3])]
+                    return json.dumps(rows)
+                return answer
+            ip4.side_effect = route(list(v4))
+            ip6.side_effect = route(list(v6))
+            nft.side_effect = lambda *args: json.dumps({"nftables": []} if "tables" in args else expected)
+            restored.cleanup(manual=True)
             nft.assert_any_call(g.NFT, "delete", "table", "inet", "handle", "8")
             for row in g.policy(uid, False):
                 ip4.assert_any_call("rule", "del", *row)
