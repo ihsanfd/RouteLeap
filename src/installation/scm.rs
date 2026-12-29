@@ -35,7 +35,8 @@ use windows_sys::{
             },
         },
         UI::WindowsAndMessaging::{
-            FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_COMMAND,
+            FindWindowExW, GetWindowThreadProcessId, PostMessageW, SendMessageTimeoutW,
+            SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_COMMAND,
         },
     },
     core::w,
@@ -139,13 +140,13 @@ fn wait_exit(handle: OwnedHandle) -> io::Result<()> {
     }
 }
 
-pub(in super::super) fn close_panel(dir: &Path, replacing: bool) -> io::Result<()> {
+pub(in super::super) fn close_panel(dir: &Path, replacing: bool) -> io::Result<bool> {
     let expected = dir.join("RouteLeap.exe");
     let mut window = null_mut();
     loop {
         window = unsafe { FindWindowExW(null_mut(), window, w!("RouteLeapDailyWindow"), null()) };
         if window.is_null() {
-            return Ok(());
+            return Ok(false);
         }
         let mut pid = 0;
         let thread = unsafe { GetWindowThreadProcessId(window, &mut pid) };
@@ -165,8 +166,20 @@ pub(in super::super) fn close_panel(dir: &Path, replacing: bool) -> io::Result<(
         }
         // WM_CLOSE minimizes. A replacement must drain like Quit but keep
         // the user's connection intent. Uninstall is an explicit stop.
-        check(unsafe { PostMessageW(window, WM_COMMAND, 108, replacing as isize) })?;
-        return wait_exit(panel).map_err(|error| {
+        let resume = if replacing {
+            // Capture the decision while the verified old instance still owns
+            // the connection. A cold repair has no such instance.
+            let mut reply = 0;
+            if unsafe { SendMessageTimeoutW(window, WM_COMMAND, 108, 1,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 3000, &mut reply) } == 0 {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            crate::first_launch::continue_panel(reply, crate::first_launch::download_id().is_some())
+        } else {
+            check(unsafe { PostMessageW(window, WM_COMMAND, 108, 0) })?;
+            false
+        };
+        return wait_exit(panel).map(|()| resume).map_err(|error| {
             if error.kind() == io::ErrorKind::TimedOut {
                 io::Error::new(io::ErrorKind::ResourceBusy, "RouteLeap zamanında kapanmadı / RouteLeap did not exit in time")
             } else {
@@ -495,9 +508,10 @@ impl Registration {
         Ok(())
     }
 
-    pub(super) fn pause_install(&mut self, dir: &Path, state: [u8; 6]) -> io::Result<()> {
-        close_panel(dir, true)?;
-        self.pause_service(Some(state))
+    pub(super) fn pause_install(&mut self, dir: &Path, state: [u8; 6]) -> io::Result<bool> {
+        let resume = close_panel(dir, true)?;
+        self.pause_service(Some(state))?;
+        Ok(resume)
     }
 
     pub(super) fn pause_removal(&mut self, dir: &Path) -> io::Result<()> {

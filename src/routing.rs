@@ -136,7 +136,60 @@ static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
         .unwrap_or_else(|e| State { error: Some(e.kind()), ..State::default() });
     RwLock::new(state)
 });
-static VIEW: RwLock<(Option<Instant>, Vec<Route>)> = RwLock::new((None, Vec::new()));
+// Coalesce edits until the split controller consumes them. A removed live
+// lease need not have a corresponding row in the encrypted store.
+#[derive(Default)]
+pub(crate) struct Retirements {
+    sites: BTreeSet<String>,
+    scopes: BTreeSet<String>,
+    pub apps: BTreeSet<Digest>,
+}
+
+impl Retirements {
+    fn allows(&self, state: &State, name: &str) -> bool {
+        if self.sites.contains(name) || is_direct(state, name, false) { return false; }
+        if state.learning && self.scopes.is_empty() { return true; }
+        state.sites.contains(name) || forced_in(state, name)
+            || (state.learning && !in_scope(&self.scopes, name))
+    }
+
+    pub(crate) fn allows_site(&self, name: &str) -> bool {
+        self.allows(&STATE.read().unwrap_or_else(|e| e.into_inner()), name)
+    }
+}
+
+#[derive(Default)]
+struct Live {
+    proof: Option<Instant>,
+    rows: Vec<Route>,
+    retired: Retirements,
+}
+
+impl Live {
+    fn contains(&self, key: &Key) -> bool {
+        self.rows.iter().any(|r| r.active && r.app == key.app && r.hash == key.hash && r.name == key.name)
+    }
+
+    fn retire(&mut self, key: Key, scoped: bool, state: &State) {
+        if key.app {
+            if let Some(hash) = key.hash {
+                self.retired.apps.insert(hash);
+                self.rows.retain(|r| r.hash != Some(hash));
+            }
+        } else {
+            if scoped { self.retired.scopes.insert(key.name.clone()); }
+            self.retired.sites.insert(key.name);
+            self.rows.retain(|r| r.app || self.retired.allows(state, &r.name));
+        }
+    }
+}
+
+static VIEW: LazyLock<RwLock<Live>> = LazyLock::new(Default::default);
+
+pub(crate) fn take_retirements() -> ((u64, u64), Retirements) {
+    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
+    (revisions(), std::mem::take(&mut view.retired))
+}
 
 // Last observed client path, independent of preferences and probe success.
 // No new browsing history: names are represented by process-local keyed tags.
@@ -171,7 +224,7 @@ pub(crate) fn observe_flow(epoch: (u64, u64), name: &str, status: &'static str) 
 pub fn view_id() -> u64 { VIEW_ID.load(Ordering::Acquire) }
 
 pub fn verified() -> bool {
-    VIEW.read().unwrap_or_else(|e| e.into_inner()).0
+    VIEW.read().unwrap_or_else(|e| e.into_inner()).proof
         .is_some_and(|t| t.elapsed() < Duration::from_secs(300))
 }
 
@@ -191,7 +244,7 @@ pub fn snapshot() -> Snapshot {
             routes.insert(app.key(id), app.route(id));
         }
     }
-    for route in &view.1 {
+    for route in &view.rows {
         let key = route.key();
         let mut row = route.clone();
         if let Some(saved) = routes.get(&key) {
@@ -203,7 +256,7 @@ pub fn snapshot() -> Snapshot {
     let routes: Vec<_> = routes.into_values().filter(|r| !is_direct(&state, &r.name, r.app)
         && !r.hash.is_some_and(|id| state.apps.get(&id).is_some_and(|a| a.kind == Kind::Direct))).collect();
     Snapshot {
-        verified: view.0.is_some_and(|t| t.elapsed() < Duration::from_secs(300)),
+        verified: view.proof.is_some_and(|t| t.elapsed() < Duration::from_secs(300)),
         routes,
     }
 }
@@ -218,14 +271,15 @@ pub(crate) fn publish(proof: Option<Instant>, routes: Vec<Route>) {
     if proof.is_none() && routes.is_empty() {
         FLOWS.write().unwrap_or_else(|e| e.into_inner()).rows.clear();
     }
-    *VIEW.write().unwrap_or_else(|e| e.into_inner()) = (proof, routes);
+    *VIEW.write().unwrap_or_else(|e| e.into_inner()) = Live { proof, rows: routes, ..Live::default() };
     VIEW_ID.fetch_add(1, Ordering::Release);
 }
 
 pub(crate) fn publish_current(generation: (u64, u64), proof: Option<Instant>, routes: Vec<Route>) {
     let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
     if generation == revisions() {
-        *view = (proof, routes);
+        view.proof = proof;
+        view.rows = routes;
         VIEW_ID.fetch_add(1, Ordering::Release);
     }
 }
@@ -454,24 +508,33 @@ fn check(state: &State) -> io::Result<()> {
 }
 
 fn mutate(preferences: bool, f: impl FnOnce(&mut State) -> io::Result<bool>) -> io::Result<()> {
-    transaction(preferences, false, f)
+    transaction(preferences, None, |state, _| f(state))
 }
 
-fn transaction(preferences: bool, invalidate: bool, f: impl FnOnce(&mut State) -> io::Result<bool>) -> io::Result<()> {
+fn transaction(preferences: bool, retire: Option<Key>,
+    f: impl FnOnce(&mut State, bool) -> io::Result<bool>) -> io::Result<()> {
     let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     check(&state)?;
+    let live = retire.as_ref().is_some_and(|key| VIEW.read().unwrap_or_else(|e| e.into_inner()).contains(key));
+    let scoped = retire.as_ref().is_some_and(|key| !key.app && state.scopes.contains(&key.name));
     let mut next = state.clone();
-    if !f(&mut next)? { return Ok(()); }
-    next.reindex();
-    let store = Locked::open()?;
-    save(&store, &next)?;
-    *state = next;
-    if invalidate {
-        RESET.fetch_add(1, Ordering::AcqRel);
-        VIEW.write().unwrap_or_else(|e| e.into_inner()).1.clear();
+    if f(&mut next, live)? {
+        next.reindex();
+        save(&Locked::open()?, &next)?;
+        *state = next;
+        DATA_ID.fetch_add(1, Ordering::Release);
+    } else if !live {
+        return Ok(());
     }
-    if preferences { REVISION.fetch_add(1, Ordering::Release); }
-    DATA_ID.fetch_add(1, Ordering::Release);
+    if let Some(key) = retire {
+        // Serialize the revision fence with publish_current, including the
+        // live-only case where no durable bytes needed replacement.
+        let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
+        view.retire(key, scoped, &state);
+        REVISION.fetch_add(1, Ordering::Release);
+    } else if preferences {
+        REVISION.fetch_add(1, Ordering::Release);
+    }
     VIEW_ID.fetch_add(1, Ordering::Release);
     Ok(())
 }
@@ -511,11 +574,24 @@ pub fn set_learning(enabled: bool) -> io::Result<()> {
     })
 }
 
+#[derive(Debug)]
+pub struct SiteExcluded;
+
+impl std::fmt::Display for SiteExcluded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Site is excluded from routing")
+    }
+}
+
+impl std::error::Error for SiteExcluded {}
+
 impl State {
     fn add_site(&mut self, name: &str) -> io::Result<bool> {
         let name = canonical(name, false)?;
         if name.parse::<std::net::IpAddr>().is_ok() { return Err(io::ErrorKind::InvalidInput.into()); }
-        if is_direct(self, &name, false) { return Err(io::ErrorKind::PermissionDenied.into()); }
+        if is_direct(self, &name, false) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, SiteExcluded));
+        }
         if self.sites.contains(&name) || !self.manual_sites.insert(name) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -570,15 +646,27 @@ pub fn covered(name: &str) -> bool {
     STATE.read().unwrap_or_else(|e| e.into_inner()).scopes.contains(&name)
 }
 
-fn forced_in(state: &State, name: &str) -> bool {
-    if is_direct(state, name, false) { return false; }
-    if state.manual_sites.contains(name) { return true; }
-    let mut part = name;
+fn in_scope(scopes: &BTreeSet<String>, mut name: &str) -> bool {
     loop {
-        if state.scopes.contains(part) { return true; }
-        let Some((_, rest)) = part.split_once('.') else { return false };
-        part = rest;
+        if scopes.contains(name) { return true; }
+        let Some((_, rest)) = name.split_once('.') else { return false };
+        name = rest;
     }
+}
+
+fn forced_in(state: &State, name: &str) -> bool {
+    !is_direct(state, name, false) && (state.manual_sites.contains(name) || in_scope(&state.scopes, name))
+}
+
+impl State {
+    fn inherited_only(&self, key: &Key) -> bool {
+        !key.app && key.hash.is_none() && !self.manual_sites.contains(&key.name)
+            && !self.sites.contains(&key.name) && forced_in(self, &key.name)
+    }
+}
+
+pub fn inherited_only(key: &Key) -> bool {
+    STATE.read().unwrap_or_else(|e| e.into_inner()).inherited_only(key)
 }
 
 pub fn forced(name: &str) -> bool {
@@ -639,7 +727,8 @@ pub fn reset(preview: ResetPreview) -> io::Result<u64> {
     DATA_ID.fetch_add(1, Ordering::Release);
     REVISION.fetch_add(1, Ordering::Release);
     let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
-    view.1.clear();
+    view.rows.clear();
+    view.retired = Retirements::default();
     VIEW_ID.fetch_add(1, Ordering::Release);
     Ok(epoch)
 }
@@ -681,7 +770,7 @@ pub(crate) fn saved(name: &str) -> bool {
     STATE.read().unwrap_or_else(|e| e.into_inner()).saved(name)
 }
 
-pub(crate) fn remember_verified(name: &str, reason: &'static str, reset_revision: u64) -> io::Result<()> {
+pub(crate) fn remember_verified(name: &str, reason: &'static str, generation: (u64, u64)) -> io::Result<()> {
     let app = false;
     let name = canonical(name, app)?;
     if name.parse::<std::net::IpAddr>().is_ok() || reason_code(reason).is_none() {
@@ -691,7 +780,7 @@ pub(crate) fn remember_verified(name: &str, reason: &'static str, reset_revision
     {
         let state = STATE.read().unwrap_or_else(|e| e.into_inner());
         check(&state)?;
-        if reset_revision != RESET.load(Ordering::Acquire) { return Ok(()); }
+        if generation != revisions() { return Ok(()); }
         if is_direct(&state, &name, app) { return Err(io::ErrorKind::PermissionDenied.into()); }
         if state.manual_sites.contains(&name) { return Ok(()); }
         if state.learned.get(&(app, name.clone())).is_some_and(|r|
@@ -700,7 +789,7 @@ pub(crate) fn remember_verified(name: &str, reason: &'static str, reset_revision
         }
     }
     mutate(false, |state| {
-        if reset_revision != RESET.load(Ordering::Acquire) || !state.learning || state.manual_sites.contains(&name) {
+        if generation != revisions() || !state.learning || state.manual_sites.contains(&name) {
             return Ok(false);
         }
         if is_direct(state, &name, app) { return Err(io::ErrorKind::PermissionDenied.into()); }

@@ -13,7 +13,7 @@ mod presentation;
 mod restore;
 mod status;
 mod tray;
-use crate::daily::{Engine, Failure, Snapshot, State};
+use crate::daily::{Engine, Failure, Resume, Snapshot, State};
 use launch::{Inbox, Request};
 use presentation::{Notice, can_retry, idle};
 use routeleap::tunnel::{enroll, filters, profiles};
@@ -121,6 +121,7 @@ const DISCORD_STARTUP: usize = 159;
 const DISCORD_CHECK: usize = 160;
 const DISCORD_NOTE: usize = 161;
 const DISCORD_PROGRESS: usize = 162;
+const SAVE_ONLY: usize = 163;
 const WIDTH: i32 = 600;
 const HEIGHT: i32 = 648;
 
@@ -173,6 +174,8 @@ struct App {
     stats_view: Cell<u64>,
     saved_count: Cell<usize>,
     active_count: Cell<usize>,
+    learning_caption: Cell<&'static str>,
+    routes_caption: Cell<(&'static str, usize)>,
     route_rows: RefCell<Vec<RouteRow>>,
     scale: Cell<i32>,
     history: RefCell<history::History>,
@@ -227,6 +230,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     } else {
                         app.emergency_pending.set(true);
                     }
+                    return 0;
+                }
+                WM_COMMAND if wp & 0xffff == TOGGLE && (*app).enrollment.borrow().is_some() => {
+                    // Finish may already be queued. Capture the choice before
+                    // returning to the timer; never reinterpret it as Connect.
+                    (*app).connect_after.set(false);
+                    PostMessageW(hwnd, EVENT, WM_COMMAND as usize, SAVE_ONLY as isize);
                     return 0;
                 }
                 WM_COMMAND if (wp & 0xffff) == ROUTE_DETAIL
@@ -320,6 +330,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         lp
                     },
                 );
+            }
+            if msg == WM_COMMAND && wp == QUIT && lp == 1 {
+                let wanted = (*app).engine.try_borrow().is_ok_and(|engine| engine.update_wanted());
+                return if wanted { crate::first_launch::WANTED } else { crate::first_launch::IDLE } as isize;
             }
             return if matches!(msg, WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW) { DefWindowProcW(hwnd, msg, wp, lp) } else { 0 };
         }
@@ -540,7 +554,7 @@ unsafe fn show_route_controls(hwnd: HWND, app: &App) {
         const CUE: u32 = 0x1501;
         SendMessageW(search, CUE, 1, wide(tr("Site veya uygulama ara", "Search sites or apps")).as_ptr() as isize);
         let hint = if exceptions { tr("Alan adı veya uygulama.exe", "Domain or application.exe") }
-            else { tr("Alan adı (ör. ornek.com)", "Domain (e.g. example.com)") };
+            else { tr("Yönlendirilecek alan adı", "Domain to route") };
         SendMessageW(GetDlgItem(hwnd, ROUTE_INPUT as _), CUE, 1, wide(hint).as_ptr() as isize);
         text(GetDlgItem(hwnd, ROUTE_ADD as _), if exceptions { tr("+ İstisna ekle", "+ Exclude") } else { tr("+ Site ekle", "+ Add site") });
         text(GetDlgItem(hwnd, ROUTE_REMOVE as _), tr("Kayıt işlemleri…", "Entry actions…"));
@@ -603,7 +617,14 @@ impl RouteRow {
 }
 
 fn search_text(value: &str) -> String {
-    value.trim().replace(['İ', 'ı'], "i").to_lowercase()
+    // Lowercasing an executable name can decompose İ into i + combining dot.
+    // Fold only search text; never rewrite a stored key or an application ID.
+    let mut result = String::with_capacity(value.len());
+    for ch in value.trim().chars().flat_map(char::to_lowercase) {
+        if ch == '\u{307}' && result.ends_with('i') { continue; }
+        result.push(if ch == 'ı' { 'i' } else { ch });
+    }
+    result
 }
 
 fn route_rows(exceptions: bool) -> io::Result<Vec<RouteRow>> {
@@ -872,6 +893,30 @@ unsafe fn error(hwnd: HWND, e: io::Error) {
 unsafe fn slot(app: &App) -> u8 {
     unsafe { (SendMessageW(app.slots, CB_GETCURSEL, 0, 0).max(0) + 1) as u8 }
 }
+
+unsafe fn render_route_buttons(hwnd: HWND, app: &App, learning: bool, saved: usize) {
+    unsafe {
+        let button = GetDlgItem(hwnd, LEARNING as _);
+        // An auto-checkbox can toggle before the preference write fails.
+        let checked = if learning { BST_CHECKED } else { BST_UNCHECKED };
+        if SendMessageW(button, BM_GETCHECK, 0, 0) != checked as isize {
+            SendMessageW(button, BM_SETCHECK, checked as usize, 0);
+        }
+        let caption = if learning {
+            tr("Akıllı öğrenme: Açık", "Smart learning: On")
+        } else {
+            tr("Akıllı öğrenme: Kapalı", "Smart learning: Off")
+        };
+        if app.learning_caption.replace(caption) != caption {
+            text(button, caption);
+        }
+        let routes = tr("Yollar", "Routes");
+        if app.routes_caption.replace((routes, saved)) != (routes, saved) {
+            text(GetDlgItem(hwnd, LEARNING_SUMMARY as _), &format!("{routes} · {saved}"));
+        }
+    }
+}
+
 unsafe fn refresh(hwnd: HWND, app: &App) {
     unsafe {
         if app.enrollment.borrow().is_some() {
@@ -910,10 +955,7 @@ unsafe fn refresh(hwnd: HWND, app: &App) {
             && (doctor_changed || previous.is_none_or(|s| s.session.health != snapshot.session.health)) {
             render_doctor(hwnd, app);
         }
-        let learning = routeleap::routing::learning();
-        SendMessageW(GetDlgItem(hwnd, LEARNING as _), BM_SETCHECK, if learning { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
-        text(GetDlgItem(hwnd, LEARNING as _), if learning { tr("Akıllı öğrenme: Açık", "Smart learning: On") } else { tr("Akıllı öğrenme: Kapalı", "Smart learning: Off") });
-        text(GetDlgItem(hwnd, LEARNING_SUMMARY as _), &format!("{} · {}", tr("Yollar", "Routes"), app.saved_count.get()));
+        render_route_buttons(hwnd, app, routeleap::routing::learning(), app.saved_count.get());
         let changed = previous.is_none_or(|s| s.state != snapshot.state || s.error != snapshot.error
             || s.failure != snapshot.failure || s.wanted != snapshot.wanted
             || s.manually_stopped != snapshot.manually_stopped || s.retry_secs != snapshot.retry_secs
@@ -1033,7 +1075,7 @@ unsafe fn refresh_preferences(hwnd: HWND, app: &App) {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CheckProblem { Offline, Cooldown, Gone, AppPath, Start, Interrupted, Unexpected }
+enum CheckProblem { Offline, Cooldown, Gone, AppPath, Start, Interrupted, Unavailable, Unexpected }
 
 impl CheckProblem {
     fn from_error(kind: io::ErrorKind) -> Self {
@@ -1041,6 +1083,7 @@ impl CheckProblem {
             io::ErrorKind::NotConnected => Self::Offline,
             io::ErrorKind::WouldBlock => Self::Cooldown,
             io::ErrorKind::InvalidInput => Self::Gone,
+            io::ErrorKind::NotFound => Self::Unavailable,
             io::ErrorKind::Interrupted => Self::Interrupted,
             _ => Self::Unexpected,
         }
@@ -1060,6 +1103,8 @@ impl CheckProblem {
                 "The diagnostic task could not start. Close unused apps and retry."),
             Self::Interrupted => tr("Denetim kesildi veya ağ değişti. Güncel bağlantıda yeniden deneyin.",
                 "The check was interrupted or the network changed. Retry on the current connection."),
+            Self::Unavailable => tr("Ağ testi ölçüm üretmedi. Başka bir test sürüyor veya uygun kontrol hedefi yok. İstisnaları kontrol edip yeniden deneyin.",
+                "No network measurement. Another test is running or no control is eligible. Check exclusions and retry."),
             Self::Unexpected => tr("Denetim tamamlanamadı; kesin neden bilinmiyor. Yeniden deneyin veya oturum raporunu inceleyin.",
                 "The check could not finish; the exact cause is unknown. Retry or review the session report."),
         }
@@ -1504,6 +1549,7 @@ unsafe fn import(hwnd: HWND, app: &App, path: PathBuf, requested_connect: bool) 
 unsafe fn connect(hwnd: HWND, app: &App) {
     if app.restoring.get() { return; }
     unsafe {
+        app.discord.cancel();
         let result = app.engine.borrow_mut().start();
         if let Err(e) = result {
             error(hwnd, e);
@@ -1735,7 +1781,7 @@ unsafe fn tray_menu(hwnd: HWND, app: &App) -> usize {
         let enrolling = app.enrollment.borrow().is_some();
         let snapshot = app.engine.borrow_mut().snapshot();
         let active = !idle(snapshot.state);
-        let action = if active { STOP } else { TOGGLE };
+        let action = if enrolling { SAVE_ONLY } else if active { STOP } else { TOGGLE };
         let title = if enrolling { tr("Profil oluşturuluyor…", "Creating profile…").to_owned() } else { presentation::title(snapshot) };
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&title).as_ptr());
         AppendMenuW(
@@ -1745,19 +1791,19 @@ unsafe fn tray_menu(hwnd: HWND, app: &App) -> usize {
             wide(if enrolling {
                 tr("Bağlanmadan kaydet", "Save without connecting")
             } else {
-                presentation::action(snapshot.state, app.active.get().is_some(), app.filled.get().contains(&true))
+                presentation::action(snapshot, app.active.get().is_some(), app.filled.get().contains(&true))
             })
             .as_ptr(),
         );
         if enrolling {
             if !app.connect_after.get() {
-                EnableMenuItem(menu, TOGGLE as u32, MF_BYCOMMAND | MF_GRAYED);
+                EnableMenuItem(menu, SAVE_ONLY as u32, MF_BYCOMMAND | MF_GRAYED);
             }
         } else if active {
             if can_retry(snapshot) {
                 AppendMenuW(menu, MF_STRING, TRY_NOW, wide(tr("Şimdi dene", "Try now")).as_ptr());
             }
-            if snapshot.state == State::Stopping {
+            if snapshot.state == State::Stopping && !snapshot.wanted {
                 EnableMenuItem(menu, STOP as u32, MF_BYCOMMAND | MF_GRAYED);
             }
         }
@@ -1806,7 +1852,12 @@ unsafe fn row_actions(hwnd: HWND, app: &App, key: &routeleap::routing::Key) -> i
         if exception {
             add(1, tr("Otomatik algılamaya geri aç", "Allow automatic detection"));
         } else {
-            add(1, tr("Yalnız bu kaydı kaldır", "Remove only this entry"));
+            if routing::inherited_only(key) {
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                    wide(tr("Üst alan kuralından geliyor · Üst kaydı düzenle", "Inherited · Edit the parent rule")).as_ptr());
+            } else {
+                add(1, tr("Yalnız bu kaydı kaldır", "Remove only this entry"));
+            }
             if !key.app || key.hash.is_some() {
                 add(2, tr("Her zaman doğrudan bağlan", "Always connect directly"));
             }
@@ -1868,7 +1919,8 @@ unsafe fn dispatch(hwnd: HWND, app: &App, launch: Launch) {
         match launch.request(state, app.active.get().is_some()) {
             Request::Show => return,
             Request::Ensure => {
-                let result = app.engine.borrow_mut().ensure_connected(launch == Launch::Login);
+                let source = if launch == Launch::Login { Resume::Login } else { Resume::Recovery };
+                let result = app.engine.borrow_mut().ensure_connected(source);
                 if launch == Launch::Login && result.is_ok() {
                     app.discord.login(hwnd, app);
                 }
@@ -1894,6 +1946,7 @@ unsafe fn manual_stop(hwnd: HWND, app: &App, emergency: bool) {
     unsafe { app.discord.render(hwnd, app); }
     app.connect_after.set(false);
     app.cancel_enrollment.store(true, std::sync::atomic::Ordering::Release);
+    if emergency && !app.restoring.get() { routeleap::doctor::begin_restore(); }
     let result = app.engine.borrow_mut().stop();
     unsafe {
         if emergency {
@@ -1961,9 +2014,13 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
         }
         if app.enrollment.borrow().is_some()
             && !matches!(id, QUIT | UPDATE_EXIT | SHOW | DOCTOR | DOCTOR_RETRY | DOCTOR_NETWORK | DOCTOR_COPY | SETTINGS) {
-            if matches!(id, TOGGLE | STOP | RECOVER) {
-                manual_stop(hwnd, app, id == RECOVER);
+            if id == SAVE_ONLY && !app.cancel_enrollment.load(std::sync::atomic::Ordering::Acquire) {
+                app.connect_after.set(false);
                 text(app.toggle, tr("Yalnızca kaydedilecek", "Saving only"));
+                EnableWindow(app.toggle, 0);
+            } else if matches!(id, STOP | RECOVER) {
+                manual_stop(hwnd, app, id == RECOVER);
+                text(app.toggle, tr("Kayıt iptal ediliyor…", "Cancelling registration…"));
                 EnableWindow(app.toggle, 0);
             }
             return false;
@@ -2095,6 +2152,12 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 };
                 match result {
                     Ok(()) => { text(input, ""); update_routes(hwnd, app); }
+                    Err(e) if e.get_ref().is_some_and(|cause| cause.is::<routeleap::routing::SiteExcluded>()) => {
+                        message(hwnd, tr(
+                            "Bu alan adı doğrudan bağlantı istisnası kapsamında. İstisnalar’da alan adını ve üst alanı kontrol et. Korumalı istisnalar kaldırılamaz.",
+                            "A direct connection exclusion covers this domain. Check the domain and its parent under Exclusions. Protected exclusions cannot be removed.",
+                        ), MB_OK | MB_ICONINFORMATION);
+                    }
                     Err(e) if !app.exceptions_page.get() && e.kind() == io::ErrorKind::AlreadyExists => {
                         text(input, "");
                         text(GetDlgItem(hwnd, ROUTE_SEARCH as _), name.trim_end_matches('.'));
@@ -2118,7 +2181,10 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                     if row.protected {
                         message(hwnd, tr("Bu varsayılan istisna korumalıdır.", "This default exclusion is protected."), MB_OK | MB_ICONINFORMATION);
                     } else if let Err(e) = row_actions(hwnd, app, &key) {
-                        if e.kind() == io::ErrorKind::PermissionDenied {
+                        if !key.app && !app.exceptions_page.get() && routeleap::routing::inherited_only(&key) {
+                            message(hwnd, tr("Kural üst alan adından geliyor. Üst kaydı düzenle veya bu alan adını istisnalara ekle.",
+                                "This rule is inherited. Edit the parent rule or exclude this domain."), MB_OK | MB_ICONINFORMATION);
+                        } else if e.kind() == io::ErrorKind::PermissionDenied {
                             message(hwnd, tr("Kurulum konumu veya uygulama kimliği eşleşmedi. Önceki tercih korundu.", "Installation or application identity did not match. The previous choice was kept."), MB_OK | MB_ICONWARNING);
                         } else {
                             error(hwnd, e);
@@ -2180,13 +2246,11 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                     let enabled = SendMessageW(GetDlgItem(hwnd, BETA as _), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     app.updater.borrow_mut().set_beta(enabled);
                 } else {
-                    let offer = app.updater.borrow().offer();
+                    let offer = app.updater.borrow_mut().review();
                     if let Some(offer) = offer {
                         if let Some(download) = offer.confirm(|version, beta| dialogs::update(hwnd, version, beta)) {
                             app.updater.borrow_mut().install(download);
                         }
-                    } else if id == UPDATE {
-                        app.updater.borrow_mut().check();
                     }
                 }
                 update_labels(hwnd, app);
@@ -2345,6 +2409,7 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 refresh_preferences(hwnd, app);
                 if let Err(e) = result { error(hwnd, e); }
             }
+            SAVE_ONLY => return false, // Registration completed after the click.
             _ => {}
         }
         if matches!(id, SELECT | DELETE | LANGUAGE) {
@@ -2414,10 +2479,10 @@ unsafe fn update_labels(hwnd: HWND, app: &App) {
             Status::Installing => tr("Güncelleme indiriliyor ve doğrulanıyor…", "Downloading and verifying update…"),
             Status::Cancelled => tr("Yönetici onayı iptal edildi · Sürümü gör", "Admin approval cancelled · View version"),
             Status::Failed => match updater.error() {
-                Some(io::ErrorKind::PermissionDenied) => tr("Güncelleme izni verilmedi", "Update permission denied"),
-                Some(io::ErrorKind::TimedOut) => tr("İşlem zaman aşımına uğradı", "Update timed out"),
-                Some(io::ErrorKind::InvalidData) => tr("Güncelleme doğrulanamadı", "Update verification failed"),
-                _ => tr("Güncelleme başarısız · Yeniden dene", "Update failed · Retry"),
+                Some(io::ErrorKind::PermissionDenied) => tr("İzin verilmedi · Tekrar kontrol et", "Permission denied · Check again"),
+                Some(io::ErrorKind::TimedOut) => tr("Zaman aşımı · Tekrar kontrol et", "Timed out · Check again"),
+                Some(io::ErrorKind::InvalidData) => tr("Doğrulanamadı · Tekrar kontrol et", "Not verified · Check again"),
+                _ => tr("Güncelleme hatası · Tekrar kontrol et", "Update failed · Check again"),
             },
             Status::Idle | Status::Available => tr("Güncellemeleri kontrol et", "Check for updates"),
         };
@@ -2428,7 +2493,7 @@ unsafe fn update_labels(hwnd: HWND, app: &App) {
         }
         text(badge, match state {
             Status::Cancelled => tr("İptal edildi", "Cancelled"),
-            Status::Failed => tr("Güncelleme hatası", "Update failed"),
+            Status::Failed => tr("Tekrar kontrol et", "Check again"),
             _ => tr("Güncelleme var", "Update available"),
         });
         let visible = version.is_some() && !busy && !app.settings.get() && !app.routes_page.get() && !app.doctor_page.get();
@@ -2526,6 +2591,8 @@ unsafe fn create_view(hwnd: HWND, icon: HICON, inbox: Inbox, prefs: profiles::Pa
             stats_view: Cell::new(u64::MAX),
             saved_count: Cell::new(0),
             active_count: Cell::new(0),
+            learning_caption: Cell::default(),
+            routes_caption: Cell::default(),
             route_rows: RefCell::default(),
             scale: Cell::new(96),
             history: RefCell::default(),
@@ -2653,6 +2720,7 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
         // CreateProcess succeeded. Defer all mutable state and network work.
         let timer = SetTimer(hwnd, 1, 1000, None);
         let first_launch = std::env::args_os().nth(1).is_some_and(|v| v.to_string_lossy().starts_with("--first-launch="));
+        let mut resume_update = false;
         let ready = (|| -> io::Result<()> {
             if timer == 0 || app.controls.iter().any(|(child, ..)| child.is_null()) {
                 return Err(io::Error::other("Panel initialization failed"));
@@ -2667,7 +2735,7 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                 {
                     return Err(io::Error::other("Panel is not responding"));
                 }
-                crate::first_launch::panel_ready()?;
+                resume_update = crate::first_launch::panel_ready()?;
             }
             Ok(())
         })();
@@ -2691,7 +2759,11 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
         }
         // panel_ready has authenticated setup and received its commit. Do not
         // start a worker while the candidate can still be rolled back.
-        if first_launch {
+        if resume_update {
+            let result = app.engine.borrow_mut().ensure_connected(Resume::Update);
+            if let Err(e) = result { error(hwnd, e); }
+            refresh(hwnd, &app);
+        } else if first_launch {
             dispatch(hwnd, &app, Launch::Resume);
         } else if launch != Launch::Panel {
             dispatch(hwnd, &app, launch);
@@ -2721,6 +2793,10 @@ unsafe fn run_window(launch: Launch, inbox: Inbox) -> io::Result<()> {
                 if app.emergency_pending.replace(false) || hotkey_stop {
                     command(hwnd, &app, RECOVER);
                     if hotkey_stop { continue; }
+                }
+                if msg.hwnd == hwnd && msg.message == discord::CHECKED {
+                    app.discord.tick(hwnd, &app);
+                    continue;
                 }
                 if msg.hwnd == hwnd && msg.message == EVENT {
                     let event = msg.wParam as u32;

@@ -202,6 +202,21 @@ impl Entry {
         }
     }
 
+    fn cancel_pending(&mut self, installed: bool) {
+        self.release_dns();
+        self.pending = None;
+        self.map_until = None;
+        self.waiting_ips.clear();
+        if installed {
+            self.evidence.cancel_comparison();
+            self.state = State::Tunneled;
+        } else {
+            self.evidence = decision::Evidence::default();
+            self.verified = None;
+            self.state = State::Direct;
+        }
+    }
+
     fn release_dns(&mut self) {
         self.dns = None;
         self.followers.clear();
@@ -268,15 +283,46 @@ impl Entry {
             .is_some_and(|q| Instant::now() >= q.deadline)
     }
 }
+struct DoctorCheck {
+    ticket: u64,
+    destination: String,
+    targeted: bool,
+}
+
+impl DoctorCheck {
+    fn select(ticket: u64, target: Option<String>, eligible: impl Fn(&str) -> bool) -> Option<Self> {
+        let targeted = target.is_some();
+        let destination = match target {
+            Some(name) => eligible(&name).then_some(name)?,
+            None => health::Monitor::default().due(0, |name| !eligible(name))?.to_owned(),
+        };
+        Some(Self { ticket, destination, targeted })
+    }
+
+    fn target(&self) -> Option<&str> {
+        self.targeted.then_some(self.destination.as_str())
+    }
+
+    fn eligible(name: &str) -> bool {
+        !routing::direct(name) && routing::external_allowed(name) && !doctor::cooling(name)
+    }
+
+    fn current(&self) -> bool {
+        doctor::current(self.ticket) && Self::eligible(&self.destination)
+    }
+}
+
 enum ResultKind {
+    ConnectSkipped,
     ConnectAddress(Option<Ipv4Addr>),
     ConnectTls(bool),
     Physical(bool),
     Preflight(DnsCheck, (Option<std::net::IpAddr>, probe::Tls)),
     Direct6(DnsCheck6, Instant),
     Family(DnsCheck6, std::net::Ipv6Addr, bool, Instant),
-    DoctorAddress(u64, Option<String>, Option<Ipv4Addr>, Option<Instant>),
-    DoctorResult(u64, Option<String>, Ipv4Addr, doctor::Inspection, Option<bool>, Option<Instant>),
+    DoctorSkipped(u64),
+    DoctorAddress(DoctorCheck, Option<Ipv4Addr>, Option<Instant>),
+    DoctorResult(DoctorCheck, Ipv4Addr, Option<(doctor::Inspection, bool)>, Option<Instant>),
     Direct(Option<(Ipv4Addr, bool)>, Vec<Ipv4Addr>, Instant, Option<Instant>),
     Tunnel(Ipv4Addr, probe::Verification, Vec<Ipv4Addr>, Instant),
     Refresh(String, Vec<Ipv4Addr>, Option<Instant>),
@@ -665,7 +711,7 @@ impl Learning {
         }
         for name in self.seeds.by_ref() {
             if self.entries.len() >= SLOTS && !self.entries.iter().any(Option::is_none) { break; }
-            if routing::direct(&name) || !routing::external_allowed(&name) || !crate::automatic::bridge::exact(&name)
+            if !routing::saved(&name) || !routing::external_allowed(&name) || !crate::automatic::bridge::exact(&name)
                 || self.entries.iter().flatten().any(|e| e.signal.name == name) {
                 continue;
             }
@@ -701,10 +747,10 @@ impl Learning {
                 && !routing::direct_app(label) && !self.exact_exclusions.contains(hash))
             .take(self.last.promoted as usize) {
             if self.resolve_all.is_some() && !self.saved_apps.contains(id) {
-                if routing::remember_app(label, *hash, *root, self.revisions.1).is_ok() {
-                    self.saved_apps.insert(*id);
-                } else {
-                    eprintln!("app_storage_failed=true");
+                match routing::remember_app(label, *hash, *root, self.revisions) {
+                    Ok(()) => { self.saved_apps.insert(*id); }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => return,
+                    Err(_) => eprintln!("app_storage_failed=true"),
                 }
             }
             rows.push(Route { name: label.clone(), hash: Some(*hash), reason: "app", app: true, active: true, last_seen: 0 });
@@ -721,43 +767,30 @@ impl Learning {
     }
 
     fn apply_preferences(&mut self, worker: &mut Worker, routes: &RwLock<Routes>) -> io::Result<()> {
-        let revisions = routing::revisions();
-        if self.revisions == revisions {
-            return Ok(());
-        }
+        if self.revisions == routing::revisions() { return Ok(()); }
+        let (revisions, retired) = routing::take_retirements();
         let reset = revisions.1 != self.revisions.1;
+        let edited = !reset && self.revisions.0 != u64::MAX;
         if reset {
             self.last = worker.policy(Change::Reset)?;
             self.invalidate_learned();
+            routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?.names.clear();
             doctor::clear_warnings();
-        }
-        else if self.revisions.0 != u64::MAX {
+        } else if edited {
             // A preference edit invalidates pending comparisons, even when the
             // same slot is allocated again on the following tick.
             self.healthy.clear();
             self.healthy_until = Arc::default();
             self.dns_inflight.clear();
             self.waiting.clear();
-            self.parked.clear();
-            self.waiting6.clear();
+            // A current DNS request can wake the controller before this tick.
+            self.parked.retain(|q| q.revisions == revisions);
+            self.waiting6.retain(|q| q.revisions == revisions);
             for (index, probe) in self.jobs.iter_mut().enumerate() {
                 if let Some(probe) = probe {
                     probe.cancelled = true;
                     worker.policy(Change::Probe(index as u8, None))?;
                     worker.policy(Change::Probe6(index as u8, None))?;
-                }
-            }
-            for e in self.entries.iter_mut().flatten() {
-                e.release_dns();
-                e.pending = None;
-                e.evidence = decision::Evidence::default();
-                e.verified = None;
-                e.map_until = None;
-                e.waiting_ips.clear();
-                match e.state {
-                    State::Verifying | State::Suspected => e.state = State::Direct,
-                    State::RecheckingDirect => e.state = State::Tunneled,
-                    _ => (),
                 }
             }
             doctor::cancel_current();
@@ -780,7 +813,8 @@ impl Learning {
         }
         self.exact_exclusions = exact;
         self.labels.retain(|(id, (label, hash, _))| {
-            if !self.app_exclusions.contains(label) && !self.exact_exclusions.contains(hash) { return true; }
+            if !self.app_exclusions.contains(label) && !self.exact_exclusions.contains(hash)
+                && !retired.apps.contains(hash) { return true; }
             self.saved_apps.remove(id);
             for entry in self.entries.iter_mut().flatten() {
                 entry.apps.retain(|app| app != id);
@@ -793,6 +827,13 @@ impl Learning {
             worker.policy(Change::Learning(enabled))?;
         }
         let manual: BTreeSet<_> = routing::selected_apps().into_iter().map(|(_, key)| key).collect();
+        // A promoted app may not yet be in the last explicit policy snapshot.
+        if edited {
+            for key in &retired.apps {
+                self.manual.remove(key);
+                worker.policy(Change::ManualApp(*key, false))?;
+            }
+        }
         for key in self.manual.difference(&manual) {
             worker.policy(Change::ManualApp(*key, false))?;
         }
@@ -803,29 +844,11 @@ impl Learning {
         let explicit: BTreeSet<_> = routing::manual_sites().into_iter().collect();
         let additions: Vec<_> = explicit.difference(&self.explicit).cloned().collect();
         self.explicit = explicit;
-        for (i, item) in self.entries.iter_mut().enumerate() {
-            let Some(entry) = item else { continue };
-            if !enabled {
-                entry.pending = None;
-            }
-            let cancelled = !enabled && matches!(entry.state, State::Suspected | State::Verifying)
-                && !routing::saved(&entry.signal.name) && !routing::forced(&entry.signal.name);
-            if !cancelled && !routing::direct(&entry.signal.name) {
-                continue;
-            }
-            if self.last.installed.contains(i) {
-                self.last = worker.policy(Change::Exclude(i as u16))?;
-            }
-            for (index, probe) in self.jobs.iter_mut().enumerate() {
-                if let Some(probe) = probe && probe.slot == Some(i as u16) && !probe.cancelled {
-                    probe.cancelled = true;
-                    worker.policy(Change::Probe(index as u8, None))?;
-                }
-            }
-            *item = None;
+        if edited {
+            self.reconcile_entries(routes,
+                |name| retired.allows_site(name) && routing::external_allowed(name),
+                |change| worker.policy(change))?;
         }
-        routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?.names
-            .retain(|name| !reset && !routing::direct(name));
         self.view_dirty = true;
         // Cache the read-only verdict at the worker acknowledgment boundary,
         // not on every heartbeat. Never change a route for the launcher.
@@ -838,6 +861,24 @@ impl Learning {
                 self.observe(worker, Signal {name, ip: Ipv4Addr::UNSPECIFIED, app:0, reason:CACHED, at:now()}, None)?;
             }
             routing::acknowledge(revisions.1);
+        }
+        Ok(())
+    }
+
+    fn reconcile_entries(&mut self, routes: &RwLock<Routes>, allows: impl Fn(&str) -> bool,
+        mut policy: impl FnMut(Change) -> io::Result<Feedback>) -> io::Result<()> {
+        for (i, item) in self.entries.iter_mut().enumerate() {
+            let Some(entry) = item else { continue };
+            let installed = self.last.installed.contains(i);
+            if allows(&entry.signal.name) {
+                entry.cancel_pending(installed);
+                continue;
+            }
+            if installed {
+                self.last = policy(Change::Exclude(i as u16))?;
+            }
+            routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?.names.remove(&entry.signal.name);
+            *item = None;
         }
         Ok(())
     }
@@ -917,6 +958,10 @@ impl Learning {
     }
     pub(super) fn dns6(&mut self, worker: &mut Worker, mut q: DnsCheck6) -> io::Result<()> {
         if q.revisions != routing::revisions() || Instant::now() >= q.deadline { return Ok(()); }
+        if q.revisions != self.revisions {
+            if self.waiting6.len() < 64 { self.waiting6.push_back(q); }
+            return Ok(());
+        }
         let tag = name_tag(&self.tags, &q.name);
         q.clean.retain(|(ip, ttl)| *ttl != 0 && crate::client_hello::public((*ip).into()));
         if q.direct {
@@ -1056,6 +1101,10 @@ impl Learning {
         q.clean.retain(|(_,ttl)| *ttl > 0);
         if !dns_fresh(&q, routing::revisions(), Instant::now())
             || (!q.direct && routing::direct(&q.name)) {
+            return Ok(());
+        }
+        if q.revisions != self.revisions {
+            if self.parked.len() < 64 { self.parked.push_back(q); }
             return Ok(());
         }
         if q.direct {
@@ -1467,47 +1516,57 @@ impl Learning {
             ResultKind::Family(q, ip, valid, observed) => {
                 return self.finish_family(index, worker, q, ip, valid, observed);
             }
-            ResultKind::DoctorAddress(generation, target, Some(ip), until) => {
-                if !doctor::current(generation) { return Ok(()); }
-                let name = target.as_deref().unwrap_or(CONNECT_CHECK).to_owned();
-                if routing::direct(&name) {doctor::cancel(generation); return Ok(());}
-                let socket=probe::Bound::new()?;
-                worker.policy(Change::Probe(index as u8, Some((ip,socket.port))))?;
-                let job=thread::Builder::new().spawn(move || {
-                    let aaaa=Some(doctor::nodata(&name));
-                    let deadline=Instant::now()+Duration::from_secs(4);
-                    let code=socket.inspect(&name,ip,deadline);
-                    ResultKind::DoctorResult(generation,target,ip,code,aaaa,until)
-                })?;
-                self.jobs[index]=Some(Probe{slot:None,job,cancelled:false});
+            ResultKind::DoctorSkipped(ticket) => {
+                doctor::skipped(ticket);
                 return Ok(());
             }
-            ResultKind::DoctorAddress(generation,target,None,_)=>{
-                if doctor::current(generation) && target.is_none() {
-                    self.health.observe(Check { at: Instant::now(), outcome: Outcome::Dns }, false);
+            ResultKind::DoctorAddress(check, address, until) => {
+                if !check.current() {
+                    doctor::skipped(check.ticket);
+                    return Ok(());
                 }
-                doctor::unresolved(generation);
+                let Some(ip) = address else {
+                    if !check.targeted {
+                        self.health.observe(Check { at: Instant::now(), outcome: Outcome::Dns }, false);
+                    }
+                    doctor::unresolved(check.ticket);
+                    return Ok(());
+                };
+                let socket = probe::Bound::new()?;
+                worker.policy(Change::Probe(index as u8, Some((ip, socket.port))))?;
+                let job = thread::Builder::new().spawn(move || {
+                    let result = check.current().then(|| doctor::nodata(&check.destination))
+                        .filter(|_| check.current()).map(|aaaa| {
+                            let deadline = Instant::now() + Duration::from_secs(4);
+                            (socket.inspect(&check.destination, ip, deadline), aaaa)
+                        });
+                    ResultKind::DoctorResult(check, ip, result, until)
+                })?;
+                self.jobs[index] = Some(Probe { slot: None, job, cancelled: false });
                 return Ok(());
             }
-            ResultKind::DoctorResult(generation,target,ip,code,aaaa,until)=>{
-                let proof=worker.policy(Change::Probe(index as u8,None))?.probes & (1<<index) != 0;
-                if !doctor::current(generation) { return Ok(()); }
-                let mut conflict=false;
-                if target.is_none() {
+            ResultKind::DoctorResult(check, ip, result, until) => {
+                let proof = worker.policy(Change::Probe(index as u8, None))?.probes & (1 << index) != 0;
+                let Some((code, aaaa)) = result.filter(|_| check.current()) else {
+                    doctor::skipped(check.ticket);
+                    return Ok(());
+                };
+                let mut conflict = false;
+                if !check.targeted {
                     let outcome = connect_status(code.tls_ok(), proof);
                     self.health.observe(Check { at: Instant::now(), outcome }, false);
                     self.view_dirty = true;
                 }
                 if proof && code.tls_ok() {
-                    if let Some(name)=&target && !routing::direct(name)
-                        && let Some(slot)=self.entries.iter().position(|e|e.as_ref().is_some_and(|e| e.signal.name==*name && matches!(e.state,State::Tunneled|State::RecheckingDirect))) {
+                    if let Some(name) = check.target()
+                        && let Some(slot)=self.entries.iter().position(|e|e.as_ref().is_some_and(|e| e.signal.name==name && matches!(e.state,State::Tunneled|State::RecheckingDirect))) {
                         let left = until.map_or(0, |end| end.saturating_duration_since(Instant::now()).as_secs() as u32);
                         if left > 0 {
                             conflict = worker.policy(Change::Map(slot as u16, ip, left, name_tag(&self.tags, name)))?.conflict;
                         }
                     }
                 }
-                doctor::finish(generation,target.as_deref(),code,proof,aaaa,conflict);
+                doctor::finish(check.ticket, check.target(), &check.destination, code, proof, Some(aaaa), conflict);
                 return Ok(());
             }
             ResultKind::Physical(healthy) => {
@@ -1520,6 +1579,10 @@ impl Learning {
                         Err(io::Error::new(io::ErrorKind::TimedOut, super::PortReconnect))
                     }
                 };
+            }
+            ResultKind::ConnectSkipped => {
+                self.monitor = health::Monitor::default();
+                return Ok(());
             }
             ResultKind::ConnectAddress(Some(ip)) => {
                 let name = self.monitor.name();
@@ -1576,7 +1639,12 @@ impl Learning {
     ) -> io::Result<()> {
         let Probe { slot, job, cancelled } = self.jobs[index].take().unwrap();
         let result = job.join().map_err(|_| io::Error::other("probe thread failed"))?;
-        if cancelled || self.revisions != routing::revisions() {
+        if cancelled { return Ok(()); }
+        if self.revisions != routing::revisions() {
+            // The slot has already been taken out of jobs, so the next
+            // preference pass cannot clear its worker-side probe.
+            worker.policy(Change::Probe(index as u8, None))?;
+            worker.policy(Change::Probe6(index as u8, None))?;
             return Ok(());
         }
         let Some(slot) = slot else {
@@ -1602,8 +1670,9 @@ impl Learning {
             return Ok(());
         }
         match result {
-            ResultKind::Direct6(..) | ResultKind::Family(..) | ResultKind::Refresh(..) | ResultKind::ConnectAddress(_) | ResultKind::ConnectTls(_) | ResultKind::Physical(_)
-                | ResultKind::Preflight(..) | ResultKind::DoctorAddress(..) | ResultKind::DoctorResult(..) => unreachable!(),
+            ResultKind::Direct6(..) | ResultKind::Family(..) | ResultKind::Refresh(..) | ResultKind::ConnectSkipped
+                | ResultKind::ConnectAddress(_) | ResultKind::ConnectTls(_) | ResultKind::Physical(_)
+                | ResultKind::Preflight(..) | ResultKind::DoctorSkipped(_) | ResultKind::DoctorAddress(..) | ResultKind::DoctorResult(..) => unreachable!(),
             ResultKind::Direct(value, _, deadline, until) if e.state == State::RecheckingDirect => {
                 let success = matches!(value, Some((_, false)));
                 e.successes = if success { (e.successes + 1).min(2) } else { 0 };
@@ -1674,6 +1743,7 @@ impl Learning {
                 let valid = verification.verified();
                 let proof =
                     worker.policy(Change::Probe(index as u8, None))?.probes & (1 << index) != 0;
+                if self.revisions != routing::revisions() { return Ok(()); }
                 trace!(
                     "slot={slot} tunnel_tls={valid} inbound_proof={proof} phase={} elapsed_ms={}",
                     verification.stage(),
@@ -1778,7 +1848,7 @@ impl Learning {
                     }
                     if let Some((alias, ttl)) = publish { e.publish_peer(ip, alias, ttl); }
                     if was_saved == 0 && e.evidence.saved() > 0 && !mapped.released.is_empty()
-                        && routing::remember_verified(&e.signal.name,e.status(),self.revisions.1).is_err() {
+                        && routing::remember_verified(&e.signal.name, e.status(), self.revisions).is_err() {
                         eprintln!("hint_storage_failed=true");
                     }
                     return Ok(());
@@ -1813,7 +1883,7 @@ impl Learning {
         e.waiting_ips.clear();
         e.state = State::Tunneled;
         if e.evidence.saved() != 0 && self.resolve_all.is_some() && self.learning && routing::learning() && !matches!(e.signal.reason, CACHED | CLOSED | 3 | 5 | 6)
-            && routing::remember_verified(&e.signal.name, e.status(), self.revisions.1).is_err() {
+            && routing::remember_verified(&e.signal.name, e.status(), self.revisions).is_err() {
             eprintln!("hint_storage_failed=true");
         }
         e.pending = None;
@@ -1853,6 +1923,37 @@ impl Learning {
         Ok(())
     }
 
+    fn start_doctor(&mut self, worker: &mut Worker, index: usize, ticket: u64, target: Option<String>) -> io::Result<()> {
+        let Some(check) = DoctorCheck::select(ticket, target, DoctorCheck::eligible) else {
+            doctor::skipped(ticket);
+            return Ok(());
+        };
+        if let Some(name) = check.target() {
+            if let Some(slot) = self.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.signal.name == name)) {
+                worker.policy(Change::Repair(Some(slot as u16)))?;
+            }
+        } else {
+            worker.policy(Change::Repair(None))?;
+            self.healthy.clear();
+        }
+        let resolve = self.resolve;
+        let lookup = self.lookup;
+        let job = thread::Builder::new().spawn(move || {
+            if !check.current() { return ResultKind::DoctorSkipped(check.ticket); }
+            let name = &check.destination;
+            let (address, until) = if let Some(lookup) = lookup {
+                let (ips, until) = verified_addresses(lookup, name, Instant::now() + Duration::from_secs(5));
+                (ips.into_iter().find(|ip| !crate::automatic::DOH_V4.contains(ip)), until)
+            } else {
+                (resolve(name).ok().filter(|ip| crate::client_hello::public((*ip).into())
+                    && !crate::automatic::known_block_page((*ip).into()) && !crate::automatic::DOH_V4.contains(ip)), None)
+            };
+            ResultKind::DoctorAddress(check, address, until)
+        })?;
+        self.jobs[index] = Some(Probe { slot: None, job, cancelled: false });
+        Ok(())
+    }
+
     pub(super) fn tick(&mut self, worker: &mut Worker, routes: &RwLock<Routes>) -> io::Result<()> {
         self.apply_preferences(worker, routes)?;
         if self.resolve_all.is_some()
@@ -1860,7 +1961,11 @@ impl Learning {
             && let Some(name) = self.monitor.due(now(), routing::direct)
         {
             let resolve = self.resolve;
+            let generation = self.revisions;
             let job = thread::Builder::new().spawn(move || {
+                if generation != routing::revisions() || routing::direct(name) {
+                    return ResultKind::ConnectSkipped;
+                }
                 let ip = resolve(name).ok()
                     .filter(|ip| crate::client_hello::public((*ip).into())
                         && !crate::automatic::known_block_page((*ip).into())
@@ -1873,30 +1978,7 @@ impl Learning {
             && let Some(index)=self.jobs.iter().position(Option::is_none)
             && let Some((generation,target))=doctor::next()
         {
-            if let Some(name) = &target {
-                if let Some(slot) = self.entries.iter().position(|e| e.as_ref().is_some_and(|e| &e.signal.name == name)) {
-                    worker.policy(Change::Repair(Some(slot as u16)))?;
-                }
-            } else {
-                worker.policy(Change::Repair(None))?;
-                self.healthy.clear();
-            }
-            let resolve = self.resolve;
-            let lookup = self.lookup;
-            let job=thread::Builder::new().spawn(move || {
-                let name = target.as_deref().unwrap_or(CONNECT_CHECK);
-                let (address, until) = if routing::direct(name) {
-                    (None, None)
-                } else if let Some(lookup) = lookup {
-                    let (ips, until) = verified_addresses(lookup, name, Instant::now() + Duration::from_secs(5));
-                    (ips.into_iter().find(|ip| !crate::automatic::DOH_V4.contains(ip)), until)
-                } else {
-                    (resolve(name).ok().filter(|ip| crate::client_hello::public((*ip).into())
-                        && !crate::automatic::known_block_page((*ip).into()) && !crate::automatic::DOH_V4.contains(ip)), None)
-                };
-                ResultKind::DoctorAddress(generation,target,address,until)
-            })?;
-            self.jobs[index]=Some(Probe{slot:None,job,cancelled:false});
+            self.start_doctor(worker, index, generation, target)?;
         }
         if !self.retired.is_empty() {
             let mut table = routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -1976,7 +2058,8 @@ impl Learning {
             }
         }
         self.admit_waiters()?;
-        while self.jobs.iter().any(Option::is_none) {
+        for _ in 0..self.waiting6.len() {
+            if self.jobs.iter().all(Option::is_some) { break; }
             let Some(q) = self.waiting6.pop_front() else { break };
             self.dns6(worker, q)?;
         }
@@ -1985,7 +2068,7 @@ impl Learning {
         for _ in 0..self.parked.len() {
             if self.jobs.iter().all(Option::is_some) { break; }
             let q = self.parked.pop_front().unwrap();
-            self.verified_dns(worker, q)?;
+            self.dns(worker, q)?;
         }
         self.refresh_view();
         if self.last.promoted > 0 && self.first_promotion.is_none() {

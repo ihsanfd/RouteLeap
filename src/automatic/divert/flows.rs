@@ -5,7 +5,7 @@ pub(super) mod observation;
 pub(super) mod audit;
 mod ipv6;
 mod scoped;
-use scoped::{Scope, Translation};
+use scoped::{Opener, Scope, Translation};
 use crate::automatic::{bridge::{Spec, SlotMask, SLOTS}, owner, packet::Tuple, split::Trial};
 use std::{
     collections::HashMap,
@@ -737,16 +737,16 @@ impl Flows {
             else { *bits = SlotMask::default(); }
             bits.count_ones() != 0
         });
-        for flow in &mut self.flows {
-            if let Some(slot) = slot { flow.slots.retain(|&s| s != slot); }
-            else { flow.slots.clear(); }
-            if slot.is_none() {
-                flow.app = 0;
-                flow.probe = None;
-            }
-        }
         self.negative.clear();
-        if slot.is_none() {
+        if let Some(slot) = slot {
+            for i in (0..self.flows.len()).rev() {
+                let slots = &mut self.flows[i].slots;
+                if slots.contains(&slot) {
+                    slots.retain(|&s| s != slot);
+                    if slots.is_empty() { self.remove(i); }
+                }
+            }
+        } else {
             self.probe.fill(None);
             self.probes = 0;
             self.flows.clear();
@@ -759,11 +759,17 @@ impl Flows {
     }
 
     pub(in crate::automatic) fn forget_apps(&mut self, ids: &[u64]) {
-        self.v6.forget_apps(ids);
+        self.forget_apps_if(ids, |_| false);
+    }
+
+    fn forget_apps_if(&mut self, ids: &[u64], mut excluded: impl FnMut(Owner) -> bool) {
+        self.v6.forget_apps(ids, &mut excluded);
         self.associations.retain(|(id, _)| !ids.contains(id));
         for index in (0..self.flows.len()).rev() {
             let flow = &self.flows[index];
-            if ids.contains(&flow.app) {
+            if ids.contains(&flow.app)
+                || (flow.app == 0 && !flow.slots.is_empty() && excluded(flow.owner))
+            {
                 self.remove(index);
             }
         }
@@ -771,13 +777,15 @@ impl Flows {
     }
 
     pub(in crate::automatic) fn forget_global_exception(&mut self, ids: &[u64]) {
-        self.forget_apps(ids);
-        for index in (0..self.flows.len()).rev() {
-            let flow = &self.flows[index];
-            if flow.app == 0 && !flow.slots.is_empty() && owner::application(flow.owner).is_none() {
-                self.remove(index);
-            }
-        }
+        self.forget_global_checked(ids, owner::application);
+    }
+
+    fn forget_global_checked(&mut self, ids: &[u64], application: impl Fn(Owner) -> Option<u64>) {
+        // Site-only browsers have no member ID. Check each owner once per policy update.
+        let mut owners = HashMap::new();
+        let mut excluded = |who| *owners.entry(who).or_insert_with(|| application(who).is_none());
+        self.scope.forget_owners(&mut excluded);
+        self.forget_apps_if(ids, excluded);
     }
 
     pub(in crate::automatic) fn forget_hash(&mut self, hash: [u8; 32], ids: &[u64]) {
@@ -1072,6 +1080,10 @@ impl Flows {
         } else {
             0
         };
+        let opener = if synthetic && initial {
+            let Some(ids) = self.scope.initial(&packet[p.header + 8..]) else { return Decision::Drop };
+            Some(ids)
+        } else { opening.then_some(Opener::Syn(syn_seq)) };
         let mut app_wide = false;
         let mut slots = Vec::new();
         let mut app = 0u64;
@@ -1091,9 +1103,10 @@ impl Flows {
                 return Decision::Pass;
             }
             let who = control.map(|(_, owner)| owner).or_else(|| identify(tuple));
-            let matching = if synthetic && (opening || initial) && let Some(i) = matching
-                && let Some(id) = who && (id != self.flows[i].owner || (opening &&
-                    (self.flows[i].syn_seq != syn_seq || self.flows[i].lifetime != Lifetime::Open))) {
+            let matching = if synthetic && let Some(opener) = opener && let Some(i) = matching
+                && let Some(id) = who && (id != self.flows[i].owner
+                    || !self.flows[i].translation.as_ref().is_some_and(|t| t.matches(opener))
+                    || (opening && self.flows[i].lifetime != Lifetime::Open)) {
                 // A verified new socket is a new admission, not a retry of the
                 // old grant. Its first packet must pass the lease check now.
                 self.remove(i);
@@ -1126,12 +1139,13 @@ impl Flows {
             }
             let same = matching;
             if synthetic && same.is_none() {
-                if p.destination_port != 443 || !(opening || initial)
+                let Some(opener) = opener else { return Decision::Drop };
+                if p.destination_port != 443
                     || packet.len() > usize::from(self.spec.mtu) || self.flows.len() >= CAPACITY
                     || self.reverse.contains_key(&key) { return Decision::Drop; }
                 let accepted = who.filter(|o| (o.0, o.1) != (trial.pid, trial.controller_start))
                     .and_then(|o| application(o).map(|id| { app = id; o }));
-                match self.scope.admit(now, iface, tuple, packet, accepted,
+                match self.scope.admit(now, iface, tuple, packet, opener, accepted,
                     |ip| if let IpAddr::V4(ip) = ip { Some(ip) } else { None },
                     |ip, port| self.reverse.contains_key(&(p.protocol, ip, p.destination_port, port))) {
                     Ok((slot, path)) => { slots.push(slot); translation = Some(path); }
@@ -1393,7 +1407,7 @@ impl Flows {
             packet[12..16].copy_from_slice(&f.remote.octets());
             packet[p.header + 2..p.header + 4].copy_from_slice(&f.local_port.to_be_bytes());
             if p.protocol == 17 || p.flags & 4 != 0 || packet.len() > p.header + p.tcp_header {
-                t.response(&mut self.scope, p.flags & 4 != 0);
+                t.response(&mut self.scope, p.flags & 4 != 0, &packet[p.header..]);
             }
         }
         if clamp_mss(packet, p, self.spec.mtu) {

@@ -20,6 +20,7 @@ pub(super) fn title(snapshot: Snapshot) -> String {
         State::Retrying => tr("Yeniden bağlanıyor", "Reconnecting"),
         State::Active if issues(snapshot) || !snapshot.recent => tr("Tünel açık", "Tunnel open"),
         State::Active => tr("Bağlı", "Connected"),
+        State::Stopping if snapshot.wanted => tr("Bağlantı kesildi", "Connection lost"),
         State::Stopping => tr("Kapatılıyor…", "Disconnecting…"),
         State::Blocked | State::Failed => tr("İşlem gerekiyor", "Action required"),
     };
@@ -80,8 +81,9 @@ pub(super) fn detail(snapshot: Snapshot, profile: bool, saved: bool) -> &'static
     }
 }
 
-pub(super) fn action(state: State, profile: bool, saved: bool) -> &'static str {
-    match state {
+pub(super) fn action(snapshot: Snapshot, profile: bool, saved: bool) -> &'static str {
+    match snapshot.state {
+        State::Stopping if snapshot.wanted => tr("Yeniden bağlanmayı iptal et", "Cancel reconnection"),
         State::Stopping => tr("Lütfen bekle", "Please wait"),
         State::Starting => tr("İptal et", "Cancel"),
         State::Off | State::Failed if !profile && saved => tr("Profillerim", "My profiles"),
@@ -122,7 +124,8 @@ pub(super) enum Notice {
 impl Notice {
     pub(super) fn next(self, snapshot: Snapshot) -> Self {
         match snapshot.state {
-            State::Off | State::Stopping => Self::Quiet,
+            State::Off => Self::Quiet,
+            State::Stopping if !snapshot.wanted => Self::Quiet,
             State::Active if matches!(self, Self::Outage | Self::Action) => {
                 if issues(snapshot) || !snapshot.recent { self } else { Self::Recovered }
             }

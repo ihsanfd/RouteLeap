@@ -26,11 +26,6 @@ use windows_sys::Win32::{
     System::Threading::{OpenEventW, WaitForMultipleObjects},
 };
 
-#[link(name = "dnsapi")]
-unsafe extern "system" {
-    fn DnsFlushResolverCache() -> i32;
-}
-
 // Serialized with flow admission. Only the guardian can outlive this worker.
 struct Automatic {
     evidence: Evidence,
@@ -76,12 +71,7 @@ impl Automatic {
                     self.observation = None;
                 }
             }
-            Change::Repair(slot) => {
-                flows.repair(slot, now);
-                if unsafe { DnsFlushResolverCache() } == 0 {
-                    return Err(io::Error::other("DNS cache flush failed"));
-                }
-            }
+            Change::Repair(slot) => flows.repair(slot, now),
             Change::Poll => {
                 feedback.flow = flows.flow_event(now);
                 feedback.signal = self.evidence.pop(now);

@@ -46,6 +46,11 @@ pub(super) struct Evidence {
     lease: bool,
 }
 impl Evidence {
+    // An installed lease was already authenticated. A physical result still
+    // awaiting its matching tunnel proof belongs only to the old revision.
+    pub(super) fn cancel_comparison(&mut self) {
+        self.pending = None;
+    }
     pub(super) fn direct(&mut self, conclusive_failure: bool) {
         self.pending = Some(conclusive_failure);
         if !conclusive_failure {

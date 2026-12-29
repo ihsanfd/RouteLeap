@@ -53,12 +53,35 @@ struct Lease {
     source: u8,
 }
 
+#[derive(Clone, Copy)]
+enum Alias {
+    Live(Lease),
+    Revoked(u64),
+}
+
+impl Alias {
+    fn lease(&self) -> Option<Lease> {
+        match self {
+            Self::Live(lease) => Some(*lease),
+            Self::Revoked(_) => None,
+        }
+    }
+}
+
+// Store only session-keyed identifiers, never tokens, packet numbers or data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Opener {
+    Syn(u32),
+    Initial { destination: u64, client: u64 },
+}
+
 pub(in crate::automatic::divert) struct Held {
     pub packet: Box<[u8]>,
     pub iface: (u32, u32),
     pub tuple: Tuple,
     pub owner: Owner,
     end: u64,
+    opener: Opener,
     event: FlowEvent,
     requested: bool,
 }
@@ -66,13 +89,34 @@ pub(in crate::automatic::divert) struct Held {
 pub(super) struct Translation<A> {
     pub peer: A,
     pub port: u16,
+    opener: Opener,
+    server: Option<u64>,
     event: FlowEvent,
     replied: bool,
     reused: bool,
 }
 
 impl<A> Translation<A> {
-    pub fn response(&mut self, scope: &mut Scope, reset: bool) {
+    pub fn matches(&self, opener: Opener) -> bool {
+        self.opener == opener || matches!((self.opener, opener),
+            (Opener::Initial { client, .. }, Opener::Initial { client: next, destination })
+                if client == next && self.server == Some(destination))
+    }
+
+    pub fn response(&mut self, scope: &mut Scope, reset: bool, transport: &[u8]) {
+        if let Opener::Initial { client, .. } = self.opener {
+            // A client can adopt the server SCID after an Initial or Retry.
+            // Learn it only on this checked return path addressed to our SCID.
+            let payload = &transport[8..];
+            if payload.len() >= 7
+                && ((matches!(payload[0] & 0xf0, 0xc0 | 0xf0) && payload[1..5] == [0, 0, 0, 1])
+                    || (matches!(payload[0] & 0xf0, 0xd0 | 0xc0) && payload[1..5] == [0x6b, 0x33, 0x43, 0xcf]))
+                && let Some((destination, source)) = scope.connection_ids(payload)
+                && destination == client
+            {
+                self.server = Some(source);
+            }
+        }
         if reset || !self.replied {
             self.replied = true;
             self.event.code = if reset { FlowEvent::RESET } else { FlowEvent::RESPONSE };
@@ -91,8 +135,8 @@ impl<A> Translation<A> {
 
 #[derive(Default)]
 pub(super) struct Scope {
-    // Tombstones prevent a cached answer from changing meaning on slot reuse.
-    aliases: HashMap<IpAddr, Option<Lease>>,
+    // Revocation retains the authenticated name tag, but no routing authority.
+    aliases: HashMap<IpAddr, Alias>,
     slots: HashMap<(u16, bool), IpAddr>,
     pending: VecDeque<Held>,
     resumable: bool,
@@ -102,9 +146,26 @@ pub(super) struct Scope {
     direct_history: VecDeque<FlowEvent>,
     salt: RandomState,
     sequence: u16,
+    next_port: Option<u16>,
 }
 
 impl Scope {
+    fn connection_ids(&self, payload: &[u8]) -> Option<(u64, u64)> {
+        let dst_len = usize::from(*payload.get(5)?);
+        if dst_len > 20 { return None; }
+        let src_len = usize::from(*payload.get(6 + dst_len)?);
+        if src_len > 20 || dst_len + src_len == 0 { return None; }
+        let version = &payload[1..5];
+        let dst = &payload[6..6 + dst_len];
+        let src = payload.get(7 + dst_len..7 + dst_len + src_len)?;
+        Some((self.salt.hash_one((version, dst)), self.salt.hash_one((version, src))))
+    }
+
+    pub fn initial(&self, payload: &[u8]) -> Option<Opener> {
+        let (destination, client) = self.connection_ids(payload)?;
+        Some(Opener::Initial { destination, client })
+    }
+
     pub fn install(&mut self, slot: u16, peer: IpAddr, until: u64, tag: u64, source: u8,
                    now: u64, free: impl FnOnce(IpAddr) -> bool) -> Option<IpAddr> {
         if tag == 0 || until <= now || until - now > 60_000 || !crate::client_hello::public(peer)
@@ -113,14 +174,13 @@ impl Scope {
         }
         let key = (slot, peer.is_ipv6());
         if let Some(other) = self.slots.get(&(slot, !peer.is_ipv6()))
-            && self.aliases[other]?.tag != tag {
+            && self.aliases[other].lease()?.tag != tag {
             return None;
         }
         let alias = if let Some(&ip) = self.slots.get(&key) {
-            if self.aliases[&ip]?.tag != tag || !free(ip) { return None; }
+            if self.aliases[&ip].lease()?.tag != tag || !free(ip) { return None; }
             ip
         } else {
-            if self.aliases.len() >= MAX_ALIASES { return None; }
             let ip = (0..32).find_map(|probe| {
                 let bits = self.salt.hash_one((tag, probe));
                 let ip = if peer.is_ipv4() {
@@ -130,19 +190,23 @@ impl Scope {
                 } else {
                     IpAddr::V6(Ipv6Addr::from_bits((0x2001_0002u128 << 96) | u128::from(bits)))
                 };
-                (!self.aliases.contains_key(&ip)).then_some(ip)
+                match self.aliases.get(&ip) {
+                    Some(Alias::Revoked(old)) if *old == tag => Some(ip),
+                    None if self.aliases.len() < MAX_ALIASES => Some(ip),
+                    _ => None,
+                }
             })?;
             if !free(ip) { return None; }
             self.slots.insert(key, ip);
             ip
         };
-        self.aliases.insert(alias, Some(Lease { slot, tag, peer, until, source }));
+        self.aliases.insert(alias, Alias::Live(Lease { slot, tag, peer, until, source }));
         self.resumable |= !self.pending.is_empty();
         Some(alias)
     }
 
     pub fn slot(&self, ip: IpAddr) -> Option<u16> {
-        self.aliases.get(&ip)?.map(|lease| lease.slot)
+        Some(self.aliases.get(&ip)?.lease()?.slot)
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -162,7 +226,9 @@ impl Scope {
     pub fn forget(&mut self, slot: Option<u16>) {
         self.slots.retain(|&(id, _), ip| {
             if slot.is_some_and(|s| s != id) { return true; }
-            self.aliases.insert(*ip, None);
+            if let Some(alias) = self.aliases.get_mut(ip) && let Alias::Live(lease) = *alias {
+                *alias = Alias::Revoked(lease.tag);
+            }
             false
         });
         self.pending.retain(|p| slot.is_some_and(|s| p.event.slot != s));
@@ -172,6 +238,10 @@ impl Scope {
             self.direct.clear();
             self.direct_history.clear();
         }
+    }
+
+    pub fn forget_owners(&mut self, excluded: &mut impl FnMut(Owner) -> bool) {
+        self.pending.retain(|held| !excluded(held.owner));
     }
 
     fn record(&mut self, event: FlowEvent) {
@@ -246,8 +316,8 @@ impl Scope {
     pub fn take_ready(&mut self, now: u64) -> Option<Held> {
         if !self.resumable { return None; }
         let Some(index) = self.pending.iter().position(|p| p.end > now && self.aliases
-            .get(&p.tuple.remote.ip()).is_some_and(|v| v.is_some_and(|lease|
-                lease.tag == p.event.tag && lease.slot == p.event.slot && lease.until > now))) else {
+            .get(&p.tuple.remote.ip()).and_then(Alias::lease).is_some_and(|lease|
+                lease.tag == p.event.tag && lease.slot == p.event.slot && lease.until > now)) else {
             self.resumable = false;
             return None;
         };
@@ -255,20 +325,20 @@ impl Scope {
     }
 
     pub fn admit<A>(&mut self, now: u64, iface: (u32, u32), tuple: Tuple, packet: &[u8],
-                    owner: Option<Owner>, convert: impl FnOnce(IpAddr) -> Option<A>,
+                    opener: Opener, owner: Option<Owner>, convert: impl FnOnce(IpAddr) -> Option<A>,
                     mut occupied: impl FnMut(A, u16) -> bool) -> Result<(u16, Translation<A>), Decision>
     where A: Copy {
         let alias = tuple.remote.ip();
-        let Some(lease) = self.aliases.get(&alias).copied().flatten() else { return Err(Decision::Drop) };
+        let Some(lease) = self.aliases.get(&alias).and_then(Alias::lease) else { return Err(Decision::Drop) };
         let Some(peer) = convert(lease.peer) else { return Err(Decision::Drop) };
+        let mut requested = false;
         if let Some(index) = self.pending.iter().position(|p|
             p.end > now && p.tuple == tuple && p.iface == iface) {
             let cached = &self.pending[index];
-            let seq = if alias.is_ipv4() { 24..28 } else { 44..48 };
-            if Some(cached.owner) == owner && (tuple.protocol != 6
-                || cached.packet.get(seq.clone()) == packet.get(seq)) {
+            if Some(cached.owner) == owner && cached.opener == opener {
                 return Err(Decision::Held);
             }
+            requested = cached.requested;
             self.pending.remove(index);
         }
         self.sequence = self.sequence.wrapping_add(1);
@@ -288,24 +358,28 @@ impl Scope {
                 return Err(Decision::Drop);
             }
             event.code = FlowEvent::RENEW;
-            let requested = self.pending.iter().any(|p| p.end > now && p.tuple.remote.ip() == alias && p.requested);
+            let requested = requested || self.pending.iter()
+                .any(|p| p.end > now && p.tuple.remote.ip() == alias && p.requested);
             self.pending.push_back(Held { packet: packet.into(), iface, tuple, owner,
-                end: now.saturating_add(HOLD_MS), event, requested });
+                end: now.saturating_add(HOLD_MS), opener, event, requested });
             return Err(Decision::Held);
         }
         // Distinct peers can share a local UDP port. Never route a late return
         // for the last owner to its replacement on a recycled browser socket.
         // Stay below the Windows default ephemeral range used by TLS probes.
-        let offset = (self.salt.hash_one(lease.tag) as u16).wrapping_add(self.sequence);
+        // Advance past the actual selected port, including occupied probes.
+        // Diagnostic event churn must not recycle a displaced wire tuple.
+        let offset = self.next_port.unwrap_or_else(|| self.salt.hash_one(lease.tag) as u16);
         let Some(port) = (0..64u16).map(|i| 16384 + (offset.wrapping_add(i) & 0x7fff))
             .find(|port| !occupied(peer, *port)) else {
             self.record(event);
             return Err(Decision::Drop);
         };
+        self.next_port = Some(port - 16384 + 1);
         event.code = FlowEvent::NEW;
         if self.unanswered.len() == HISTORY { self.unanswered.pop_front(); }
         self.unanswered.push_back((event, now.saturating_add(15_000)));
         self.record(event);
-        Ok((lease.slot, Translation { peer, port, event, replied: false, reused: false }))
+        Ok((lease.slot, Translation { peer, port, opener, server: None, event, replied: false, reused: false }))
     }
 }

@@ -230,7 +230,7 @@ fn selective_session(
         }
     }
     #[cfg(feature = "desktop")]
-    let _doctor_session = {
+    let doctor_session = {
         if panel.is_some() {
             crate::doctor::session(true);
         }
@@ -525,25 +525,34 @@ fn selective_session(
             }
             Ok(())
         })();
+        // Stop publishing readiness before any potentially slow policy checks
+        // or guardian waits. The responder stays alive until policy release.
+        ready.store(false, Ordering::Release);
+        if let Some(p) = panel { (p.publish)(None); }
         // The guardian can observe the same loss first. Preserve the reason
         // even when the final tick or the cleanup acknowledgement fails.
         #[cfg(feature = "desktop")]
         let result = result.map_err(|error| {
             let Some(panel) = panel else { return error };
-            if panel.stop.load(Ordering::Acquire) { return error; }
+            if panel.stop.load(Ordering::Acquire) || bridge::NetworkChanged::matches(&error)
+                || panel.resumes.load(Ordering::Acquire) != panel.resume_at_start
+                || panel.routes != crate::automatic::route_state() { return error; }
             let cause = error.get_ref().and_then(|e| e.downcast_ref::<DesktopIssue>()).copied();
-            let issue = cause.filter(|i| matches!(i, DesktopIssue::Access | DesktopIssue::Uncertain))
-                .or_else(|| access.as_ref().and_then(|a| a.passive()));
+            let issue = cause.filter(|i| matches!(i, DesktopIssue::Access | DesktopIssue::HttpsAccess | DesktopIssue::Uncertain))
+                .or_else(|| access.as_ref().and_then(|a| a.interrupted()));
             if let Some(issue) = issue {
                 crate::doctor::trace::issue();
                 panel.safety_stop.store(true, Ordering::Release);
                 io::Error::other(issue)
             } else { error }
         });
+        #[cfg(feature = "desktop")]
+        drop(doctor_session);
         // Stop admission first; keep the loopback responder alive (direct
         // fallback only) until the guardian has removed the root policy.
         #[cfg(feature = "desktop")]
         if let Some(access) = &mut access {
+            crate::routing::clear_connectivity();
             access.stop();
             drop(auditor);
         }
@@ -996,7 +1005,7 @@ fn run(
             };
             drop(halt);
             let pump_result = pump.join()
-                .map_err(|_| io::Error::other("tunnel pump failed"))?;
+                .unwrap_or_else(|_| Err(io::Error::other("tunnel pump failed")));
             if probes.as_ref().is_err_and(|e| e.get_ref().is_some_and(|c| c.is::<DesktopIssue>())) {
                 return probes;
             }

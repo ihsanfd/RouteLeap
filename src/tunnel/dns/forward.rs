@@ -495,7 +495,7 @@ fn can_recover(p: &Pending, routed: &impl Fn(&str) -> bool) -> bool {
     !p.diagnostic && p.kind == 1 && p.revisions == crate::routing::revisions()
         && p.domain.as_deref().is_some_and(|name| {
             crate::routing::external_allowed(name)
-                && !crate::routing::direct(name) && (crate::routing::learning() || routed(name))
+                && !crate::routing::direct(name) && ((!p.strict && crate::routing::learning()) || routed(name))
         })
 }
 
@@ -520,6 +520,112 @@ fn send_question(p: &mut Pending, original: Vec<u8>, ip: Ipv4Addr, failure: Opti
     used.push(id);
     p.stage = Stage::Tunnel { id, original, ip, failure };
     Ok(())
+}
+
+fn recovery_timer(
+    stage: &Stage, started: Instant, kind: u16, public: bool, strict: bool, doh: bool,
+) -> Recovery {
+    if !can_fallback(strict || doh, public, kind) {
+        return Recovery::Off;
+    }
+    Recovery::Due(if matches!(stage, Stage::Unavailable(_)) { started } else { started + ENCRYPTED_AFTER })
+}
+
+// Only silence and non-truncated SERVFAIL may advance the recovery timer.
+// A real physical answer, including NXDOMAIN or NODATA, keeps its normal path.
+fn retry_resolution(
+    p: &mut Pending, packet: &mut Option<Vec<u8>>, now: Instant,
+    servers: &[(u32, Ipv4Addr)], (fallback, lookups): (Option<Fallback>, &mut Lookups),
+    (used_ids, next_id, upstream): (&mut Vec<u16>, &mut u16, &UdpSocket),
+    permitted: impl Fn(&Pending) -> bool,
+) {
+    let servfail = packet.as_ref().is_some_and(|bytes| bytes[2] & 2 == 0 && bytes[3] & 15 == 2);
+    let silent = packet.is_none() && matches!(p.stage, Stage::Physical(_))
+        && now >= p.retry_at && p.next_server < servers.len();
+    if silent || (servfail && (p.strict || fallback.is_some()) && permitted(p)) {
+        if p.next_server < servers.len()
+            && let Ok((socket, used)) = physical(&servers[p.next_server..], &p.query)
+        {
+            *packet = None;
+            p.stage = Stage::Physical(socket);
+            p.next_server += used;
+            p.poll_slot = usize::MAX;
+            p.retry_at = p.deadline;
+        } else {
+            p.next_server = servers.len();
+            if let Some(failure) = packet.take() {
+                p.stage = Stage::Unavailable(failure);
+            }
+            if let Recovery::Due(at) = &mut p.recovery {
+                *at = now;
+            }
+        }
+    } else if servfail && !p.strict {
+        // With no allowed fallback this is already a terminal failure.
+        p.stage = Stage::Unavailable(packet.take().unwrap());
+        p.recovery = Recovery::Off;
+    }
+    if packet.is_some() || !matches!(p.recovery, Recovery::Due(at) if now >= at) {
+        return;
+    }
+    p.recovery = Recovery::Off;
+    if now >= p.deadline || !permitted(p) {
+        return;
+    }
+    // A required A lookup must not depend on a response from either the
+    // physical resolver or public DoH. Reuse its original verification budget
+    // and transaction table. Once in Tunnel, DoH retries cannot send it again.
+    if p.strict && matches!(p.stage, Stage::Physical(_) | Stage::PhysicalTcp { .. } | Stage::Unavailable(_)) {
+        let _ = send_question(p, Vec::new(), Ipv4Addr::UNSPECIFIED, None, used_ids, next_id, upstream);
+    }
+    if let (Some(resolve), Some(name)) = (fallback, p.domain.as_deref()) {
+        let deadline = p.deadline.min(now + Duration::from_millis(1250));
+        p.recovery = lookups.start(resolve, name, deadline);
+    }
+}
+
+fn recovered_answers(p: &mut Pending, permitted: impl FnOnce(&Pending) -> bool) -> Option<Addresses> {
+    let Recovery::Waiting(rx) = &p.recovery else { return None };
+    let result = match rx.try_recv() {
+        Ok(ips) if permitted(p) => Some(ips),
+        Err(TryRecvError::Empty) => return None,
+        _ => None,
+    };
+    p.recovery = Recovery::Off;
+    if result.is_some() {
+        p.recovered = true;
+    }
+    result
+}
+
+#[cfg(feature = "desktop")]
+fn terminal_failure(p: &Pending, now: Instant, public: impl FnOnce(&str) -> bool) -> Option<&[u8]> {
+    let expired = now >= p.deadline;
+    let failed = match &p.stage {
+        Stage::Physical(_) => expired,
+        Stage::Unavailable(packet) => (expired || matches!(p.recovery, Recovery::Off))
+            && packet[3] & 15 == 2,
+        _ => false,
+    };
+    (failed && !p.strict && !p.diagnostic && !p.recovered && !p.clients.is_empty()
+        && p.kind == 1 && p.domain.as_deref().is_some_and(public)).then_some(&p.wire)
+}
+
+fn tunnel_answer(
+    local: &UdpSocket, p: &mut Pending, packet: &[u8], query: &[u8], decide: &impl Fn(DnsCheck) -> bool,
+) {
+    let Some((code, clean)) = parse_answers(packet, query, &p.wire, p.kind, false) else { return };
+    if p.strict && (code == 3 || (code == 0 && clean.is_empty())) {
+        let packet = response(&p.query, &p.wire, p.kind, code, &[]);
+        deliver(local, &p.clients, &packet);
+        p.clients.clear();
+        p.deadline = Instant::now();
+    } else if code == 0 && !clean.is_empty()
+        && let Stage::Tunnel { ip, failure, original, .. } = &mut p.stage
+    {
+        let (original, ip, failure) = (std::mem::take(original), *ip, *failure);
+        decide_clean(p, original, ip, failure, clean, decide);
+    }
 }
 
 // A public connection can finish verification while Windows is still waiting
@@ -802,11 +908,12 @@ fn forward_udp(
                 });
                 continue;
             }
-            let eligible = can_fallback(fallback.is_some() && !direct && !diagnostic, public_scope, kind);
-            let (stage, next_server, delay) = match physical(servers, query) {
-                Ok((socket, next)) => (Stage::Physical(socket), next, ENCRYPTED_AFTER),
-                Err(_) => (Stage::Unavailable(response(query, &wire, kind, 2, &[])), servers.len(), Duration::ZERO),
+            let (stage, next_server) = match physical(servers, query) {
+                Ok((socket, next)) => (Stage::Physical(socket), next),
+                Err(_) => (Stage::Unavailable(response(query, &wire, kind, 2, &[])), servers.len()),
             };
+            let recovery = recovery_timer(&stage, started, kind,
+                public_scope && !direct && !diagnostic, strict, fallback.is_some());
             pending.push(Pending {
                 tested: Vec::new(),
                 query: query.to_vec(),
@@ -816,9 +923,9 @@ fn forward_udp(
                 clients: vec![Client { addr, id, limit }],
                 deadline: started + DEADLINE,
                 revisions,
-                retry_at: started + if eligible { RETRY_AFTER } else { DEADLINE / 2 },
+                retry_at: started + if matches!(recovery, Recovery::Off) { DEADLINE / 2 } else { RETRY_AFTER },
                 next_server,
-                recovery: if eligible { Recovery::Due(started + delay) } else { Recovery::Off },
+                recovery,
                 recovered: false,
                 strict,
                 diagnostic,
@@ -850,7 +957,7 @@ fn forward_udp(
             tunnel_query[..2].copy_from_slice(&id.to_be_bytes());
             if matches!(p.stage, Stage::Tunnel6 { .. }) {
                 if p.revisions != crate::routing::revisions() { continue; }
-                let Some((code, clean)) = super::parse_answers6(&buf[..len], &tunnel_query, &p.wire) else { continue; };
+                let Some((code, clean)) = super::parse_answers6(&buf[..len], &tunnel_query, &p.wire, false) else { continue; };
                 if code != 0 || clean.is_empty() {
                     let packet = super::response6(&p.query, &p.wire, code, &[]);
                     deliver(&local, &p.clients, &packet);
@@ -861,25 +968,7 @@ fn forward_udp(
                 p.stage = Stage::Await6 { clean, observed: Instant::now() };
                 continue;
             }
-            let Some((code, clean)) =
-                parse_answers(&buf[..len], &tunnel_query, &p.wire, p.kind, false)
-            else {
-                continue;
-            };
-            if p.strict && (code == 3 || (code == 0 && clean.is_empty())) {
-                let packet = response(&p.query, &p.wire, p.kind, code, &[]);
-                deliver(&local, &p.clients, &packet);
-                p.clients.clear();
-                p.deadline = Instant::now();
-                continue;
-            }
-            if code != 0 || clean.is_empty() {
-                continue;
-            }
-            if let Stage::Tunnel { ip, failure, original, .. } = &mut p.stage {
-                let (original, ip, failure) = (std::mem::take(original), *ip, *failure);
-                decide_clean(p, original, ip, failure, clean, &decide);
-            }
+            tunnel_answer(&local, p, &buf[..len], &tunnel_query, &decide);
         }
         used_ids.clear();
         used_ids.extend(pending.iter().filter_map(|p| match &p.stage {
@@ -898,18 +987,11 @@ fn forward_udp(
             if !same_identity(p.revisions, p.strict, crate::routing::revisions(), strict_now) {
                 let retry = response(&p.query, &p.wire, p.kind, 2, &[]);
                 deliver(&local, &p.clients, &retry);
-                remove = true;
-            } else if Instant::now() >= p.deadline {
-                // Record only terminal timeouts or SERVFAIL for ordinary
-                // public A lookups, never policy refusals or synthetic renewals.
-                #[cfg(feature = "desktop")]
-                if !p.strict && !p.clients.is_empty() && p.kind == 1
-                    && (matches!(p.stage, Stage::Physical(_))
-                        || matches!(&p.stage, Stage::Unavailable(packet) if packet[3] & 15 == 2))
-                    && p.domain.as_deref().is_some_and(crate::routing::external_allowed)
-                {
-                    super::diagnostic::failed(&p.wire);
-                }
+                pending.swap_remove(i);
+                continue;
+            }
+            let now = Instant::now();
+            if now >= p.deadline {
                 match &p.stage {
                     Stage::Unavailable(original)
                     | Stage::Observe6 { original, .. }
@@ -940,7 +1022,7 @@ fn forward_udp(
                 };
                 if let Some((id, packet)) = probe6 {
                     if let Some(packet) = packet
-                        && let Some((0, clean)) = super::parse_answers6(&packet, &p.query, &p.wire)
+                        && let Some((0, clean)) = super::parse_answers6(&packet, &p.query, &p.wire, true)
                         && !clean.is_empty()
                     {
                         let (tx, rx) = mpsc::sync_channel(1);
@@ -984,63 +1066,21 @@ fn forward_udp(
                     },
                     _ => None,
                 };
-                // Never override an authoritative negative, NODATA, a split-horizon
-                // answer, a local name, or a deliberate exclusion. Only transient
-                // server failure and silence are candidates for encrypted recovery.
-                let servfail = physical_reply.as_ref().is_some_and(|bytes| {
-                    bytes[2] & 2 == 0 && bytes[3] & 15 == 2
-                }) && fallback.is_some() && can_recover(p, &routed);
-                let silent = physical_reply.is_none() && matches!(p.stage, Stage::Physical(_))
-                    && Instant::now() >= p.retry_at && p.next_server < servers.len();
-                if servfail || silent {
-                    if let Ok((socket, used)) = physical(&servers[p.next_server..], &p.query) {
-                        physical_reply = None;
-                        p.stage = Stage::Physical(socket);
-                        p.next_server += used;
-                        p.poll_slot = usize::MAX;
-                        p.retry_at = p.deadline;
+                retry_resolution(p, &mut physical_reply, now, servers,
+                    (fallback, &mut lookups), (&mut used_ids, &mut next_id, &upstream),
+                    |p| can_recover(p, &routed));
+                if physical_reply.is_none() && let Some(ips) = recovered_answers(p, |p| can_recover(p, &routed)) {
+                    if let Stage::Tunnel { original, ip, failure, .. } = &mut p.stage {
+                        let (bytes, ip, failure) = (std::mem::take(original), *ip, *failure);
+                        decide_clean(p, bytes, ip, failure, ips, &decide);
                     } else {
-                        p.next_server = servers.len();
-                        if let Some(failure) = physical_reply.take() {
-                            p.stage = Stage::Unavailable(failure);
-                        }
-                        if let Recovery::Due(at) = &mut p.recovery {
-                            *at = Instant::now();
-                        }
-                    }
-                }
-                if physical_reply.is_none() {
-                    if let Recovery::Due(at) = p.recovery && Instant::now() >= at {
-                        p.recovery = match (fallback, p.domain.as_deref()) {
-                            (Some(resolve), Some(name)) if can_recover(p, &routed) => {
-                                let deadline = p.deadline.min(Instant::now() + Duration::from_millis(1250));
-                                lookups.start(resolve, name, deadline)
-                            }
-                            _ => Recovery::Off,
-                        };
-                    }
-                    if let Recovery::Waiting(rx) = &p.recovery {
-                        match rx.try_recv() {
-                            Ok(ips) if can_recover(p, &routed) => {
-                                p.recovery = Recovery::Off;
-                                if let Stage::Tunnel { original, ip, failure, .. } = &mut p.stage {
-                                    let (bytes, ip, failure) = (std::mem::take(original), *ip, *failure);
-                                    p.recovered = true;
-                                    decide_clean(p, bytes, ip, failure, ips, &decide);
-                                } else {
-                                    p.recovered = true;
-                                    physical_reply = Some(response(&p.query, &p.wire, 1, 0, &ips));
-                                }
-                            }
-                            Err(TryRecvError::Empty) => {}
-                            _ => p.recovery = Recovery::Off,
-                        }
+                        physical_reply = Some(response(&p.query, &p.wire, 1, 0, &ips));
                     }
                 }
                 if let Some(original) = physical_reply {
                     let truncated = u16_at(&original, 2).is_some_and(|flags| flags & 0x0200 != 0);
                     if !p.diagnostic && !truncated && p.kind == 28 && !p.strict && family.0
-                        && let Some((0,clean))=super::parse_answers6(&original,&p.query,&p.wire)
+                        && let Some((0,clean))=super::parse_answers6(&original,&p.query,&p.wire,true)
                         && !clean.is_empty() {
                         let (reply,rx)=mpsc::sync_channel(1);
                         let now = Instant::now();
@@ -1289,6 +1329,13 @@ fn forward_udp(
                 }
             }
             if remove {
+                // Count once per completed question, not once per attempt or subscriber.
+                #[cfg(feature = "desktop")]
+                if let Some(wire) = terminal_failure(p, now, |name| {
+                    crate::routing::external_allowed(name) && !crate::routing::direct(name)
+                }) {
+                    super::diagnostic::failed(wire);
+                }
                 pending.swap_remove(i);
             } else {
                 i += 1;

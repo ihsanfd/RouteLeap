@@ -12,7 +12,7 @@ pub(crate) mod trace;
 #[cfg(feature = "desktop")]
 pub use comparison::{refresh_network, revoke_network};
 #[cfg(feature = "desktop")]
-pub use trace::{begin_attempt, finish_connection_attempt, manual_stop, repaired};
+pub use trace::{begin_attempt, begin_restore, finish_connection_attempt, manual_stop, repaired};
 #[cfg(feature = "desktop")]
 pub use diagnostics::{
     Https, NetworkChecks, NetworkFailure, Timed, WindowsDns, inspect_local, inspect_network,
@@ -133,6 +133,7 @@ enum Status {
     NoHttp,
     Resolution,
     Conflict,
+    Skipped,
     Cancelled,
 }
 impl Status {
@@ -159,6 +160,7 @@ impl Status {
             Self::NoHttp => "no-http",
             Self::Resolution => "dns",
             Self::Conflict => "shared-ip",
+            Self::Skipped => "skipped",
             Self::Cancelled => "cancelled",
         }
     }
@@ -199,7 +201,7 @@ struct State {
     status: Status,
     aaaa: Option<bool>,
     tunnel6: Option<bool>,
-    cooldown: Option<Instant>,
+    cooldowns: BTreeMap<String, Instant>,
     inspection: Option<Inspection>,
     failures: BTreeMap<routing::Key, (u8, Instant)>,
 }
@@ -221,6 +223,63 @@ impl State {
 
     fn current(&self, ticket: u64) -> bool {
         self.ticket == Some(ticket) && self.status == Status::Inspecting
+    }
+
+    fn cooling(&self, name: &str, now: Instant) -> bool {
+        self.cooldowns.get(name).is_some_and(|&until| now < until)
+    }
+
+    // Retry-After belongs to the actual HTTPS destination, not to a session
+    // or a type of check. Keep it across reconnects, but bound retained names.
+    fn backoff(&mut self, name: &str, inspection: Inspection, now: Instant) {
+        const LIMIT: usize = 4096;
+        let delay = match inspection.retry_after {
+            Some(delay) => delay.min(Duration::from_secs(31_536_000)),
+            None if inspection.code == Some(429) => Duration::from_secs(60),
+            None => return,
+        };
+        self.cooldowns.retain(|_, until| *until > now);
+        if delay.is_zero() { return; }
+        if self.cooldowns.len() == LIMIT
+            && let Some((first, _)) = self.cooldowns.iter().min_by_key(|(_, until)| **until)
+        {
+            let first = first.clone();
+            self.cooldowns.remove(&first);
+        }
+        self.cooldowns.insert(name.to_owned(), now + delay);
+    }
+
+    fn admit(&mut self, target: Option<routing::Key>, now: Instant) -> io::Result<()> {
+        static NONCE: AtomicU64 = AtomicU64::new(1);
+        if self.status == Status::Inspecting
+            || target.as_ref().is_some_and(|key| !key.app && self.cooling(&key.name, now))
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.stop_observation();
+        #[cfg(feature = "desktop")]
+        if target.is_some() {
+            self.overview.visible = false;
+        }
+        let ticket = NONCE.fetch_add(1, Ordering::Relaxed);
+        if let Some(key @ routing::Key { app: true, .. }) = target {
+            self.observation = Some(observation::AppCheck::new(key, ticket, now));
+        } else {
+            self.pending = Some(target.map(|key| key.name));
+            self.ticket = Some(ticket);
+        }
+        self.aaaa = None;
+        self.inspection = None;
+        self.status = Status::Inspecting;
+        Ok(())
+    }
+
+    fn end_attempt(&mut self, ticket: u64, status: Status) -> bool {
+        if !self.current(ticket) { return false; }
+        self.pending = None;
+        self.ticket = None;
+        self.status = status;
+        true
     }
 }
 
@@ -282,7 +341,6 @@ pub(crate) fn ipv6_support(supported: bool) {
 
 /// The desktop can request only an existing rule or the connection check.
 pub fn request(target: Option<routing::Key>, #[cfg(feature = "desktop")] consent: u64) -> io::Result<()> {
-    static NONCE: AtomicU64 = AtomicU64::new(1);
     if let Some(key) = &target
         && ((key.app && key.hash.is_none())
             || !routing::snapshot().routes.iter().any(|r| r.key() == *key))
@@ -306,27 +364,12 @@ pub fn request(target: Option<routing::Key>, #[cfg(feature = "desktop")] consent
     if s.overview.busy() {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    if s.status == Status::Inspecting || s.cooldown.is_some_and(|until| Instant::now() < until) {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
-    s.cooldown = None;
-    s.stop_observation();
-    #[cfg(feature = "desktop")]
-    if target.is_some() {
-        s.overview.visible = false;
-    }
-    let ticket = NONCE.fetch_add(1, Ordering::Relaxed);
-    if let Some(key @ routing::Key { app: true, .. }) = target {
-        s.observation = Some(observation::AppCheck::new(key, ticket, Instant::now()));
-    } else {
-        s.pending = Some(target.map(|key| key.name));
-        s.ticket = Some(ticket);
-    }
-    s.aaaa = None;
-    s.inspection = None;
-    s.status = Status::Inspecting;
+    s.admit(target, Instant::now())?;
     changed();
     Ok(())
+}
+pub(crate) fn cooling(name: &str) -> bool {
+    lock_state().cooling(name, Instant::now())
 }
 pub(crate) fn next() -> Option<(u64, Option<String>)> {
     let mut s = state();
@@ -386,6 +429,7 @@ pub(crate) fn clear_warnings() {
 pub(crate) fn finish(
     ticket: u64,
     target: Option<&str>,
+    destination: &str,
     inspection: Inspection,
     proof: bool,
     aaaa: Option<bool>,
@@ -401,14 +445,7 @@ pub(crate) fn finish(
         return;
     }
     s.ticket = None;
-    if inspection.code == Some(429) || inspection.retry_after.is_some() {
-        let now = Instant::now();
-        let delay = inspection.retry_after.unwrap_or(Duration::from_secs(60));
-        s.cooldown = Some(
-            now.checked_add(delay)
-                .unwrap_or(now + Duration::from_secs(31_536_000)),
-        );
-    }
+    s.backoff(destination, inspection, Instant::now());
     s.status = status;
     s.aaaa = aaaa;
     s.inspection = Some(inspection);
@@ -427,13 +464,10 @@ pub(crate) fn finish(
     changed();
 }
 fn end_attempt(ticket: u64, status: Status) {
-    let mut s = state();
-    if s.current(ticket) {
-        s.pending = None;
-        s.ticket = None;
-        s.status = status;
-        changed();
-    }
+    if state().end_attempt(ticket, status) { changed(); }
+}
+pub(crate) fn skipped(ticket: u64) {
+    end_attempt(ticket, Status::Skipped);
 }
 pub(crate) fn unresolved(ticket: u64) {
     end_attempt(ticket, Status::Resolution);
@@ -609,6 +643,10 @@ pub fn message(english: bool) -> String {
         Status::Conflict => tr(
             "Bu adres doğrudan bağlantıyla paylaşılıyor. Güvenlik için yol değiştirilmedi.",
             "Address shared with a direct connection. Route unchanged.",
+        ),
+        Status::Skipped => tr(
+            "Uygun kontrol hedefi yok. Denetim atlandı; DNS ve tünel durumu ölçülmedi.",
+            "No eligible control is available. Check skipped; DNS and tunnel health were not measured.",
         ),
         Status::Cancelled => tr("Denetim durduruldu.", "Check cancelled."),
     };

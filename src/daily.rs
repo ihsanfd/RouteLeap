@@ -181,13 +181,11 @@ impl Controller {
         None
     }
 
-    fn attempt(&self, a: &Attempt) -> Result<(), Fault> {
-        if a.gate == Gate::Reconcile {
-            let verify = || {
-                automatic::service_ready()?;
-                if a.repair { split::reconcile() } else { split::cleanup_ready() }
-            };
-            verify().map_err(|e| Fault::blocked(e.kind(), Failure::Cleanup))?;
+    fn attempt(&self, a: &mut Attempt) -> Result<(), Fault> {
+        if a.preflight(|repair| {
+            automatic::service_ready()?;
+            if repair { split::reconcile() } else { split::cleanup_ready() }
+        })? {
             record(Event::Cleanup, a.id, 1);
         }
         let profile_fault = |e| profile_error(e, self.lock().snapshot(now()).outage_secs);
@@ -219,8 +217,11 @@ impl Controller {
             target, port: a.port, resolve, peer_addresses, fallback: doh::fallback, prewarm: doh::prewarm,
             stop: &a.stop, resumes: &RESUMES,
             publish: &|sample| {
-                let stats = sample.unwrap_or_default();
                 let mut plan = self.lock();
+                let Some(stats) = sample else {
+                    plan.draining(a, now());
+                    return;
+                };
                 let health = stats.health;
                 let old = plan.view.session.health;
                 let changed = health.proof.is_some() && health.proof != old.proof;
@@ -253,27 +254,24 @@ impl Controller {
 
     fn run(self: Arc<Self>) {
         let random = RandomState::new();
-        while let Some(attempt) = self.next() {
+        while let Some(mut attempt) = self.next() {
             let id = attempt.id;
             routeleap::doctor::begin_attempt(id, attempt.retries);
-            let mut reconciliation = None;
             record(Event::Attempt, id, attempt.port as u64);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt(&attempt)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt(&mut attempt)));
             let mut failure = result.unwrap_or_else(|_| Err(Fault::blocked(io::ErrorKind::Other, Failure::Cleanup))).err();
-            if failure.is_some_and(|f| matches!(f.failure, Failure::Cleanup | Failure::RollbackUnconfirmed))
-                && attempt.gate != Gate::Reconcile {
+            let reconciliation = attempt.reconcile_failure(failure, || {
+                self.lock().draining(&attempt, now());
                 record(Event::Cleanup, id, 0);
-                // On lost worker/guardian proof, reconcile once. Never cycle a
-                // failed cleanup or force-stop another consumer's driver.
-                reconciliation = Some(split::reconcile().is_ok());
-                if reconciliation == Some(true) {
-                    record(Event::Cleanup, id, 1);
-                    failure = Some(if failure.is_some_and(|f| f.failure == Failure::RollbackUnconfirmed) {
-                        Fault::blocked(io::ErrorKind::Other, Failure::Uncertain)
-                    } else {
-                        fault(io::ErrorKind::BrokenPipe.into())
-                    });
-                }
+                split::reconcile().is_ok()
+            });
+            if reconciliation == Some(true) {
+                record(Event::Cleanup, id, 1);
+                failure = Some(if failure.is_some_and(|f| f.failure == Failure::RollbackUnconfirmed) {
+                    Fault::blocked(io::ErrorKind::Other, Failure::Uncertain)
+                } else {
+                    fault(io::ErrorKind::BrokenPipe.into())
+                });
             }
             if let Some(f) = failure {
                 record(Event::Failure, id, (f.failure as u64) << 32 | f.kind as u64);
@@ -292,6 +290,19 @@ impl Controller {
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resume { Login, Recovery, Update }
+
+impl Resume {
+    // Only a live, committed replacement may continue with sign-in disabled.
+    // Never migrate an old selected slot during that handoff.
+    fn read<T>(self, mode: login::Status, load: impl FnOnce(bool) -> T) -> Option<T> {
+        if self != Self::Update && mode == login::Status::Off { return None; }
+        Some(load(self != Self::Update && mode == login::Status::Automatic))
+    }
+}
+
 
 pub(crate) struct Engine {
     thread: Option<JoinHandle<()>>,
@@ -337,25 +348,35 @@ impl Engine {
         self.request(Some(target), Event::Connect)
     }
 
-    pub(crate) fn ensure_connected(&mut self, sign_in: bool) -> io::Result<()> {
+    pub(crate) fn update_wanted(&self) -> bool {
+        self.controller.lock().requested_profile().is_some()
+    }
+
+    pub(crate) fn ensure_connected(&mut self, source: Resume) -> io::Result<()> {
         let view = self.controller.lock().view;
         if view.wanted || view.manually_stopped { return Ok(()); }
-        let origin = if sign_in { Event::Login }
-            else if std::env::args_os().nth(1).is_some_and(|s| s.to_string_lossy().starts_with("--first-launch=")) { Event::Update }
-            else { Event::Recover };
-        let mode = match status() {
-            Ok(login::Status::Off) => return Ok(()),
-            Ok(mode) => mode,
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => return self.request(None, origin),
-            Err(e) => return Err(e),
+        let origin = match source {
+            Resume::Login => Event::Login, Resume::Recovery => Event::Recover, Resume::Update => Event::Update,
         };
-        let target = match profiles::intent(mode == login::Status::Automatic) {
+        let mode = if source == Resume::Update {
+            // Same shell identity, installation and reparse checks as login.
+            login::automatic("status", &installed()?)?
+        } else {
+            match status() {
+                Ok(mode) => mode,
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => return self.request(None, origin),
+                Err(e) => return Err(e),
+            }
+        };
+        let Some(intent) = source.read(mode, profiles::intent) else { return Ok(()) };
+        let target = match intent {
             Ok(intent) if intent.target.is_none() => {
                 self.controller.lock().view.manually_stopped = true;
                 record(Event::Disabled, view.generation, 0);
                 return Ok(());
             }
             Ok(intent) => intent.target,
+            Err(error) if source == Resume::Update => return Err(error),
             Err(_) => None, // Profile store may not be mounted yet. The controller rechecks it.
         };
         self.request(target, origin)

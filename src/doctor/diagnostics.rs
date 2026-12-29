@@ -311,11 +311,13 @@ pub(super) struct Overview {
     running: Option<Mode>,
     local: Option<Local>,
     checks: NetworkChecks,
+    previous: Option<NetworkChecks>,
 }
 impl Overview {
     pub(super) fn invalidate(&mut self, network: u64) {
         self.running = None;
         self.local = None;
+        self.previous = None;
         self.checks = NetworkChecks {
             network, generation: self.checks.generation.wrapping_add(1), ..Default::default()
         };
@@ -343,8 +345,31 @@ impl Overview {
         self.checks.generation == generation && self.running == Some(mode)
     }
 
-    fn network_result(&mut self, generation: u64) -> Option<&mut NetworkChecks> {
-        self.current(generation, Mode::Network).then_some(&mut self.checks)
+    fn measured(&mut self, round: Round) {
+        self.previous = None;
+        self.checks.apply(round);
+    }
+
+    fn finish_network(&mut self, generation: u64, result: io::Result<Option<Round>>) -> io::Result<Round> {
+        if !self.current(generation, Mode::Network) { return Err(io::ErrorKind::Interrupted.into()); }
+        self.running = None;
+        match result {
+            Ok(Some(round)) if round.measured() => {
+                self.measured(round);
+                Ok(round)
+            }
+            missing => {
+                // Keep the dated sample in the report, never as the answer
+                // to this request or as fresh evidence on the home screen.
+                if self.previous.is_none() {
+                    let prior = self.checks;
+                    self.previous = Some(NetworkChecks { last_failure: None, ..prior });
+                    self.checks = NetworkChecks { generation, network: prior.network,
+                        last_failure: prior.last_failure, ..Default::default() };
+                }
+                Err(missing.err().unwrap_or_else(|| io::ErrorKind::NotFound.into()))
+            }
+        }
     }
 
     pub(super) fn description(&self, en: bool, connected: bool) -> String {
@@ -381,7 +406,13 @@ impl Overview {
         }
         report.push_str("\r\n");
         report.push_str(&self.checks.description(en));
-        if self.checks.windows_dns.is_none() && self.running.is_none() {
+        if let Some(previous) = self.previous {
+            report.push_str(tr(en, "\r\nSon ağ testinde yeni ölçüm alınamadı.", "\r\nNo new measurement from the last network test."));
+            if previous.windows_dns.is_some() {
+                report.push_str(tr(en, "\r\nÖnceki ölçüm:\r\n", "\r\nPrevious measurement:\r\n"));
+                report.push_str(&previous.description(en));
+            }
+        } else if self.checks.windows_dns.is_none() && self.running.is_none() {
             report.push_str(tr(en, "\r\nİnternet erişimini sınamak için izinli ağ testini seçin.",
                 "\r\nSelect the optional network test to check Internet access."));
         } else if self.checks.problem() {
@@ -403,8 +434,8 @@ pub fn network_checks() -> NetworkChecks {
 
 pub(crate) fn publish(generation: u64, round: Round) {
     let mut s = state();
-    if s.overview.checks.generation == generation {
-        s.overview.checks.apply(round);
+    if s.overview.checks.generation == generation && round.measured() {
+        s.overview.measured(round);
         changed();
     }
 }
@@ -457,27 +488,11 @@ pub fn inspect_local() -> io::Result<()> {
 /// neither probe writes tunnel evidence or changes any route.
 pub fn inspect_network(consent: u64) -> io::Result<()> {
     let (generation, connected) = start(Mode::Network, Some(consent))?;
-    let result = run_controls(generation, connected);
+    let result = Scope::capture(false).ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))
+        .and_then(|scope| Batch::filtered(scope, connected, || !state().overview.current(generation, Mode::Network)));
     let mut s = state();
-    if !s.overview.current(generation, Mode::Network) {
-        return Ok(());
-    }
-    s.overview.running = None;
+    let outcome = s.overview.finish_network(generation, result);
+    if let Ok(round) = &outcome { trace::manual(*round); }
     changed();
-    result
-}
-
-fn run_controls(generation: u64, connected: bool) -> io::Result<()> {
-    let Some(scope) = Scope::capture(false) else { return Ok(()) };
-    let filters = crate::tunnel::filters::Rules::load()?;
-    let batch = Batch::begin(scope, connected, |name| !filters.blocks(name));
-    let Some(round) = batch.and_then(|b| b.wait(|| !state().overview.current(generation, Mode::Network))) else {
-        return Ok(());
-    };
-    let mut s = state();
-    if let Some(checks) = s.overview.network_result(generation) && scope.current() {
-        checks.apply(round);
-        trace::manual(round);
-    }
-    Ok(())
+    outcome.map(|_| ())
 }

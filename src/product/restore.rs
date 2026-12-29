@@ -16,8 +16,11 @@ pub(super) unsafe fn render(hwnd: HWND, app: &App) {
     unsafe { text(GetDlgItem(hwnd, RECOVER as _), caption); }
 }
 
-fn result(clean: bool) -> &'static str {
-    if clean {
+fn result(clean: bool, scheduled: bool) -> &'static str {
+    if clean && scheduled {
+        tr("RouteLeap’in geçici kuralları kaldırıldı veya zaten yoktu. İzin verdiğin DNS ve HTTPS kontrolü planlandı. İnternet erişimi için sonucu Bağlantı Doktoru’ndan kontrol et.",
+            "RouteLeap temporary rules were removed or already absent. The DNS and HTTPS recheck you authorized was scheduled. See Connection Doctor for the result.")
+    } else if clean {
         tr("RouteLeap’in geçici kuralları kaldırıldı veya zaten yoktu. İnternet erişimi sınanmadı. İstersen Bağlantı Doktoru’ndan ağ testini çalıştır.",
             "RouteLeap temporary rules were removed or already absent. Internet access was not tested. You can run the network test in Connection Doctor.")
     } else {
@@ -51,11 +54,11 @@ pub(super) unsafe fn poll(hwnd: HWND, app: &App) {
     // Even a no-op cleanup from Off must re-enable Connect.
     app.last.set(None);
     routeleap::doctor::invalidate_checks();
-    routeleap::doctor::repaired(clean);
+    let scheduled = routeleap::doctor::repaired(clean);
     unsafe {
         render(hwnd, app);
         refresh(hwnd, app);
         show(hwnd);
-        message(hwnd, result(clean), MB_OK | if clean { MB_ICONINFORMATION } else { MB_ICONWARNING });
+        message(hwnd, result(clean, scheduled), MB_OK | if clean { MB_ICONINFORMATION } else { MB_ICONWARNING });
     }
 }

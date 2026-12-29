@@ -99,6 +99,7 @@ pub(super) fn load(feed: &Feed) -> io::Result<Cache> {
     };
     if data["repo"] == feed.repo {
         cache.attempted = data["attempted"].as_u64().unwrap_or_default();
+        cache.needs_check = data["needs_check"] == true;
         if let Some(list) = data["listing"].as_object() {
             let tag = |field: &str| {
                 list.get(field)
@@ -128,7 +129,8 @@ pub(super) fn save(feed: &Feed, cache: &Cache) -> io::Result<()> {
             "beta": list.beta.as_ref().map(|r| &r.tag),
         })
     });
-    let data = json!({"repo": feed.repo, "beta": cache.beta, "attempted": cache.attempted, "listing": listing});
+    let data = json!({"repo": feed.repo, "beta": cache.beta, "attempted": cache.attempted,
+        "listing": listing, "needs_check": cache.needs_check});
     let temp = dir.join(format!(
         "{CACHE}-{}-{}.tmp",
         std::process::id(),
@@ -183,7 +185,8 @@ pub(super) fn stage(
     // Use a fresh directory, not a shared Downloads folder or an inherited TEMP
     // override. Setup normally closes the desktop; any orphan belongs in Temp.
     let (temp, _locks) = directory(&feed.base, "Temp")?;
-    let dir = temp.join(format!("RouteLeap-{:032x}", nonce()?));
+    let id = nonce()?;
+    let dir = temp.join(format!("RouteLeap-{id:032x}"));
     fs::create_dir(&dir)?;
     let guard = lock_dir(&dir)?;
     let path = dir.join(name);
@@ -217,7 +220,7 @@ pub(super) fn stage(
         launch(&path)
     })();
     drop(guard);
-    let _ = crate::update_residue::cleanup(&feed.base);
+    let _ = crate::update_residue::cleanup_download(&feed.base, id);
     result
 }
 

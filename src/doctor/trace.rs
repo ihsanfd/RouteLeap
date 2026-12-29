@@ -4,6 +4,16 @@
 use super::{changed, comparison::{self, Batch, Path, Round, Scope}, diagnostics};
 use std::{fmt::Write, sync::Mutex, time::{Duration, Instant}};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Recheck {
+    #[default]
+    Ready,
+    AwaitingRepair,
+    Scheduled,
+    Unavailable,
+    Closed,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Attempt {
     id: u64,
@@ -16,6 +26,7 @@ struct Attempt {
     active: Option<Round>,
     repeat: Option<Round>,
     restored: Option<Round>,
+    recheck: Recheck,
     manual: Option<Round>,
     preparation: Option<Duration>,
     physical: Option<bool>,
@@ -29,10 +40,11 @@ struct Attempt {
 }
 static LAST: Mutex<Option<Attempt>> = Mutex::new(None);
 
-fn set(f: impl FnOnce(&mut Attempt)) {
+fn set<T>(f: impl FnOnce(&mut Attempt) -> T) -> T {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    f(last.get_or_insert_with(Attempt::default));
+    let result = f(last.get_or_insert_with(Attempt::default));
     changed();
+    result
 }
 fn get() -> Attempt { LAST.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default() }
 impl Attempt {
@@ -43,6 +55,45 @@ impl Attempt {
         if self.retried_cleanup == Some(false) { return Some(false); }
         if self.retried_cleanup == Some(true) { return Some(true); }
         Some(self.local? && self.effective? && self.exited? && self.released?)
+    }
+
+    fn begin_restore(&mut self, connected: bool) {
+        // An old attempt can remain visible while Off. Only a live session
+        // whose temporary policy was actually armed can defer a return test.
+        self.recheck = if connected && self.at[2].is_some() && self.recheck == Recheck::Ready
+            && self.restored.is_none() {
+            Recheck::AwaitingRepair
+        } else {
+            Recheck::Closed
+        };
+    }
+
+    fn repaired(&mut self, clean: bool) -> bool {
+        self.retried_cleanup = Some(clean);
+        if clean { self.local = Some(true); self.effective = Some(true); }
+        let deferred = clean && self.recheck == Recheck::AwaitingRepair && self.restored.is_none();
+        if !deferred { self.recheck = Recheck::Closed; }
+        self.restored = None;
+        self.at[9] = None;
+        self.mark(8);
+        deferred
+    }
+
+    fn reserve(&mut self, source: Recheck) -> bool {
+        if self.recheck != source || self.at[2].is_none() || self.clean() != Some(true)
+            || self.restored.is_some() { return false; }
+        self.recheck = Recheck::Scheduled;
+        true
+    }
+
+    fn complete(&mut self, id: u64, round: Option<Round>) -> bool {
+        if self.id != id || self.recheck != Recheck::Scheduled { return false; }
+        self.restored = round;
+        self.recheck = if round.is_some() {
+            self.mark(9);
+            Recheck::Closed
+        } else { Recheck::Unavailable };
+        true
     }
 }
 
@@ -78,40 +129,47 @@ pub(super) fn cleanup() -> Option<bool> { get().clean() }
 
 // A delayed recheck cannot hold up Stop, uninstall, the retry controller or
 // a new connection. Do not start a second check on duplicate Stop/restore.
-fn recheck(id: u64) {
-    let Some(scope) = Scope::capture(false) else { return };
-    let a = get();
-    if a.id != id || a.clean() != Some(true) || a.restored.is_some()
-        || a.scope.is_some_and(|old| !old.same_network(scope)) { return; }
+fn recheck(id: u64, source: Recheck) -> bool {
+    let Some(scope) = Scope::capture(false) else { return false };
     let generation = super::network_checks().generation;
-    let _ = std::thread::Builder::new().name("routeleap-after".into()).spawn(move || {
-        let cancelled = || get().id != id || super::network_checks().generation != generation;
-        if cancelled() || !scope.current() { return; }
-        let Some(round) = Batch::begin(scope, false, |_| true).and_then(|b| b.wait(cancelled)) else { return };
-        if !scope.current() || cancelled() { return; }
-        set(|a| if a.id == id { a.restored = Some(round); a.mark(9); });
-        diagnostics::publish(generation, round);
+    if !set(|a| a.id == id && a.scope.is_none_or(|old| old.same_network(scope)) && a.reserve(source)) {
+        return false;
+    }
+    let job = std::thread::Builder::new().name("routeleap-after".into()).spawn(move || {
+        let cancelled = || {
+            let a = get();
+            a.id != id || a.recheck != Recheck::Scheduled || super::network_checks().generation != generation
+        };
+        let round = Batch::filtered(scope, false, cancelled).ok().flatten();
+        if set(|a| a.complete(id, round)) && let Some(round) = round {
+            diagnostics::publish(generation, round);
+        }
     });
+    if job.is_err() { set(|a| a.complete(id, None)); }
+    job.is_ok()
 }
 
 pub fn finish_connection_attempt(id: u64, reconciliation: Option<bool>, manual: bool, scheduled: bool) {
     set(|a| if a.id == id {
         a.mark(7);
         a.reconnect = Some(scheduled);
-        a.retried_cleanup = reconciliation;
-        if reconciliation == Some(true) { a.local = Some(true); a.effective = Some(true); }
+        // Restore may already have finished after the controller drained.
+        if a.recheck == Recheck::Ready {
+            a.retried_cleanup = reconciliation;
+            if reconciliation == Some(true) { a.local = Some(true); a.effective = Some(true); }
+        }
         a.mark(8);
     });
     let a = get();
-    if a.id == id && reconciliation == Some(false) {
+    if a.id == id && a.recheck == Recheck::Ready && reconciliation == Some(false) {
         // A lost acknowledgement isn't enough to say which side failed.
         inspect_residuals(id);
     }
-    if let Some(round) = a.restored && a.id == id && !scheduled
+    if a.recheck == Recheck::Ready && let Some(round) = a.restored && a.id == id && !scheduled
         && let (Some(before), Some(now)) = (a.scope, Scope::capture(false)) && before.same_network(now) {
         diagnostics::publish(super::network_checks().generation, round);
     }
-    if manual && !scheduled { recheck(id); }
+    if manual && !scheduled && a.recheck == Recheck::Ready { recheck(id, Recheck::Ready); }
 }
 fn inspect_residuals(id: u64) {
     let _ = std::thread::Builder::new().name("routeleap-inventory".into()).spawn(move || {
@@ -123,14 +181,16 @@ fn inspect_residuals(id: u64) {
         }
     });
 }
-pub fn repaired(clean: bool) {
-    set(|a| {
-        a.retried_cleanup = Some(clean);
-        if clean { a.local = Some(true); a.effective = Some(true); }
-        a.restored = None;
-        a.mark(8);
-    });
-    if clean { recheck(get().id); } else { inspect_residuals(get().id); }
+pub fn begin_restore() {
+    let connected = super::state().connected;
+    set(|a| a.begin_restore(connected));
+}
+
+/// The result indicates scheduling, not whether the Internet was reachable.
+pub fn repaired(clean: bool) -> bool {
+    let (id, deferred) = set(|a| (a.id, a.repaired(clean)));
+    if !clean { inspect_residuals(id); }
+    deferred && recheck(id, Recheck::AwaitingRepair)
 }
 
 fn yn(v: Option<bool>, en: bool) -> &'static str {
@@ -163,7 +223,8 @@ fn describe(a: &Attempt, en: bool) -> String {
         a.verified.map_or_else(|| "?".into(), |t| format!("{} {}", t.elapsed().as_secs(), tr("sn önce", "s ago"))));
     if let Some(delay) = a.preparation { let _ = write!(s, "\r\n{}: {} ms", tr("Hazırlığa ek bekleme", "Additional preparation wait"), delay.as_millis()); }
     for (label, stage) in [(tr("Önce", "Before"), a.baseline), (tr("Etkin", "Active"), a.active),
-        (tr("Tekrar", "Repeat"), a.repeat), (tr("Geri alma sonrası", "After removal"), a.restored), (tr("Elle test", "Manual"), a.manual)] {
+        (tr("Tekrar", "Repeat"), a.repeat), (tr("Geri alma sonrası", "After removal"), a.restored),
+        (tr("Son elle ölçüm", "Last manual measurement"), a.manual)] {
         let _ = write!(s, "\r\n{label}: ");
         let Some(round) = stage else { s.push('?'); continue };
         let _ = write!(s, "{} ms · NCSI {}", round.elapsed.as_millis(), yn(round.hint, en));
@@ -186,6 +247,10 @@ fn describe(a: &Attempt, en: bool) -> String {
     }
     if a.clean() == Some(true) {
         let result = match a.restored {
+            None if a.recheck == Recheck::Scheduled =>
+                tr("Temizlik tamam · DNS ve HTTPS kontrolü planlandı", "Cleanup complete · DNS and HTTPS recheck scheduled"),
+            None if a.recheck == Recheck::Unavailable =>
+                tr("Temizlik tamam · dönüş kontrolünde ölçüm alınamadı", "Cleanup complete · no return measurement available"),
             None => tr("Temizlik tamam · internet ölçülmedi", "Cleanup complete · Internet not measured"),
             Some(r) if (0..2).any(|f| r.pair(f).iter().all(|s| s.verified())) =>
                 tr("Temizlik tamam · iki Windows DNS ve HTTPS kontrolü başarılı", "Cleanup complete · both Windows DNS and HTTPS controls passed"),

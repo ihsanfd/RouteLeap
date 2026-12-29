@@ -157,14 +157,20 @@ pub(crate) fn diagnostic_pair() -> (io::Result<Option<bool>>, io::Result<Option<
 // for a single name (including retries) are not a resolver-wide failure.
 #[cfg(feature = "desktop")]
 #[derive(Default)]
-struct Failures {
+pub(super) struct Failures {
     first: Option<(u64, Instant)>,
     several: bool,
 }
 
 #[cfg(feature = "desktop")]
 impl Failures {
-    fn failed(&mut self, key: u64, now: Instant) {
+    pub(super) fn several_since(&self, start: Instant, now: Instant) -> bool {
+        self.several && self.first.is_some_and(|(_, at)| {
+            at >= start && now.duration_since(at) < Duration::from_secs(6)
+        })
+    }
+
+    pub(super) fn failed(&mut self, key: u64, now: Instant) {
         match self.first {
             Some((prior, at)) if now.duration_since(at) < Duration::from_secs(6) => self.several |= key != prior,
             _ => { self.first = Some((key, now)); self.several = false; }
@@ -175,9 +181,7 @@ impl Failures {
 #[cfg(feature = "desktop")]
 pub(crate) fn failures_since(start: Instant) -> bool {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|active| {
-        active.failures.several && active.failures.first.is_some_and(|(_, at)| {
-            at >= start && at.elapsed() < Duration::from_secs(6)
-        })
+        active.failures.several_since(start, Instant::now())
     })
 }
 

@@ -311,12 +311,12 @@ pub(crate) fn remember_app(
     name: &str,
     id: Digest,
     root: Option<Digest>,
-    epoch: u64,
+    generation: (u64, u64),
 ) -> io::Result<()> {
     let name = canonical(name, true)?;
     mutate(false, |s| {
-        if revisions().1 != epoch
-            || !s.learning
+        if generation != revisions() { return Err(io::ErrorKind::Interrupted.into()); }
+        if !s.learning
             || is_direct(s, &name, true)
             || s.apps.contains_key(&id)
         {
@@ -366,9 +366,17 @@ impl State {
         Ok((id, app))
     }
 
-    fn change_row(&mut self, key: &Key, exception: bool, keep_direct: bool) -> io::Result<bool> {
-        if key.hash.is_some() {
-            let (id, _) = self.exact(key, exception)?;
+    fn change_row(&mut self, key: &Key, exception: bool, keep_direct: bool, live: bool) -> io::Result<bool> {
+        if let Some(id) = key.hash {
+            if live && key.app && !exception && !self.apps.contains_key(&id) {
+                if keep_direct {
+                    self.apps.insert(id, Binding {
+                        name: key.name.clone(), kind: Kind::Direct, root: None, proof: None, seen: 0,
+                    });
+                }
+                return Ok(keep_direct);
+            }
+            self.exact(key, exception)?;
             if !exception && keep_direct {
                 self.apps.get_mut(&id).unwrap().kind = Kind::Direct;
             } else {
@@ -376,27 +384,29 @@ impl State {
             }
             return Ok(true);
         }
-        let name = canonical(&key.name, key.app)?;
         if exception {
-            return self.include(name, key.app);
+            if !self.include(key.name.clone(), key.app)? { return Err(io::ErrorKind::NotFound.into()); }
+            return Ok(true);
         }
+        if is_direct(self, &key.name, key.app) { return Err(io::ErrorKind::PermissionDenied.into()); }
         if keep_direct {
-            if key.app {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            return Ok(self.exclude(name, false));
+            if key.app { return Err(io::ErrorKind::InvalidInput.into()); }
+            return Ok(self.exclude(key.name.clone(), false));
         }
-        let learned = self.learned.remove(&(key.app, name.clone())).is_some();
-        let manual = !key.app && self.manual_sites.remove(&name);
-        if !key.app {
-            self.scopes.remove(&name);
-        }
+        if self.inherited_only(key) { return Err(io::ErrorKind::PermissionDenied.into()); }
+        let learned = self.learned.remove(&(key.app, key.name.clone())).is_some();
+        let manual = !key.app && self.manual_sites.remove(&key.name);
+        if !key.app { self.scopes.remove(&key.name); }
+        if !manual && !learned && !live { return Err(io::ErrorKind::NotFound.into()); }
         Ok(manual || learned)
     }
 }
 
 pub fn change_row(key: &Key, exception: bool, keep_direct: bool) -> io::Result<()> {
-    super::transaction(true, true, |s| s.change_row(key, exception, keep_direct))
+    let key = Key { name: canonical(&key.name, key.app)?, app: key.app, hash: key.hash };
+    super::transaction(true, (!exception).then(|| key.clone()), |s, live| {
+        s.change_row(&key, exception, keep_direct, live)
+    })
 }
 
 pub fn needs_original(key: &Key, direct: bool) -> io::Result<bool> {
@@ -477,7 +487,7 @@ impl Rebind {
     }
 
     pub fn confirm(self) -> io::Result<()> {
-        super::transaction(true, true, |s| self.apply(s))
+        super::transaction(true, Some(self.before.key(self.old)), |s, _| self.apply(s))
     }
 }
 

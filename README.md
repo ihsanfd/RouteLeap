@@ -2,13 +2,13 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.4.0
+# RouteLeap 0.4.1
 
 **Choose which apps and sites use WireGuard. Keep the rest on your usual connection.**
 
 Built in Rust for Windows x64 · No analytics · [Türkçe](README.tr.md) · [AGPL-3.0](LICENSE)
 
-**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.0/RouteLeap-0.4.0-Setup.exe)** · 7.47 MB · [v0.4.0](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.0) · [Verify your download](#verify-your-download)
+**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.1/RouteLeap-0.4.1-Setup.exe)** · 7.55 MB · [v0.4.1](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.1) · [Verify your download](#verify-your-download)
 
 [Linux preview for Ubuntu Desktop 24.04 x64](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) · [Linux setup and recovery](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.0-preview.1/linux/README.md)
 
@@ -46,13 +46,15 @@ With **Start with Windows** enabled, signing in to the same account reconnects t
 | --- | --- |
 | Pause learning | Turn off **Smart learning**. Saved rules and exclusions still apply. |
 | Keep a site or app direct | Choose **Always connect directly** in **Active routes**. For apps, this applies to the selected installation unless you explicitly choose all matching names. |
-| Forget a rule without excluding it | Choose **Remove only this entry**. Smart learning can add it again. |
+| Forget a rule without excluding it | Choose **Remove only this entry**. For an inherited rule, edit the parent domain instead. Smart learning can add a removed entry again. |
 | Clear learned routes | Check the counts before confirming. Manual sites, apps, subdomain choices and exclusions stay in place. |
 | End a session | Right-click the tray icon and choose **Quit**. Closing the window hides the panel. |
 
 The service starts with Windows. While disconnected, it stays idle without temporary DNS rules or an active packet driver. Updates and removal need administrator approval.
 
-**Offline maintenance:** `Uninstall.exe` in the installation folder, **Settings → Repair / remove**, Windows **Installed apps** and **Programs and Features** open the same protected maintenance tool. Neither the download nor internet access is required. If the panel will not open, choose **Restore my internet**. If maintenance is missing or the installation is older, open a verified 0.4.0 installer. After recovering an interrupted operation, reopen Setup and choose the intended action again.
+An update resumes an active connection with the same profile even when **Start with Windows** is off. It does not reconnect after a manual stop. If an update fails, **Check again** refreshes the release list. Review the version again before downloading.
+
+**Offline maintenance:** `Uninstall.exe` in the installation folder, **Settings → Repair / remove**, Windows **Installed apps** and **Programs and Features** open the same protected maintenance tool. Neither the download nor internet access is required. If the panel will not open, choose **Restore my internet**. If maintenance is missing or the installation is older, open a verified 0.4.1 installer. After recovering an interrupted operation, reopen Setup and choose the intended action again.
 
 **Uninstall → Remove completely** removes the app and service along with this account’s saved profiles, settings, routes and verified installation backups. To keep your data, select **Uninstall and keep profiles and settings** instead. Original imports, other accounts and items of uncertain ownership are left alone. Review the final report for retained items and any required restart.
 
@@ -68,7 +70,7 @@ Profiles and saved rules are encrypted locally with Windows DPAPI. RouteLeap col
 
 ## Verify your download
 
-Compare the installer hash with [SHA256SUMS for 0.4.0](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.0/SHA256SUMS). For older versions, use the manifest attached to that release.
+Compare the installer hash with [SHA256SUMS for 0.4.1](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.1/SHA256SUMS). For older versions, use the manifest attached to that release.
 
 Setup and RouteLeapService have no Windows publisher signature. SmartScreen may warn you, and managed devices may block installation. See [Windows download guidance](ANTIVIRUS.md).
 
@@ -76,7 +78,7 @@ Setup and RouteLeapService have no Windows publisher signature. SmartScreen may 
 <summary>PowerShell command and update checks</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.4.0-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.4.1-Setup.exe -Algorithm SHA256
 ```
 
 The panel checks GitHub for releases every 12 hours or on request. Enable beta releases in Settings to see pre-releases. **Update available** shows the installed and offered versions. Only **Download and install** starts the download. Before asking for administrator approval, RouteLeap verifies the Ed25519 signature on `SHA256SUMS` and the installer hash. These checks cover the update files and do not establish the Windows publisher's identity.

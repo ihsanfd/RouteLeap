@@ -2,13 +2,13 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.4.0
+# RouteLeap 0.4.1
 
 **Hangi uygulama ve sitelerin WireGuard kullanacağını seçin. Diğer bağlantılarınız kendi hattınızdan devam etsin.**
 
 Windows x64 için Rust ile geliştirildi · Kullanım istatistiği toplamaz · [English](README.md) · [AGPL-3.0](LICENSE)
 
-**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.0/RouteLeap-0.4.0-Setup.exe)** · 7,47 MB · [v0.4.0](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.0) · [İndirmeyi doğrula](#dogrulama)
+**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.1/RouteLeap-0.4.1-Setup.exe)** · 7,55 MB · [v0.4.1](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.1) · [İndirmeyi doğrula](#dogrulama)
 
 [Ubuntu Desktop 24.04 x64 için Linux ön sürümü](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) · [Linux kurulumu ve kurtarma](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.0-preview.1/linux/README.md#türkçe)
 
@@ -46,13 +46,15 @@ Erişim kesilirse panelden veya tepsi menüsünden **İnternetimi geri getir**�
 | --- | --- |
 | Yeni yolların öğrenilmesini durdurmak | **Akıllı öğrenme**’yi kapatın. Kayıtlı kurallar ve istisnalar çalışmaya devam eder. |
 | Bir siteyi veya uygulamayı doğrudan bağlantıda tutmak | **Etkin yollar**’da **Her zaman doğrudan bağlan**’ı seçin. Aynı adlı uygulamaların tümünü ayrıca seçmedikçe tercih yalnızca seçili kurulum için geçerlidir. |
-| Bir kuralı istisna oluşturmadan silmek | **Yalnız bu kaydı kaldır**’ı seçin. Akıllı öğrenme bu kaydı tekrar ekleyebilir. |
+| Bir kuralı istisna oluşturmadan silmek | **Yalnız bu kaydı kaldır**’ı seçin. Kural üst alan adından geliyorsa üst kaydı düzenleyin. Akıllı öğrenme silinen kaydı tekrar ekleyebilir. |
 | Öğrenilen yolları sıfırlamak | Onaylamadan önce sayıları kontrol edin. Elle eklediğiniz siteler, uygulamalar, alt alan tercihleri ve istisnalar korunur. |
 | Oturumu bitirmek | Sistem tepsisindeki simgeye sağ tıklayıp **Çıkış**’ı seçin. Pencereyi kapatmak yalnızca paneli gizler. |
 
 Hizmet Windows ile başlar. Bağlantı kesildiğinde paket sürücüsü ve geçici DNS kuralları kaldırılır, hizmet boşta bekler. Güncelleme ve kaldırma yönetici onayı gerektirir.
 
-**Çevrimdışı bakım:** Kurulum klasöründeki `Uninstall.exe`, **Ayarlar → Onar / kaldır**, Windows **Yüklü uygulamalar** ve **Programlar ve Özellikler** aynı korumalı bakım aracını açar. İndirilen kurucuya veya internete gerek yoktur. Panel açılmıyorsa **İnternetimi geri getir**’i seçebilirsiniz. Araç eksikse veya kurulum eskiyse doğrulanmış 0.4.0 kurucusunu açın. Yarım işlem kurtarıldıysa kurucuyu yeniden açıp asıl işleminizi seçin.
+Güncelleme, açık bağlantıyı **Windows ile başlat** kapalıyken de aynı profille sürdürür. Elle durdurulan bağlantıyı açmaz. Güncelleme başarısız olursa **Tekrar kontrol et** sürüm listesini yeniler. İndirmek için sürümü yeniden onaylayın.
+
+**Çevrimdışı bakım:** Kurulum klasöründeki `Uninstall.exe`, **Ayarlar → Onar / kaldır**, Windows **Yüklü uygulamalar** ve **Programlar ve Özellikler** aynı korumalı bakım aracını açar. İndirilen kurucuya veya internete gerek yoktur. Panel açılmıyorsa **İnternetimi geri getir**’i seçebilirsiniz. Araç eksikse veya kurulum eskiyse doğrulanmış 0.4.1 kurucusunu açın. Yarım işlem kurtarıldıysa kurucuyu yeniden açıp asıl işleminizi seçin.
 
 **Kaldır → Tamamen kaldır**, uygulama ve hizmetin yanı sıra bu hesaptaki kayıtlı profilleri, ayarları, yolları ve doğrulanan kurulum yedeklerini de siler. Verilerinizi saklamak için **Profilleri ve ayarları koruyarak kaldır**’ı seçin. İçe aktardığınız özgün dosyalar, diğer hesaplar ve sahipliği doğrulanamayan öğeler silinmez. Son ekranda kalan öğeleri ve varsa yeniden başlatma gereğini kontrol edin.
 
@@ -70,7 +72,7 @@ Profiller ve kayıtlı kurallar Windows DPAPI ile yerel olarak şifrelenir. Rout
 
 ## İndirmeyi doğrulama
 
-Kurucunun dosya özetini [0.4.0 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.0/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
+Kurucunun dosya özetini [0.4.1 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.1/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
 
 Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen uyarı verebilir, kuruluşunuzun politikaları kurulumu engelleyebilir. [Windows indirme rehberi](ANTIVIRUS.md)
 
@@ -78,7 +80,7 @@ Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen 
 <summary>PowerShell komutu ve güncelleme kontrolleri</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.4.0-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.4.1-Setup.exe -Algorithm SHA256
 ```
 
 Panel 12 saatte bir veya isteğiniz üzerine GitHub’daki sürümleri kontrol eder. Ön sürümleri görmek için Ayarlar’da beta sürümlerini etkinleştirin. **Güncelleme var** kurulu ve yeni sürümü gösterir. İndirme yalnız **İndir ve kur**’u seçince başlar. RouteLeap yönetici onayı istemeden önce `SHA256SUMS` dosyasının Ed25519 imzasını ve kurucunun özetini doğrular. Bu kontroller Windows yayıncısının kimliğini kanıtlamaz.

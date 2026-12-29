@@ -94,6 +94,7 @@ pub(super) struct Counts {
     pub retained_backups: usize,
     pub shortcuts: usize,
     pub retained_shortcuts: usize,
+    pub desktop_unverified: bool,
     pub profiles: usize,
     pub retained_profiles: usize,
     pub data: usize,
@@ -320,7 +321,20 @@ fn inspect(dir: &Path) -> io::Result<()> {
 // known names, with the ownership record last, so an interrupted removal can
 // re-authenticate every remaining file the next time it runs.
 fn cleanup_counted(dir: &Path, files: &mut usize) -> io::Result<()> {
-    let guard = lock_dir(dir)?;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Reserve deletion before touching the receipt or any member. A handle
+    // denying directory deletion need not block deletion of its children.
+    let guard = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let meta = guard.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid("Unsafe installation directory"));
+    }
     for &(name, _, _) in FILES {
         let path = dir.join(name);
         if regular(&path)? {
@@ -331,11 +345,16 @@ fn cleanup_counted(dir: &Path, files: &mut usize) -> io::Result<()> {
         }
     }
     let marker = dir.join(MARKER);
-    if regular(&marker)? {
-        fs::remove_file(marker)?;
+    if !regular(&marker)? { return dispose(&guard); }
+    let receipt = fs::read(&marker)?;
+    fs::remove_file(&marker)?;
+    // A late failure (for example, a new unknown child) must not turn the
+    // verified remainder into an unowned directory. Never replace a new file.
+    if let Err(error) = dispose(&guard) {
+        create(&marker, &receipt)?;
+        return Err(error);
     }
-    drop(guard);
-    fs::remove_dir(dir)
+    Ok(())
 }
 
 fn cleanup(dir: &Path) -> io::Result<()> {
@@ -413,7 +432,7 @@ impl Locations {
             #[cfg(not(routeleap_install_fixture))]
             let dns_before = old.map(|_| crate::local_dns::snapshot()).transpose()?;
             #[cfg(not(routeleap_install_fixture))]
-            service.pause_install(&self.dir, state)?;
+            let resume = service.pause_install(&self.dir, state)?;
             #[cfg(routeleap_install_fixture)]
             if old.is_some() { fixture_failure(1)?; }
             if let Some(journal) = &journal {
@@ -436,7 +455,7 @@ impl Locations {
             } else {
                 service.activate()?;
                 if old.is_some() {
-                    super::verify_first_launch()?;
+                    super::verify_first_launch(resume)?;
                 }
             }
             #[cfg(not(routeleap_install_fixture))]
@@ -661,7 +680,9 @@ pub(super) fn remove(erase_backups: bool, counts: &mut Counts) -> io::Result<()>
         verify_network(&p.dir, counts)?;
     }
     let mut result = remove_menu(installed.as_ref().map(|m| &m.link), counts);
-    if installed.is_some() && let Err(error) = cleanup_counted(&p.dir, &mut counts.files) {
+    // The inventory is the only proof of ownership for a busy Start link.
+    // Keep it through a failed deletion, and verify the link again on retry.
+    if result.is_ok() && installed.is_some() && let Err(error) = cleanup_counted(&p.dir, &mut counts.files) {
         result = Err(error);
     }
     if backup_exists(&p.previous) {
@@ -816,6 +837,40 @@ pub(super) fn verify_user(base: &Path, erase: bool) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+// An unavailable Desktop says nothing about the local store. Defer the
+// shortcut decision until independent session, data and update cleanup ran.
+pub(super) fn remove_account_files(
+    erase: bool, desktop: Option<&Path>, base: &Path, counts: &mut Counts,
+) -> io::Result<()> {
+    match desktop.map(|dir| desktop_shortcut(false, dir, base)) {
+        Some(Ok(Shortcut::Missing)) => {}
+        Some(Ok(Shortcut::Owned)) => counts.shortcuts += 1,
+        Some(Ok(Shortcut::Changed)) => counts.retained_shortcuts += 1,
+        Some(Err(_)) | None => counts.desktop_unverified = true,
+    }
+    remove_user_data(erase, base, counts)
+}
+
+pub(super) fn verify_desktop_removal(
+    desktop: Option<&Path>, base: &Path, counts: &mut Counts,
+) -> io::Result<()> {
+    if !counts.desktop_unverified {
+        match desktop.map(|dir| desktop_status(dir, base)) {
+            Some(Ok(Shortcut::Owned)) => return Err(io::ErrorKind::ResourceBusy.into()),
+            Some(Ok(_)) => return Ok(()),
+            Some(Err(_)) | None => counts.desktop_unverified = true,
+        }
+    }
+    // Without a receipt there is no shortcut we could remove on a retry.
+    // Otherwise keep the maintenance entry and the receipt until we can
+    // verify the link locally, even if the desktop path was not resolved.
+    let _parents = lock_tree(base)?;
+    if exists(&base.join("RouteLeap.desktop.sha256"))? {
+        return Err(io::Error::other("Desktop shortcut receipt retained"));
+    }
+    Ok(())
 }
 
 const LINK_RECEIPT: &[u8] = b"RouteLeap:desktop-link:1\n";

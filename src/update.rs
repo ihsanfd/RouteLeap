@@ -149,6 +149,7 @@ struct Cache {
     beta: bool,
     attempted: u64,
     listing: Option<Listing>,
+    needs_check: bool,
 }
 
 impl Cache {
@@ -193,7 +194,9 @@ impl Feed {
 
     fn check(&self, mut cache: Cache) -> io::Result<Cache> {
         // Persist the attempt before networking, including for offline sessions
-        // and exits during a request. A 304 leaves *both* channels untouched.
+        // and exits during a request. Keep the ETag, but do not offer a
+        // download from an unconfirmed list until a 200 or 304 validates it.
+        cache.needs_check = cache.listing.is_some();
         store::save(self, &cache)?;
         let etag = cache.listing.as_ref().and_then(|list| list.etag.as_deref());
         if let Some(reply) = self.client.releases(self.repo, etag)? {
@@ -203,6 +206,9 @@ impl Feed {
                 &reply.bytes(MAX_RELEASES)?,
                 etag,
             )?);
+        }
+        if cache.listing.is_some() {
+            cache.needs_check = false;
             store::save(self, &cache)?;
         }
         Ok(cache)
@@ -337,7 +343,9 @@ impl Updater {
     }
 
     fn resting(&self) -> Status {
-        if self.available().is_some() {
+        if self.cache.needs_check {
+            Status::Failed
+        } else if self.available().is_some() {
             Status::Available
         } else if self.cache.listing.is_some() {
             Status::Current
@@ -390,21 +398,38 @@ impl Updater {
         self.start(Status::Checking, move || feed.check(cache).map(Some));
     }
 
-    pub(crate) fn offer(&self) -> Option<Offer> {
-        if self.work.is_some() { return None; }
-        self.cache.selected(&self.current).cloned().map(Offer)
+    fn current_offer(&self) -> Option<&Release> {
+        if self.work.is_some() || self.cache.needs_check || self.status == Status::Failed {
+            return None;
+        }
+        self.cache.selected(&self.current)
+    }
+
+    fn offer(&self) -> Option<Offer> {
+        self.current_offer().cloned().map(Offer)
+    }
+
+    pub(crate) fn review(&mut self) -> Option<Offer> {
+        let offer = self.offer();
+        if offer.is_none() { self.check(); }
+        offer
     }
 
     fn reviewed(&self, Download(release): Download) -> Option<Release> {
-        (self.work.is_none() && self.cache.selected(&self.current)?.tag == release.tag)
-            .then_some(release)
+        (self.current_offer()?.tag == release.tag).then_some(release)
     }
 
     pub(crate) fn install(&mut self, download: Download) {
         let (Some(feed), Some(release)) = (&self.feed, self.reviewed(download)) else { return };
         let feed = feed.clone();
+        let mut cache = self.cache.clone();
         self.start(Status::Installing, move || {
-            feed.install(&release)?;
+            feed.install(&release).inspect_err(|error| {
+                if error.raw_os_error() != Some(1223) {
+                    cache.needs_check = true;
+                    let _ = store::save(&feed, &cache);
+                }
+            })?;
             Ok(None)
         });
     }
@@ -428,6 +453,7 @@ impl Updater {
                 }
                 Err(_) => Status::Failed,
             };
+            if self.status == Status::Failed { self.cache.needs_check = true; }
             true
         } else if self.feed.is_some() && self.cache.due(now()) {
             self.check();

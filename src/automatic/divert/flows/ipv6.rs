@@ -311,8 +311,8 @@ impl Flows6 {
     }
     pub(super) fn forget(&mut self, slot: Option<u16>) {
         if let Some(slot) = slot {
-            for f in &mut self.flows {
-                if f.slot == Some(slot) { f.slot = None; }
+            for i in (0..self.flows.len()).rev() {
+                if self.flows[i].slot == Some(slot) { self.remove(i); }
             }
         } else {
             self.flows.clear();
@@ -324,9 +324,12 @@ impl Flows6 {
             self.overflow = 0;
         }
     }
-    pub(super) fn forget_apps(&mut self, ids: &[u64]) {
+    pub(super) fn forget_apps(&mut self, ids: &[u64], excluded: &mut impl FnMut(Owner) -> bool) {
         for i in (0..self.flows.len()).rev() {
-            if ids.contains(&self.flows[i].app) { self.remove(i); }
+            let f = &self.flows[i];
+            if ids.contains(&f.app) || (f.app == 0 && f.slot.is_some() && excluded(f.owner)) {
+                self.remove(i);
+            }
         }
     }
     pub(super) fn forget_hash(&mut self, hash: [u8; 32]) {
@@ -426,12 +429,17 @@ impl Flows6 {
         let mut probe = None;
         let mut accepted = index;
         let mut translation = None;
+        let initial = p.protocol == 17 && p.dport == 443 && super::quic_initial(&bytes[48..]);
+        let opener = if synthetic && initial {
+            let Some(ids) = parent.scope.initial(&bytes[48..]) else { return Decision::Drop };
+            Some(ids)
+        } else { opening.then_some(Opener::Syn(seq)) };
         // A non-Initial QUIC datagram may belong to a connection established
         // directly before this worker observed it.
         if index.is_none()
             && p.protocol == 17
             && p.dport == 443
-            && !super::quic_initial(&bytes[48..])
+            && !initial
         {
             if synthetic { return Decision::Drop; }
             self.pinned.insert(tuple, now);
@@ -439,9 +447,10 @@ impl Flows6 {
         }
         if p.protocol != 6 || opening {
             let who = control.map(|(_, owner)| owner).or_else(|| identify(tuple));
-            if synthetic && let Some(i) = index && let Some(id) = who
-                && ((opening && (self.flows[i].seq != seq || self.flows[i].lifetime != Lifetime::Open))
-                    || (id != self.flows[i].owner && (opening || (p.protocol == 17 && super::quic_initial(&bytes[48..]))))) {
+            if synthetic && let Some(opener) = opener && let Some(i) = index && let Some(id) = who
+                && (id != self.flows[i].owner
+                    || !self.flows[i].translation.as_ref().is_some_and(|t| t.matches(opener))
+                    || (opening && self.flows[i].lifetime != Lifetime::Open)) {
                 self.remove(i);
                 accepted = None;
             }
@@ -466,12 +475,13 @@ impl Flows6 {
             } else if synthetic || control.is_some() || (who.is_some() && now >= self.pinned.overflow) {
                 let controller = who.is_some_and(|o| (o.0, o.1) == (trial.pid, trial.controller_start));
                 if synthetic {
+                    let Some(opener) = opener else { return Decision::Drop };
                     if p.dport != 443 || self.flows.len() >= CAPACITY || bytes.len() > usize::from(parent.spec.mtu) {
                         return Decision::Drop;
                     }
                     let identity = who.filter(|_| !controller)
                         .and_then(|o| application(o).map(|id| { app = id; o }));
-                    match parent.scope.admit(now, iface, tuple, bytes, identity,
+                    match parent.scope.admit(now, iface, tuple, bytes, opener, identity,
                         |ip| if let IpAddr::V6(ip) = ip { Some(ip) } else { None },
                         |ip, port| self.reverse.contains_key(&(p.protocol, ip, p.dport, port))) {
                         Ok((id, path)) => { slot = Some(id); translation = Some(path); }
@@ -539,8 +549,7 @@ impl Flows6 {
         if let Some(t) = &mut f.translation {
             out[24..40].copy_from_slice(&t.peer.octets());
             out[40..42].copy_from_slice(&t.port.to_be_bytes());
-            if index.is_some() && !opening && bytes.len() > 40 + p.tcp_header
-                && (p.protocol != 17 || !super::quic_initial(&bytes[48..])) {
+            if index.is_some() && !opening && !initial && bytes.len() > 40 + p.tcp_header {
                 t.reuse(&mut parent.scope);
             }
         }
@@ -601,7 +610,7 @@ impl Flows6 {
             bytes[8..24].copy_from_slice(&f.remote.octets());
             bytes[42..44].copy_from_slice(&f.sport.to_be_bytes());
             if p.protocol == 17 || p.flags & 4 != 0 || bytes.len() > 40 + p.tcp_header {
-                t.response(&mut parent.scope, p.flags & 4 != 0);
+                t.response(&mut parent.scope, p.flags & 4 != 0, &bytes[40..]);
             }
         }
         clamp(bytes, p, parent.spec.mtu);

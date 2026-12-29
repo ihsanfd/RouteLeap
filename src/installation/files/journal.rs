@@ -72,7 +72,8 @@ impl Journal {
     pub fn remove(self) -> io::Result<()> {
         let guard = lock_dir(&self.dir)?;
         if exists(&self.stage)? {
-            inspect(&self.stage)?;
+            // This candidate can only be discarded, never promoted again.
+            Inventory::verified(&self.stage)?;
             cleanup(&self.stage)?;
         }
         for name in ["commit.pending", "state", "committed"] {
@@ -173,12 +174,22 @@ pub(super) fn recover(root: &Path, dir: &Path, previous: &Path) -> io::Result<bo
         return Err(invalid("Kurtarma durumu geçersiz / Invalid recovery state"));
     }
     if has_candidate {
-        inspect(&candidate)?;
+        if has_previous || committed {
+            inspect(&candidate)?;
+        } else {
+            // Disposal may have stopped after restoring the exact prior set.
+            // The installed ID is checked below before any recovery action.
+            Inventory::verified(&candidate)?;
+        }
     }
-    if has_previous && prior_identity(previous)? != expected {
-        return Err(invalid(
-            "Önceki kurulum değişti / Previous installation changed",
-        ));
+    if has_previous {
+        if committed {
+            Inventory::verify_disposal(previous, expected)?;
+        } else if prior_identity(previous)? != expected {
+            return Err(invalid(
+                "Önceki kurulum değişti / Previous installation changed",
+            ));
+        }
     }
     if installed && (has_previous || committed) {
         inspect(dir)?;

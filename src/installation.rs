@@ -236,14 +236,14 @@ struct Candidate {
 static CANDIDATE: std::sync::Mutex<Option<Candidate>> = std::sync::Mutex::new(None);
 static VERIFIED_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn verify_first_launch() -> io::Result<()> {
+fn verify_first_launch(resume: bool) -> io::Result<()> {
     let mut slot = CANDIDATE.lock().map_err(|_| io::Error::other("First-launch lock poisoned"))?;
     if slot.is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     let before = crate::local_dns::snapshot()?;
     let user = ShellUser::current()?;
-    let server = crate::first_launch::Server::create()?;
+    let server = crate::first_launch::Server::create(resume)?;
     let process = user.launch(&panel_path()?, Some(&server.argument()))?;
     *slot = Some(Candidate { process, server });
     let candidate = slot.as_mut().unwrap();
@@ -397,7 +397,7 @@ impl Report {
         self.machine_done && self.data_done && self.registration_clear
             && self.user_clear && self.updates_clear && c.network == files::Network::Clear
             && matches!(self.cleanup, cache::Cleanup::Done)
-            && c.retained_backups == 0 && c.retained_shortcuts == 0
+            && c.retained_backups == 0 && c.retained_shortcuts == 0 && !c.desktop_unverified
             && c.retained_profiles == 0 && c.retained_data == 0
     }
 }
@@ -406,25 +406,23 @@ fn remove_user(user: &ShellUser, panel: &Path, erase: bool, report: &mut Report)
     user.with_user(|| {
         report.phase = tr("Oturum açma kaydı", "Sign-in entry");
         if startup(panel, "off")? { return Err(io::ErrorKind::ResourceBusy.into()); }
-        report.phase = tr("Masaüstü kısayolu", "Desktop shortcut");
-        let desktop = user.desktop.as_deref().ok_or(io::ErrorKind::NotFound)?;
-        match files::desktop_shortcut(false, desktop, &user.local)? {
-            Shortcut::Missing => {}
-            Shortcut::Owned => report.counts.shortcuts += 1,
-            Shortcut::Changed => report.counts.retained_shortcuts += 1,
-        }
+        let desktop = user.desktop.as_deref();
         report.phase = tr("Bu hesabın verileri", "Data for this account");
-        files::remove_user_data(erase, &user.local, &mut report.counts)?;
+        files::remove_account_files(erase, desktop, &user.local, &mut report.counts)?;
         report.phase = tr("Güncelleme dosyaları", "Update files");
         crate::update_residue::cleanup(&user.local)?;
         report.updates_clear = crate::update_residue::clear(&user.local)?;
         report.phase = tr("Hesap ve başlangıç kaydı son kontrolü", "Account and sign-in verification");
-        if files::desktop_status(desktop, &user.local)? == Shortcut::Owned || startup(panel, "status")? {
-            return Err(io::ErrorKind::ResourceBusy.into());
-        }
+        if startup(panel, "status")? { return Err(io::ErrorKind::ResourceBusy.into()); }
         report.user_clear = files::verify_user(&user.local, erase)?;
         report.data_done = true;
-        Ok(())
+        report.phase = tr("Masaüstü kısayolu", "Desktop shortcut");
+        files::verify_desktop_removal(desktop, &user.local, &mut report.counts).inspect_err(|_| {
+            if report.counts.desktop_unverified {
+                report.phase = tr("Masaüstüne yerel erişim sağlandığında yeniden deneyin",
+                    "Retry when the Desktop is accessible locally");
+            }
+        })
     })
 }
 
@@ -551,7 +549,9 @@ fn execute(request: Request, view: Option<View>, maintenance: bool) -> io::Resul
         let summary = ui::failure(&error, request.action, &report);
         return Err(io::Error::new(error.kind(), summary));
     }
-    if view.is_none() && (matches!(report.cleanup, cache::Cleanup::Retained) || files::inactive_repair()) {
+    if view.is_none() && report.counts.desktop_unverified {
+        message(&ui::removed(&report), MB_OK | MB_ICONINFORMATION);
+    } else if view.is_none() && (matches!(report.cleanup, cache::Cleanup::Retained) || files::inactive_repair()) {
         let note = if files::inactive_repair() {
             tr("Dosyalar onarıldı. Hizmet durdurulmuş durumda bırakıldı.",
                 "Files repaired. The service was left stopped.")

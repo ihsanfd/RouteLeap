@@ -6,12 +6,18 @@ mod startup;
 
 use std::{fs::{self, File, OpenOptions}, io, os::windows::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}, process::Command};
 use std::os::windows::ffi::OsStringExt;
-use windows_sys::Win32::{Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ}, UI::Shell::FOLDERID_LocalAppData};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
+    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_SHARE_READ, FindFirstChangeNotificationW, FindCloseChangeNotification},
+    System::Threading::WaitForSingleObject,
+    UI::Shell::FOLDERID_LocalAppData,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Availability { Absent, Unverified, Conflict, Unknown, Veto, Running, Ready }
 
-pub(super) use process::running;
+use process::running;
 
 // A window event is only a hint. Match the pinned current executable, not an
 // unrelated process that happens to use Discord's filename.
@@ -135,34 +141,67 @@ fn installation() -> Result<Installation, Availability> {
     Ok(Installation { root, app, _directories: dirs, _update: update, _image: image })
 }
 
-pub(super) fn inspect() -> Availability {
-    if identity::interactive().is_err() { return Availability::Unknown; }
-    let pinned = match installation() { Ok(i) => i, Err(result) => return result };
-    if let Err(result) = minimized(&pinned.root) { return result; }
-    if let Err(result) = startup::inspect() { return result; }
-    match running() { Ok(true) => Availability::Running, Ok(false) => Availability::Ready, Err(_) => Availability::Unknown }
+// Pinning the files prevents replacement, but Update.exe also chooses between
+// sibling app-* directories. Reject a changed selection during the UI handoff.
+struct Versions(usize);
+
+impl Versions {
+    fn watch(root: &Path) -> Result<Self, Availability> {
+        use std::os::windows::ffi::OsStrExt;
+        let path: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 0, FILE_NOTIFY_CHANGE_DIR_NAME) };
+        if handle == INVALID_HANDLE_VALUE { return Err(Availability::Unknown); }
+        Ok(Self(handle as usize))
+    }
+
+    fn unchanged(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0 as HANDLE, 0) == WAIT_TIMEOUT }
+    }
 }
 
-fn gate<T>(preflight: Result<T, Availability>, permit: impl FnOnce() -> bool) -> Result<T, Availability> {
+impl Drop for Versions {
+    fn drop(&mut self) { unsafe { FindCloseChangeNotification(self.0 as HANDLE); } }
+}
+
+pub(super) struct Prepared {
+    pins: Installation,
+    versions: Versions,
+    minimized: bool,
+}
+
+// Run only on the checker thread. A program already open at admission may
+// close before signature verification ends; it still vetoes this login.
+pub(super) fn prepare() -> Result<Prepared, Availability> {
+    let opened = running();
+    identity::interactive().map_err(|_| Availability::Unknown)?;
+    let installation = installation()?;
+    let minimized = minimized(&installation.root)?;
+    startup::inspect()?;
+    let versions = Versions::watch(&installation.root)?;
+    if unique_app(&installation.root).ok().as_deref() != Some(installation.app.as_path()) {
+        return Err(Availability::Unverified);
+    }
+    if opened.map_err(|_| Availability::Unknown)? || running().map_err(|_| Availability::Unknown)? {
+        return Err(Availability::Running);
+    }
+    Ok(Prepared { pins: installation, versions, minimized })
+}
+
+fn gate<T>(preflight: Result<T, Availability>, permit: impl FnOnce(&T) -> bool) -> Result<T, Availability> {
     let installation = preflight?;
-    if !permit() { return Err(Availability::Veto); }
+    if !permit(&installation) { return Err(Availability::Veto); }
     Ok(installation)
 }
 
-pub(super) fn launch(permit: impl FnOnce() -> bool) -> Result<(), Availability> {
-    let preflight = (|| {
-        identity::interactive().map_err(|_| Availability::Unknown)?;
-        let installation = installation()?;
-        let mut command = Command::new(installation.root.join("Update.exe"));
-        command.current_dir(&installation.root).args(["--processStart", "Discord.exe"]);
-        if minimized(&installation.root)? { command.args(["--process-start-args", "--start-minimized"]); }
-        startup::inspect()?;
-        if unique_app(&installation.root).ok().as_deref() != Some(installation.app.as_path()) {
-            return Err(Availability::Unverified);
-        }
-        match running() { Ok(false) => {}, Ok(true) => return Err(Availability::Running), Err(_) => return Err(Availability::Unknown) }
-        Ok((installation, command))
-    })();
-    let (_pins, mut command) = gate(preflight, permit)?;
+impl Prepared {
+    pub(super) fn unchanged(&self) -> bool { self.versions.unchanged() }
+}
+
+pub(super) fn launch(preflight: Result<Prepared, Availability>,
+    permit: impl FnOnce(&Prepared) -> bool) -> Result<(), Availability> {
+    let verified = gate(preflight, permit)?;
+    let mut command = Command::new(verified.pins.root.join("Update.exe"));
+    command.current_dir(&verified.pins.root).args(["--processStart", "Discord.exe"]);
+    if verified.minimized { command.args(["--process-start-args", "--start-minimized"]); }
     command.spawn().map(|_| ()).map_err(|_| Availability::Unverified)
 }

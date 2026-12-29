@@ -228,6 +228,10 @@ fn counts(report: &Report) -> String {
             write!(lines, ", {kept} {}", tr("korundu", "kept")).unwrap();
         }
     }
+    if c.desktop_unverified {
+        lines.push_str(tr("\nMasaüstü kısayolu doğrulanamadı. Doğrulanmayan öğeler korundu.",
+            "\nDesktop shortcut could not be verified. Unverified items were kept."));
+    }
     if report.data_done {
         lines.push_str(&format!("\n{}: {}", tr("Bunların içinde tanınmayan öğeler", "Unrecognized items among those kept"), c.foreign));
     } else {

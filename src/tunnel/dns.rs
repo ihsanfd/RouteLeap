@@ -20,6 +20,7 @@ pub(crate) use forward::{DnsCheck, DnsCheck6, DnsDecision, DirectFailure, Fallba
 
 const MAX_PACKET: usize = 4096;
 const MAX_TTL: u32 = 60;
+const MAX_PHYSICAL_TTL: u32 = 86_400;
 const WAIT: Duration = Duration::from_millis(100);
 const UPSTREAM_WAIT: Duration = Duration::from_secs(2);
 
@@ -287,7 +288,7 @@ fn response6(query: &[u8], qname: &[u8], code: u16, ips: &[(Ipv6Addr, u32)]) -> 
     out
 }
 
-fn parse_answers6(packet: &[u8], query: &[u8], qname: &[u8]) -> Option<(u16, Vec<(Ipv6Addr, u32)>)> {
+fn parse_answers6(packet: &[u8], query: &[u8], qname: &[u8], physical: bool) -> Option<(u16, Vec<(Ipv6Addr, u32)>)> {
     let flags = u16_at(packet, 2)?;
     if packet.get(..2)? != query.get(..2)? || flags & 0x8000 == 0
         || flags & 0x7a00 != 0 {
@@ -308,7 +309,9 @@ fn parse_answers6(packet: &[u8], query: &[u8], qname: &[u8]) -> Option<(u16, Vec
     if code != 0 { return Some((code, Vec::new())); }
     let mut owner = qname.to_vec();
     let mut seen = Vec::new();
-    let mut ttl = MAX_TTL;
+    // Windows receives the original physical answer. Only tunnel leases
+    // use the shorter verification lifetime.
+    let mut ttl = if physical { MAX_PHYSICAL_TTL } else { MAX_TTL };
     for _ in 0..32 {
         if seen.contains(&owner) { return None; }
         seen.push(owner.clone());
@@ -394,7 +397,7 @@ fn parse_answers(
     }
     let mut owner = qname.to_vec();
     let mut seen = Vec::new();
-    let mut chain_ttl = if physical { 86_400 } else { MAX_TTL };
+    let mut chain_ttl = if physical { MAX_PHYSICAL_TTL } else { MAX_TTL };
     for _ in 0..32 {
         if seen.contains(&owner) {
             return None;
@@ -442,11 +445,13 @@ fn parse_answers(
     None
 }
 
-// RFC 2308: the negative TTL is the smaller of SOA TTL and MINIMUM.
+// The SOA TTL and MINIMUM describe the negative target. A cached negative
+// for the original question must also expire with its shortest alias.
 fn negative_ttl(packet: &[u8], qname: &[u8]) -> Option<u32> {
     let (_, _, mut pos) = question(packet)?;
     let an = u16_at(packet, 6)? as usize;
     let ns = u16_at(packet, 8)? as usize;
+    let mut limit = MAX_TTL;
     for index in 0..an.checked_add(ns)? {
         let (owner, next) = name(packet, pos)?;
         let kind = u16_at(packet, next)?;
@@ -456,7 +461,9 @@ fn negative_ttl(packet: &[u8], qname: &[u8]) -> Option<u32> {
         let start = next.checked_add(10)?;
         let end = start.checked_add(len)?;
         packet.get(start..end)?;
-        if index >= an && kind == 6 && class == 1 {
+        if index < an && kind == 5 && class == 1 {
+            limit = limit.min(ttl);
+        } else if index >= an && kind == 6 && class == 1 {
             let mut suffix = qname;
             let mut matches = false;
             while !suffix.is_empty() {
@@ -468,7 +475,7 @@ fn negative_ttl(packet: &[u8], qname: &[u8]) -> Option<u32> {
                 let (_, after_mname) = name(packet, start)?;
                 let (_, after_rname) = name(packet, after_mname)?;
                 if after_rname.checked_add(20)? != end { return None; }
-                return Some(ttl.min(u32_at(packet, after_rname + 16)?).min(MAX_TTL));
+                return Some(ttl.min(u32_at(packet, after_rname + 16)?).min(limit));
             }
         }
         pos = end;

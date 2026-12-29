@@ -38,8 +38,8 @@ pub(super) unsafe fn render(hwnd: HWND, snapshot: Snapshot, profile: bool, saved
         text(GetDlgItem(hwnd, STATUS as _), &presentation::title(snapshot));
         text(GetDlgItem(hwnd, DETAILS as _), presentation::detail(snapshot, profile, saved));
         let toggle = GetDlgItem(hwnd, TOGGLE as _);
-        text(toggle, presentation::action(snapshot.state, profile, saved));
-        EnableWindow(toggle, (snapshot.state != State::Stopping).into());
+        text(toggle, presentation::action(snapshot, profile, saved));
+        EnableWindow(toggle, (snapshot.state != State::Stopping || snapshot.wanted).into());
         text(GetDlgItem(hwnd, TRY_NOW as _), tr("Şimdi dene", "Try now"));
     }
 }

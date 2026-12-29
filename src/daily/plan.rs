@@ -44,6 +44,21 @@ pub(super) struct Attempt {
 }
 impl Attempt {
     pub fn cancelled(&self) -> bool { self.stop.load(Ordering::Acquire) }
+
+    pub fn preflight(&mut self, verify: impl FnOnce(bool) -> io::Result<()>) -> Result<bool, Fault> {
+        if self.gate != Gate::Reconcile { return Ok(false); }
+        verify(self.repair).map_err(|e| Fault::blocked(e.kind(), Failure::Cleanup))?;
+        // This gate concerned the previous worker. A failure while draining the
+        // new worker must get its own single reconciliation, even after Stop.
+        self.gate = Gate::Open;
+        Ok(true)
+    }
+
+    pub fn reconcile_failure(&self, failure: Option<Fault>, repair: impl FnOnce() -> bool) -> Option<bool> {
+        (self.gate != Gate::Reconcile
+            && failure.is_some_and(|f| matches!(f.failure, Failure::Cleanup | Failure::RollbackUnconfirmed)))
+            .then(repair)
+    }
 }
 
 #[derive(Default)]
@@ -92,14 +107,28 @@ impl Plan {
         true
     }
 
+    fn revoke_readiness(&mut self) {
+        self.view.session.health = Default::default();
+        self.view.session.dns_ready = false;
+        self.view.session.discord_policy = crate::automatic::split::DiscordPolicy::Pending;
+        self.view.session.rules = 0;
+        self.stable = None;
+    }
+
+    pub fn draining(&mut self, attempt: &Attempt, now: u64) {
+        if self.view.generation != attempt.id || self.active.is_none() || attempt.cancelled() { return; }
+        self.revoke_readiness();
+        self.outage.get_or_insert(now);
+        self.view.state = State::Stopping;
+    }
+
     pub fn cancel(&mut self, manual: bool) {
         self.view.wanted = false;
         self.view.manually_stopped |= manual;
-        self.view.session.health = Default::default();
+        self.revoke_readiness();
         self.target = None;
         self.due = None;
         self.outage = None;
-        self.stable = None;
         self.view.state = if let Some(stop) = &self.active {
             stop.store(true, Ordering::Release);
             State::Stopping
@@ -188,7 +217,8 @@ impl Plan {
     }
 
     pub fn publish(&mut self, attempt: &Attempt, now: u64, proof: Option<SystemTime>, stats: super::Stats) -> bool {
-        if attempt.cancelled() || self.view.generation != attempt.id || self.active.is_none() { return false; }
+        if attempt.cancelled() || self.view.generation != attempt.id || self.active.is_none()
+            || self.view.state == State::Stopping { return false; }
         self.view.session = stats;
         let Some(success) = proof else {
             self.stable = None;
@@ -214,9 +244,7 @@ impl Plan {
     pub fn finish(&mut self, attempt: &Attempt, now: u64, fault: Option<Fault>, jitter: u64) {
         if self.view.generation != attempt.id { return; }
         self.active = None;
-        self.stable = None;
-        self.view.session.rules = 0;
-        self.view.session.health = Default::default();
+        self.revoke_readiness();
         let cleanup = fault.filter(|f| matches!(f.failure, Failure::Cleanup | Failure::RollbackUnconfirmed));
         if let Some(f) = fault && (!attempt.cancelled() || cleanup.is_some()) {
             self.view.last_error = Some((attempt.id, now, f.kind, f.failure));

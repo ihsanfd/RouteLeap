@@ -20,14 +20,22 @@ impl Inventory {
     }
 
     pub fn verified(dir: &Path) -> io::Result<Self> {
-        let manifest = Self::read(dir)?;
-        if manifest.modified {
-            return Err(invalid("Yönetilen dosya değiştirilmiş / Managed file modified"));
-        }
-        Ok(manifest)
+        Self::read(dir, None)?.unmodified()
     }
 
-    fn read(dir: &Path) -> io::Result<Self> {
+    pub fn verify_disposal(dir: &Path, previous: [u8; 32]) -> io::Result<()> {
+        Self::read(dir, Some(previous))?.unmodified()?;
+        Ok(())
+    }
+
+    fn unmodified(self) -> io::Result<Self> {
+        if self.modified {
+            return Err(invalid("Yönetilen dosya değiştirilmiş / Managed file modified"));
+        }
+        Ok(self)
+    }
+
+    fn read(dir: &Path, disposal: Option<[u8; 32]>) -> io::Result<Self> {
         let _guard = lock_dir(dir)?;
         #[cfg(not(routeleap_install_fixture))]
         crate::maintenance::validate_acl(dir)?;
@@ -85,13 +93,34 @@ impl Inventory {
             }
         }
         let present = mask.count_ones() as usize;
-        if present != count {
-            // A repair may roll back to exactly the original partial set, never
-            // to a backup that lost another file. Keep full v1 journal IDs intact.
-            bytes.extend_from_slice(&mask.to_le_bytes());
+        let identity = inventory_id(&mut bytes, mask, count)?;
+        if let Some(previous) = disposal && identity != previous {
+            // Only a durable commit permits disposal of a subset. Older journals
+            // pin the original bitmap inside the ID, not as a separate field.
+            // Check the same receipt with every possible original superset
+            // (at most ten members); never authorize an added file or a new ID.
+            let missing = ((1u16 << count) - 1) ^ mask;
+            let mut extra = missing;
+            while extra != 0 && inventory_id(&mut bytes, mask | extra, count)? != previous {
+                extra = (extra - 1) & missing;
+            }
+            if extra == 0 {
+                return Err(invalid("Önceki kurulum değişti / Previous installation changed"));
+            }
         }
-        Ok(Self { link, identity: hash(&bytes)?, current, version, present, expected: count, modified })
+        Ok(Self { link, identity, current, version, present, expected: count, modified })
     }
+}
+
+// Full inventories keep their original journal ID. Restoration always requires
+// the exact ID, including the missing-file bitmap for a partial repair.
+fn inventory_id(bytes: &mut Vec<u8>, mask: u16, count: usize) -> io::Result<[u8; 32]> {
+    if mask.count_ones() as usize == count { return hash(bytes); }
+    let len = bytes.len();
+    bytes.extend_from_slice(&mask.to_le_bytes());
+    let id = hash(bytes);
+    bytes.truncate(len);
+    id
 }
 
 pub(super) fn read() -> io::Result<Probe> {
@@ -105,7 +134,7 @@ pub(super) fn read() -> io::Result<Probe> {
     let restorable = rollback && Inventory::verified(&previous).is_ok();
     backups += usize::from(rollback && !restorable);
     let installed = exists(&dir)?;
-    let manifest = installed.then(|| Inventory::read(&dir)).transpose();
+    let manifest = installed.then(|| Inventory::read(&dir, None)).transpose();
     let (manifest, untrusted) = match manifest {
         Ok(verified) => (verified, false),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => (None, true),

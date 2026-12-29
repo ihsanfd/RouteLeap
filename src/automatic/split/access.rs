@@ -13,31 +13,50 @@ use std::{io, net::Ipv4Addr, sync::{Arc, mpsc}, time::{Duration, Instant}};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Loss { Dns, Https }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Regression { family: usize, loss: Loss }
+struct Regression([Option<Loss>; 2]);
+
+impl Regression {
+    fn collect(loss: impl FnMut(usize) -> Option<Loss>) -> Option<Self> {
+        let families = std::array::from_fn(loss);
+        families.iter().any(Option::is_some).then_some(Self(families))
+    }
+
+    fn repeated(self, next: Self) -> Option<Self> {
+        Self::collect(|i| self.0[i].filter(|loss| Some(*loss) == next.0[i]))
+    }
+}
+
+fn healthy(round: &Round, family: usize) -> bool {
+    round.pair(family).iter().all(|s| s.verified() && s.path == Path::OutsideSession)
+}
 
 fn regression(before: Round, after: Round) -> Option<Regression> {
     if after.rows.iter().any(|s| s.verified()) { return None; }
-    for family in 0..2 {
-        let healthy = before.pair(family).iter().all(|s| s.verified() && s.path == Path::OutsideSession);
-        if !healthy { continue; }
+    Regression::collect(|family| {
+        if !healthy(&before, family) { return None; }
         let pair = after.pair(family);
         if pair.iter().all(|s| s.dns.is_some_and(|d| matches!(d.outcome, WindowsDns::NoReply | WindowsDns::Failed))) {
-            return Some(Regression { family, loss: Loss::Dns });
+            return Some(Loss::Dns);
         }
         // An HTTP response (including 403/5xx), certificate error, failed
         // challenge, missing peer, or a single timeout is not an outage.
-        if pair.iter().all(|s| s.resolved() && s.https.is_some_and(|h| matches!(h.outcome, Https::Tcp | Https::NoReply))) {
-            return Some(Regression { family, loss: Loss::Https });
-        }
-    }
-    None
+        pair.iter().all(|s| s.resolved() && s.https.is_some_and(|h| matches!(h.outcome, Https::Tcp | Https::NoReply)))
+            .then_some(Loss::Https)
+    })
 }
 fn outcome(loss: Option<Regression>, restored: Option<Round>) -> DesktopIssue {
-    let Some(loss) = loss else { return DesktopIssue::Uncertain };
-    if !restored.is_some_and(|r| r.pair(loss.family).iter().all(|s| s.path == Path::OutsideSession && s.verified())) {
-        return DesktopIssue::Uncertain;
+    let (Some(loss), Some(round)) = (loss, restored) else { return DesktopIssue::Uncertain };
+    let mut cause = None;
+    for (i, family) in loss.0.into_iter().enumerate() {
+        let Some(kind) = family else { continue };
+        if !healthy(&round, i) || cause.is_some_and(|other| other != kind) { return DesktopIssue::Uncertain; }
+        cause = Some(kind);
     }
-    match loss.loss { Loss::Dns => DesktopIssue::Access, Loss::Https => DesktopIssue::HttpsAccess }
+    match cause {
+        Some(Loss::Dns) => DesktopIssue::Access,
+        Some(Loss::Https) => DesktopIssue::HttpsAccess,
+        None => DesktopIssue::Uncertain,
+    }
 }
 
 fn eligible(panel: &Panel<'_>, policy: &routing::Scope, name: &str) -> bool {
@@ -145,7 +164,7 @@ impl Check {
             trace::active(round, self.loss.is_some());
             let regression = self.baseline.and_then(|pre| regression(pre, round));
             if let Some(first) = self.loss {
-                if regression == Some(first) { self.confirmed = Some(first); }
+                self.confirmed = regression.and_then(|next| first.repeated(next));
             } else if let Some(loss) = regression {
                 trace::issue();
                 self.loss = Some(loss);
@@ -153,13 +172,21 @@ impl Check {
                 self.batch = self.measure(panel, true);
             }
         }
-        if self.confirmed.is_some() && self.physical.is_none() && self.comparable() {
-            // If the physical control also failed, the root cause is unknown.
-            // Still fail safe on a repeated loss of *both* normal paths.
-            if self.bypass != Some(true) { self.confirmed = None; }
+        if self.physical.is_none() && self.confirmed_loss(|| self.comparable()) {
             return Err(io::Error::other(DesktopIssue::Uncertain));
         }
         Ok(())
+    }
+
+    fn confirmed_loss(&self, current: impl FnOnce() -> bool) -> bool {
+        self.confirmed.is_some() && current()
+    }
+
+    // A dying worker can interrupt the physical probe. The two failed rounds
+    // still warrant a pause, but cannot establish attribution on their own.
+    pub(super) fn interrupted(&self) -> Option<DesktopIssue> {
+        self.confirmed_loss(|| self.comparable()).then_some(DesktopIssue::Uncertain)
+            .or_else(|| self.passive())
     }
     pub(super) fn passive(&self) -> Option<DesktopIssue> {
         if self.batch.is_some() || self.since.elapsed() > Duration::from_secs(45) { return None; }
@@ -176,7 +203,9 @@ impl Check {
     pub(super) fn comparing(&self) -> bool { self.batch.is_some() || self.physical.is_some() }
     pub(super) fn stop(&mut self) { self.batch = None; }
     pub(super) fn restored(&self, panel: &Panel<'_>, cancelled: impl Fn() -> bool) -> DesktopIssue {
-        if self.confirmed.is_none() || !self.comparable() || cancelled() { return DesktopIssue::Uncertain; }
+        if self.bypass != Some(true) || self.confirmed.is_none() || !self.comparable() || cancelled() {
+            return DesktopIssue::Uncertain;
+        }
         let round = self.measure(panel, false).and_then(|b| b.wait(&cancelled));
         if !self.comparable() || cancelled() { return DesktopIssue::Uncertain; }
         if let Some(round) = round { trace::after(round); }

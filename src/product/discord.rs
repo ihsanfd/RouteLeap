@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{*, discord_install::Availability, logon::Logon};
 use routeleap::automatic::split::DiscordPolicy;
-use std::{thread::JoinHandle, time::{Duration, Instant}};
+use std::{sync::mpsc::{Receiver, TryRecvError, sync_channel}, time::{Duration, Instant}};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 
 const WAIT: Duration = Duration::from_secs(300);
+const CHECK_LIMIT: Duration = Duration::from_secs(30);
+const DISPATCH_LIMIT: Duration = Duration::from_millis(250);
+pub(super) const CHECKED: u32 = WM_APP + 4;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 enum Progress {
@@ -36,8 +39,16 @@ impl Progress {
 // A request follows the exact saved profile across retries, not a slot or a
 // generation. Only an observation from the current attempt may satisfy it.
 struct Pending<T> {
-    profile: T,
+    // None while the daily engine is retrying the original saved intent.
+    profile: Option<T>,
     since: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Approval {
+    since: Instant,
+    generation: u64,
+    network: u64,
 }
 
 struct Controller<T> {
@@ -52,13 +63,13 @@ impl<T: Copy + Eq> Controller<T> {
     fn begin(&mut self, now: Instant, authorized: bool, enabled: bool, wanted: bool, profile: Option<T>) {
         if self.admitted || !authorized || !enabled { return; }
         self.admitted = true;
-        self.progress = match profile {
-            None => Progress::MissingProfile,
-            Some(_) if !wanted => Progress::Stopped,
-            Some(profile) => {
-                self.pending = Some(Pending { profile, since: now });
-                Progress::Waiting
-            }
+        self.progress = if wanted {
+            self.pending = Some(Pending { profile, since: now });
+            Progress::Waiting
+        } else if profile.is_none() {
+            Progress::MissingProfile
+        } else {
+            Progress::Stopped
         };
     }
 
@@ -71,31 +82,42 @@ impl<T: Copy + Eq> Controller<T> {
         if self.pending.is_some() || self.progress == Progress::Expired { self.finish(Progress::Stopped); }
     }
 
-    fn decision(&mut self, sample: Sample<T>) -> Option<u64> {
-        let pending = self.pending.as_ref()?;
+    fn decision(&mut self, sample: Sample<T>) -> Option<Approval> {
+        let pending = self.pending.as_mut()?;
         let view = sample.view;
-        let reason = if !sample.enabled || !view.wanted || view.manually_stopped || view.state == State::Stopping {
+        // Bind the first target reported by the engine, never the selected UI
+        // slot. A subsequent teardown cannot clear or replace that binding.
+        if pending.profile.is_none() { pending.profile = sample.profile; }
+        let retrying_intent = pending.profile.is_none() && view.state == State::Blocked
+            && view.failure == Failure::Profile;
+        let reason = if !sample.enabled || view.manually_stopped {
             Progress::Stopped
-        } else if sample.profile != Some(pending.profile) {
-            Progress::Changed
-        } else if matches!(view.state, State::Blocked | State::Failed) {
-            Progress::Blocked
+        } else if !view.wanted {
+            if pending.profile.is_none() { Progress::MissingProfile } else { Progress::Stopped }
         } else if let Some(veto) = sample.install.filter(|v| *v != Availability::Ready) {
             Progress::Skipped(veto)
         } else if sample.now.saturating_duration_since(pending.since) >= WAIT {
             Progress::Expired
+        } else if sample.profile != pending.profile && !(view.state == State::Stopping && sample.profile.is_none()) {
+            Progress::Changed
+        } else if view.state == State::Stopping {
+            // A disconnected worker can be draining while intent is still on.
+            return None;
+        } else if matches!(view.state, State::Blocked | State::Failed) && !retrying_intent {
+            Progress::Blocked
         } else if sample.policy == DiscordPolicy::Exception {
             Progress::Direct
         } else if sample.policy == DiscordPolicy::Unavailable {
             Progress::Unavailable
         } else {
             let health = view.session.health;
-            return (sample.install == Some(Availability::Ready) && view.state == State::Active
-                && view.generation != 0 && view.last_success_generation == view.generation
+            return (pending.profile.is_some() && sample.install == Some(Availability::Ready)
+                && view.state == State::Active && view.generation != 0
+                && view.last_success_generation == view.generation
                 && view.recent && health.network == view.checks.network
                 && health.proof.is_some_and(|at| at >= pending.since && at <= sample.now)
                 && view.session.dns_ready && sample.policy == DiscordPolicy::Applied)
-                .then_some(view.generation);
+                .then_some(Approval { since: pending.since, generation: view.generation, network: health.network });
         };
         self.finish(reason);
         None
@@ -103,7 +125,7 @@ impl<T: Copy + Eq> Controller<T> {
 
     // Called inside the trusted launcher's last gate, never on the first green
     // indicator. Spend before CreateProcess, even if the launcher then fails.
-    fn commit(&mut self, expected: u64, fresh: Sample<T>, spend: impl FnOnce() -> bool) -> bool {
+    fn commit(&mut self, expected: Approval, fresh: Sample<T>, spend: impl FnOnce() -> bool) -> bool {
         if self.decision(fresh) != Some(expected) { return false; }
         let once = spend();
         self.finish(if once { Progress::Requested } else { Progress::Blocked });
@@ -142,11 +164,85 @@ impl Drop for Watch {
     fn drop(&mut self) { unsafe { UnhookWinEvent(self.0); } }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Inspect,
+    Enable,
+    Launch(Approval),
+}
+
+enum Report {
+    Inspected(Availability),
+    Enable(Availability),
+    Launch(Approval, Result<discord_install::Prepared, Availability>),
+}
+
+impl Work {
+    fn run(self) -> Report {
+        let result = discord_install::prepare();
+        if let Self::Launch(approval) = self { return Report::Launch(approval, result); }
+        // Preferences need only a status, not open handles to Discord.
+        let status = result.err().unwrap_or(Availability::Ready);
+        if self == Self::Enable { Report::Enable(status) } else { Report::Inspected(status) }
+    }
+}
+
+// The posted message is only a wakeup. A single bounded channel owns each
+// result, including its file pins. Never join a thread from the message loop.
+struct Check {
+    started: Option<Instant>,
+    cancelled: bool,
+    receiver: Receiver<(Instant, Report)>,
+}
+
+impl Check {
+    fn start(hwnd: HWND, work: Work) -> io::Result<Self> {
+        let (sender, receiver) = sync_channel(1);
+        let window = hwnd as usize;
+        let started = Some(Instant::now());
+        std::thread::Builder::new().spawn(move || {
+            let report = work.run();
+            if sender.send((Instant::now(), report)).is_ok() {
+                unsafe { PostMessageW(window as HWND, CHECKED, 0, 0); }
+            }
+        })?;
+        Ok(Self { started, cancelled: false, receiver })
+    }
+
+    fn poll(slot: &mut Option<Self>, now: Instant) -> Option<(Instant, Report)> {
+        let task = slot.as_mut()?;
+        let result = task.receiver.try_recv();
+        let timeout = task.started.is_none_or(|at| now.saturating_duration_since(at) >= CHECK_LIMIT);
+        if matches!(result, Err(TryRecvError::Empty)) {
+            // Fail closed but reserve the slot until the OS call actually returns.
+            if !timeout { return None; }
+            task.started.take()?;
+            return Some((now, Report::Inspected(Availability::Unknown)));
+        }
+        let cancelled = task.cancelled;
+        *slot = None;
+        match result {
+            Ok((at, report)) if !timeout => {
+                if cancelled || now.saturating_duration_since(at) >= DISPATCH_LIMIT {
+                    let status = match report {
+                        Report::Launch(_, result) => result.err().unwrap_or(Availability::Ready),
+                        Report::Inspected(status) | Report::Enable(status) => status,
+                    };
+                    Some((at, Report::Inspected(status)))
+                } else {
+                    Some((at, report))
+                }
+            }
+            _ => Some((now, Report::Inspected(Availability::Unknown))),
+        }
+    }
+}
+
 pub(super) struct Coordinator {
     pub(super) enabled: Cell<bool>,
     startup: Cell<bool>,
     install: Cell<Option<Availability>>,
-    checking: RefCell<Option<JoinHandle<Availability>>>,
+    checking: RefCell<Option<Check>>,
     controller: RefCell<Controller<profiles::Target>>,
     logon: Cell<Option<Logon>>,
     watch: RefCell<Option<Watch>>,
@@ -164,24 +260,26 @@ impl Coordinator {
 
 
     pub(super) fn cancel(&self) {
+        if let Some(check) = self.checking.borrow_mut().as_mut() { check.cancelled = true; }
         self.controller.borrow_mut().cancel();
         self.watch.take();
         self.logon.set(None);
     }
 
-    fn check(&self) {
-        self.install.set(None);
-        if self.checking.borrow().is_some() { return; }
-        match std::thread::Builder::new().spawn(discord_install::inspect) {
-            Ok(task) => self.checking.replace(Some(task)),
-            Err(_) => { self.install.set(Some(Availability::Unknown)); None }
-        };
+    fn check(&self, hwnd: HWND, work: Work) {
+        let mut slot = self.checking.borrow_mut();
+        if slot.is_some() { return; }
+        if !matches!(work, Work::Launch(_)) { self.install.set(None); }
+        match Check::start(hwnd, work) {
+            Ok(task) => *slot = Some(task),
+            Err(_) => self.install.set(Some(Availability::Unknown)),
+        }
     }
 
     pub(super) unsafe fn recheck(&self, hwnd: HWND, app: &App, startup: bool) {
         if !startup { self.cancel(); }
         self.startup.set(startup);
-        self.check();
+        self.check(hwnd, Work::Inspect);
         unsafe { self.render(hwnd, app); }
     }
 
@@ -190,11 +288,11 @@ impl Coordinator {
         let Some(id) = logon::take() else { return };
         self.startup.set(true);
         self.logon.set(Some(id));
-        self.schedule(app);
+        self.schedule(hwnd, app);
         unsafe { self.render(hwnd, app); }
     }
 
-    fn schedule(&self, app: &App) {
+    fn schedule(&self, hwnd: HWND, app: &App) {
         let (view, profile) = app.engine.borrow().current();
         let mut controller = self.controller.borrow_mut();
         let wanted = view.wanted && !view.manually_stopped;
@@ -205,16 +303,8 @@ impl Coordinator {
                 controller.finish(Progress::Skipped(Availability::Unknown));
                 return;
             };
-            // Snapshot once after installing the hook. A manual launch that
-            // closes during the slower signature check must still consume this login.
-            match discord_install::running() {
-                Ok(false) => {
-                    self.watch.replace(Some(watch));
-                    self.check();
-                }
-                Ok(true) => controller.finish(Progress::Skipped(Availability::Running)),
-                Err(_) => controller.finish(Progress::Skipped(Availability::Unknown)),
-            }
+            self.watch.replace(Some(watch));
+            self.check(hwnd, Work::Inspect);
         }
     }
 
@@ -226,13 +316,20 @@ impl Coordinator {
             policy: view.session.discord_policy_current() }
     }
 
-    fn permit(&self, hwnd: HWND, app: &App, expected: u64) -> bool {
+    fn permit(&self, hwnd: HWND, app: &App, expected: Approval, checked: Instant,
+        prepared: &discord_install::Prepared) -> bool {
         let Some(login) = self.logon.get() else { return false };
         if !crate::daily::startup(None).unwrap_or(false) || !profiles::PanelPreferences::load().discord_startup
             || !login.is_current() { self.cancel(); return false; }
-        let target = profiles::intent(false).ok().and_then(|i| i.target);
-        if target.is_none_or(|t| profiles::target_ready(t).is_err()) {
+        let Ok(intent) = profiles::intent(false) else { return false; };
+        let Some(target) = intent.target else {
             self.controller.borrow_mut().finish(Progress::MissingProfile);
+            return false;
+        };
+        if let Err(error) = profiles::target_ready(target) {
+            if !matches!(error.raw_os_error(), Some(32 | 33)) && error.kind() != io::ErrorKind::WouldBlock {
+                self.controller.borrow_mut().finish(Progress::MissingProfile);
+            }
             return false;
         }
         // Signature checks can finish after the user clicked Stop. Let the
@@ -241,47 +338,69 @@ impl Coordinator {
             let mut msg = MSG::default();
             if GetQueueStatus(QS_HOTKEY | QS_MOUSEBUTTON | QS_KEY) >> 16 != 0
                 || PeekMessageW(&mut msg, hwnd, WM_COMMAND, WM_COMMAND, PM_NOREMOVE) != 0
-                || (PeekMessageW(&mut msg, hwnd, EVENT, EVENT, PM_NOREMOVE) != 0
-                    && msg.wParam == WM_COMMAND as usize)
+                || PeekMessageW(&mut msg, hwnd, EVENT, EVENT, PM_NOREMOVE) != 0
             {
                 return false;
             }
         }
         let fresh = self.sample(app);
-        if fresh.profile != target {
+        if fresh.profile.is_some_and(|profile| profile != target) {
             self.controller.borrow_mut().finish(Progress::Changed);
+            return false;
+        }
+        if fresh.now.saturating_duration_since(checked) >= DISPATCH_LIMIT || !prepared.unchanged() {
             return false;
         }
         self.controller.borrow_mut().commit(expected, fresh, || login.spend())
     }
 
     pub(super) unsafe fn tick(&self, hwnd: HWND, app: &App) {
-        let complete = self.checking.borrow().as_ref().is_some_and(|task| task.is_finished());
-        if complete && let Some(task) = self.checking.take() {
-            self.install.set(Some(task.join().unwrap_or(Availability::Unknown)));
-        }
         let before = self.controller.borrow().progress;
+        let report = Check::poll(&mut self.checking.borrow_mut(), Instant::now());
+        let complete = report.is_some();
+        let mut launch = None;
+        if let Some((at, result)) = report {
+            match result {
+                Report::Inspected(status) => self.install.set(Some(status)),
+                Report::Enable(status) => {
+                    self.install.set(Some(status));
+                    self.startup.set(crate::daily::startup(None).unwrap_or(false));
+                    if !self.enabled.get() && self.usable() && !app.restoring.get()
+                        && !app.emergency_pending.get() && at.elapsed() < DISPATCH_LIMIT {
+                        self.save(app, true);
+                    }
+                }
+                Report::Launch(expected, result) => {
+                    if let Err(issue) = &result { self.install.set(Some(*issue)); }
+                    launch = Some((expected, at, result));
+                }
+            }
+        }
         if before == Progress::Waiting {
             let decision = self.controller.borrow_mut().decision(self.sample(app));
-            if let Some(generation) = decision {
-                let mut reached_gate = false;
-                let result = discord_install::launch(|| {
-                    reached_gate = true;
-                    self.permit(hwnd, app, generation)
-                });
-                if let Err(issue) = result {
-                    let mut controller = self.controller.borrow_mut();
-                    if controller.progress == Progress::Requested {
-                        controller.finish(Progress::Failed);
-                    } else if !reached_gate {
-                        self.install.set(Some(issue));
-                        controller.finish(Progress::Skipped(issue));
+            if let Some(approval) = decision {
+                if let Some((expected, at, result)) = launch {
+                    if approval == expected
+                        && discord_install::launch(result, |prepared| self.permit(hwnd, app, expected, at, prepared)).is_err()
+                        && self.controller.borrow().progress == Progress::Requested {
+                        self.controller.borrow_mut().finish(Progress::Failed);
                     }
+                } else {
+                    self.check(hwnd, Work::Launch(approval));
                 }
             }
             if self.controller.borrow().pending.is_none() { self.watch.take(); }
         }
         if complete || before != self.controller.borrow().progress { unsafe { self.render(hwnd, app); } }
+    }
+
+    fn save(&self, app: &App, enable: bool) {
+        let saved = preferences::persist(app, enable).is_ok();
+        self.save_failed.set(!saved);
+        if saved {
+            self.enabled.set(enable);
+            self.disabled_here.set(!enable);
+        }
     }
 
     pub(super) unsafe fn command(&self, hwnd: HWND, app: &App, id: usize) {
@@ -290,23 +409,16 @@ impl Coordinator {
             if self.controller.borrow().progress == Progress::Expired && self.enabled.get() && startup
                 && self.logon.get().is_some_and(Logon::is_current) {
                 *self.controller.borrow_mut() = Controller::new();
-                self.schedule(app);
+                self.schedule(hwnd, app);
             } else {
                 unsafe { self.recheck(hwnd, app, startup); }
             }
+        } else if self.enabled.get() {
+            self.cancel();
+            self.save(app, false);
         } else {
-            let enable = !self.enabled.get();
-            if enable {
-                self.startup.set(startup);
-                self.install.set(Some(discord_install::inspect()));
-                if !self.usable() { unsafe { self.render(hwnd, app); } return; }
-            } else { self.cancel(); }
-            let saved = preferences::persist(app, enable).is_ok();
-            self.save_failed.set(!saved);
-            if saved {
-                self.enabled.set(enable);
-                self.disabled_here.set(!enable);
-            }
+            self.startup.set(startup);
+            if self.usable() { self.check(hwnd, Work::Enable); }
         }
         unsafe { self.render(hwnd, app); }
     }
@@ -337,7 +449,8 @@ impl Coordinator {
             let progress = self.controller.borrow().progress;
             text(GetDlgItem(hwnd, DISCORD_PROGRESS as _), progress.text());
             let settings = app.settings.get() && !app.routes_page.get() && !app.doctor_page.get();
-            let show = settings && (self.enabled.get() || !matches!(self.install.get(), None | Some(Availability::Absent)));
+            let show = settings && (self.enabled.get() || self.checking.borrow().is_some()
+                || !matches!(self.install.get(), None | Some(Availability::Absent)));
             for id in [DISCORD_STARTUP, DISCORD_NOTE, DISCORD_CHECK] {
                 let control = GetDlgItem(hwnd, id as _);
                 if !show && GetFocus() == control { SetFocus(GetDlgItem(hwnd, SETTINGS as _)); }

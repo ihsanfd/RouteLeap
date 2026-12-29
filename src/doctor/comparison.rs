@@ -5,6 +5,7 @@
 use super::{Https, Timed, WindowsDns, network};
 use crate::{automatic, routing};
 use std::{
+    io,
     net::IpAddr,
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, mpsc},
     time::{Duration, Instant},
@@ -146,7 +147,23 @@ impl Drop for Batch {
         BUSY.store(false, Ordering::Release);
     }
 }
+// Both address families must respect the same destination policy.
+fn candidates(eligible: impl Fn(&str) -> bool) -> impl Iterator<Item = (usize, &'static str)> {
+    let allowed = NAMES.map(eligible);
+    (0..4).filter_map(move |i| allowed[i % 2].then_some((i, NAMES[i % 2])))
+}
+
 impl Batch {
+    // Manual and post-disconnect checks share the same filter admission.
+    pub(super) fn filtered(scope: Scope, active: bool, cancelled: impl Fn() -> bool) -> io::Result<Option<Round>> {
+        let filters = crate::tunnel::filters::Rules::load()?;
+        if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
+        let batch = Self::begin(scope, active, |name| !filters.blocks(name));
+        let round = batch.and_then(|b| b.wait(&cancelled));
+        if cancelled() || !scope.current() { return Err(io::ErrorKind::Interrupted.into()); }
+        Ok(round)
+    }
+
     pub fn begin(scope: Scope, active: bool, eligible: impl Fn(&str) -> bool) -> Option<Self> {
         if !scope.current() || BUSY.swap(true, Ordering::AcqRel) { return None; }
         let (tx, receiver) = mpsc::channel();
@@ -159,10 +176,11 @@ impl Batch {
         };
         let auditor = AUDITOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if active != auditor.is_some() { return None; }
-        for i in 0..4 {
-            let name = NAMES[i % 2];
+        for (i, name) in candidates(|name| eligible(name) && !routing::forced(name)
+            && !routing::saved(name) && !super::cooling(name))
+        {
             let v6 = i >= 2;
-            if !scope.routes.available(v6) || !eligible(name) || routing::forced(name) || routing::saved(name) { continue; }
+            if !scope.routes.available(v6) { continue; }
             // Bound even non-cancellable OS calls. A saturated pool is missing
             // evidence, never a failed lookup, and cannot drive a rollback.
             if OUTSTANDING.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 12).then_some(n + 1)).is_err() { continue; }

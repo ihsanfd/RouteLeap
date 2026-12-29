@@ -91,14 +91,68 @@ fn receive(pipe: &mut File, deadline: Instant, max: usize) -> io::Result<Vec<u8>
     }
 }
 
+pub(crate) const WANTED: usize = 1;
+pub(crate) const IDLE: usize = 2;
+
+#[cfg(any(routeleap_setup, test))]
+pub(crate) fn continue_panel(reply: usize, in_app: bool) -> bool {
+    // Older panels return zero for the replacement command. Only a staged
+    // in-app upgrade of a running, verified panel can use that legacy case.
+    match reply {
+        WANTED => true,
+        IDLE => false,
+        0 => in_app,
+        _ => false,
+    }
+}
+
+#[cfg(routeleap_setup)]
+pub(crate) fn download_id() -> Option<u128> {
+    if std::env::args_os().nth(1)? != "--setup-update" { return None; }
+    crate::update_residue::download_id(&std::env::current_exe().ok()?)
+}
+
+// No path, profile or startup setting is passed between processes. A download
+// ID only narrows the search; the account receipt and digest still authorize it.
+#[derive(Debug, PartialEq, Eq)]
+struct Commit {
+    resume: bool,
+    download: Option<u128>,
+}
+
+impl Commit {
+    #[cfg(any(routeleap_setup, test))]
+    fn encode(&self) -> String {
+        let verb = if self.resume { "resume" } else { "commit" };
+        match self.download {
+            Some(id) => format!("{verb}:{id:032x}\n"),
+            None => format!("{verb}\n"),
+        }
+    }
+
+    #[cfg(any(not(routeleap_setup), test))]
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let line = std::str::from_utf8(bytes).ok().and_then(|s| s.strip_suffix('\n')).ok_or_else(invalid)?;
+        let (verb, download) = match line.split_once(':') {
+            None => (line, None),
+            Some((verb, id)) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                (verb, Some(u128::from_str_radix(id, 16).map_err(|_| invalid())?)),
+            _ => return Err(invalid()),
+        };
+        let resume = match verb { "resume" => true, "commit" => false, _ => return Err(invalid()) };
+        Ok(Self { resume, download })
+    }
+}
+
 #[cfg(routeleap_setup)]
 pub(crate) struct Server {
     pipe: File,
     nonce: u128,
+    resume: bool,
 }
 #[cfg(routeleap_setup)]
 impl Server {
-    pub(crate) fn create() -> io::Result<Self> {
+    pub(crate) fn create(resume: bool) -> io::Result<Self> {
         use ring::rand::{SecureRandom, SystemRandom};
         let mut random = [0; 16];
         SystemRandom::new()
@@ -147,6 +201,7 @@ impl Server {
         Ok(Self {
             pipe: unsafe { File::from_raw_handle(raw) },
             nonce,
+            resume,
         })
     }
     pub(crate) fn argument(&self) -> String {
@@ -180,7 +235,8 @@ impl Server {
         validate_frame(&receive(&mut self.pipe, deadline, 256)?, self.nonce)
     }
     pub(crate) fn commit(&mut self) -> io::Result<()> {
-        self.pipe.write_all(b"commit\n")?;
+        let commit = Commit { resume: self.resume, download: download_id() };
+        self.pipe.write_all(commit.encode().as_bytes())?;
         validate_frame(
             &receive(&mut self.pipe, Instant::now() + Duration::from_secs(5), 256)?,
             self.nonce,
@@ -207,13 +263,9 @@ fn trusted_setup(pid: u32) -> io::Result<()> {
 }
 
 #[cfg(not(routeleap_setup))]
-pub(crate) fn panel_ready() -> io::Result<()> {
-    let Some(arg) = std::env::args().nth(1) else {
-        return Ok(());
-    };
-    let Some(value) = arg.strip_prefix("--first-launch=") else {
-        return Ok(());
-    };
+pub(crate) fn panel_ready() -> io::Result<bool> {
+    let arg = std::env::args().nth(1).ok_or_else(invalid)?;
+    let value = arg.strip_prefix("--first-launch=").ok_or_else(invalid)?;
     let (nonce, parent) = value.split_once(':').ok_or_else(invalid)?;
     if nonce.len() != 32 {
         return Err(invalid());
@@ -255,8 +307,10 @@ pub(crate) fn panel_ready() -> io::Result<()> {
     routeleap::routing::readiness()?;
     routeleap::automatic::service_health()?;
     pipe.write_all(&frame(nonce))?;
-    if receive(&mut pipe, deadline, 32)? != b"commit\n" {
-        return Err(invalid());
+    let commit = Commit::parse(&receive(&mut pipe, deadline, 40)?)?;
+    if let Some(id) = commit.download {
+        crate::update_residue::after_setup(server, id);
     }
-    pipe.write_all(&frame(nonce))
+    pipe.write_all(&frame(nonce))?;
+    Ok(commit.resume)
 }
