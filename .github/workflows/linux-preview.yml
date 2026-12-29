@@ -9,7 +9,7 @@ permissions:
   attestations: write
 jobs:
   verify:
-    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '20f797665932f1551ca800de2ec5560f96663b8a'
+    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '9fc1f5a9ed0e23960a8d431715b7084c365cade8'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -74,7 +74,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   publish:
-    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '20f797665932f1551ca800de2ec5560f96663b8a'
+    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '9fc1f5a9ed0e23960a8d431715b7084c365cade8'
     needs: verify
     permissions:
       contents: write
@@ -149,7 +149,7 @@ jobs:
 
   share:
     needs: public-download
-    if: github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '20f797665932f1551ca800de2ec5560f96663b8a'
+    if: github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '9fc1f5a9ed0e23960a8d431715b7084c365cade8'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

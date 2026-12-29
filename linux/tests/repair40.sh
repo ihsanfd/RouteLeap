@@ -9,6 +9,8 @@ archive=/usr/share/routeleap/runtime.zip
 launcher=/usr/bin/routeleap
 panel=/usr/lib/routeleap/routeleap/gui.py
 policy=/usr/lib/routeleap/policy
+# Make unexpected package layout and runner permission changes diagnosable.
+stat -c "%a %u %g %n" / /run /var /var/lib /var/lib/dpkg /usr /usr/bin /usr/sbin /usr/lib /usr/share /usr/share/routeleap /usr/lib/routeleap /usr/lib/routeleap/routeleap
 "$repair" --check
 tmp=$(mktemp -d)
 cp -a -- "$archive" "$launcher" "$panel" "$policy" "$tmp/"
