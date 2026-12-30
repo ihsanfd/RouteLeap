@@ -135,6 +135,10 @@ pub(crate) fn flow(code: u8, token: u64, detail: u64) {
 }
 
 pub fn timeline(english: bool) -> String {
+    format_timeline(&log(), english)
+}
+
+fn format_timeline(journal: &Journal, english: bool) -> String {
     const LABELS: [(&str, &str); 30] = [
         ("?", "?"), ("Bağlan", "Connect"), ("Oturum açma", "Login"), ("Güncelleme", "Update"),
         ("Panel kurtarma", "Panel recovery"), ("Kullanıcı durdurdu", "Stopped by user"),
@@ -159,10 +163,10 @@ pub fn timeline(english: bool) -> String {
         ("Doğrudan sıfırlandı", "Direct reset"),
         ("Siteye özel adres kullanılmadı", "No site-specific address"),
         ("Doğrudan TLS başlangıcında TCP sıfırlandı", "Direct TCP reset during TLS startup")];
-    const FAILURES: [&str; 13] = ["other", "WireSock", "NRPT", "busy", "service", "protocol", "driver",
-        "cleanup", "profile", "service-stopped", "storage", "access-regression", "baseline-unknown"];
+    const FAILURES: [&str; 16] = ["other", "WireSock", "NRPT", "busy", "service", "protocol", "driver",
+        "cleanup", "profile", "service-stopped", "storage", "access-regression", "baseline-unknown",
+        "rollback-unconfirmed", "https-access-regression", "wfp-filter-inventory"];
     let label = |pair: &(&'static str, &'static str)| if english { pair.1 } else { pair.0 };
-    let journal = log();
     let mut text = String::from(if english { "Local events (UTC, newest first)\r\n" } else { "Yerel olaylar (UTC, son olay önce)\r\n" });
     if journal.failed { text.push_str(if english { "History not saved.\r\n" } else { "Geçmiş kaydedilemedi.\r\n" }); }
     let today = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;

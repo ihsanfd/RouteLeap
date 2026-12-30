@@ -54,7 +54,7 @@ pub(crate) struct Snapshot {
 pub(crate) enum Failure {
     #[default]
     Other, WireSock, Nrpt, Busy, Helper, Protocol, Driver, Cleanup, Profile, ServiceStopped, Storage,
-    Access, Uncertain, RollbackUnconfirmed, HttpsAccess,
+    Access, Uncertain, RollbackUnconfirmed, HttpsAccess, FilterInventory,
 }
 
 fn issue(error: &io::Error) -> Option<DesktopIssue> {
@@ -83,6 +83,8 @@ pub(crate) fn classify(error: &io::Error) -> Failure {
         Failure::Busy
     } else if message.contains("helper") || message.contains("routeleap service") || error.raw_os_error() == Some(1060) {
         Failure::Helper
+    } else if message.contains("wfp") || message.contains("filter inventory") {
+        Failure::FilterInventory
     } else if message.contains("driver") || message.contains("windivert") {
         Failure::Driver
     } else if error.kind() == io::ErrorKind::AlreadyExists {
@@ -259,24 +261,27 @@ impl Controller {
             routeleap::doctor::begin_attempt(id, attempt.retries);
             record(Event::Attempt, id, attempt.port as u64);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt(&mut attempt)));
-            let mut failure = result.unwrap_or_else(|_| Err(Fault::blocked(io::ErrorKind::Other, Failure::Cleanup))).err();
+            let failure = result.unwrap_or_else(|_| Err(Fault::blocked(io::ErrorKind::Other, Failure::Cleanup))).err();
+            // Record the attempt, not the scheduling decision after reconciliation.
+            if let Some(f) = failure {
+                record(Event::Failure, id, (f.failure as u64) << 32 | f.kind as u64);
+                if f.port { record(Event::Port, id, attempt.port as u64); }
+            }
             let reconciliation = attempt.reconcile_failure(failure, || {
                 self.lock().draining(&attempt, now());
                 record(Event::Cleanup, id, 0);
                 split::reconcile().is_ok()
             });
-            if reconciliation == Some(true) {
+            let failure = if let (Some(true), Some(f)) = (reconciliation, failure) {
                 record(Event::Cleanup, id, 1);
-                failure = Some(if failure.is_some_and(|f| f.failure == Failure::RollbackUnconfirmed) {
-                    Fault::blocked(io::ErrorKind::Other, Failure::Uncertain)
+                Some(if f.failure == Failure::RollbackUnconfirmed {
+                    Fault::blocked(f.kind, Failure::Uncertain)
                 } else {
-                    fault(io::ErrorKind::BrokenPipe.into())
-                });
-            }
-            if let Some(f) = failure {
-                record(Event::Failure, id, (f.failure as u64) << 32 | f.kind as u64);
-                if f.port { record(Event::Port, id, attempt.port as u64); }
-            }
+                    Fault { state: State::Retrying, failure: Failure::Other, ..f }
+                })
+            } else {
+                failure
+            };
             let time = now();
             let mut plan = self.lock();
             plan.finish(&attempt, time, failure, random.hash_one(id));

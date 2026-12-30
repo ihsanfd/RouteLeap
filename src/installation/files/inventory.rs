@@ -88,9 +88,18 @@ const V040_DESKTOP: [&str; 10] = {
     hashes
 };
 
+const V041_DESKTOP: [&str; 10] = {
+    let mut hashes = V040_DESKTOP;
+    hashes[0] = "abb4dd779560bf383af7dd879d7e1acc42d5634cc027b1005941a84e1c27b016";
+    hashes[1] = "7fc7d0db8de158cb767c30f1ec68402b42b75ee80798bbcd55a2c4e930e6c8f9";
+    hashes[9] = "16d6364220dbc229c5e471e2eac270650636c657717ac27905b227bab19614e1";
+    hashes
+};
+
 pub(super) const LEGACY_FILES: usize = V038.len();
 
 pub(super) fn previous(record: &[u8]) -> Option<&'static str> {
+    if matches(record, &V041_DESKTOP) { return Some("0.4.1"); }
     if matches(record, &V040_DESKTOP) { return Some("0.4.0"); }
     if matches(record, &V038_DESKTOP) { return Some("0.3.8"); }
     [

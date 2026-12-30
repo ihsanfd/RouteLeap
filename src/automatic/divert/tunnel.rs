@@ -10,7 +10,7 @@ use crate::automatic::{
     packet::Evidence,
     split::{
         console,
-        inventory::{ACTIVE, BRIDGE_OBSERVER, wfp::Engine},
+        inventory::{ACTIVE, BRIDGE_OBSERVER, Snapshot, wfp::Engine},
     },
     supervisor::{Commands, Operation},
     watchdog,
@@ -446,6 +446,31 @@ impl Bridge {
     }
 }
 
+fn verify_inventory(before: &Snapshot, spec: &Spec) -> io::Result<()> {
+    // Both families of one WinDivert handle share the full weight, including
+    // the low 16-bit counter. A matching priority alone is not enough.
+    let mut v4 = None;
+    let mut v6 = None;
+    let mut observer = false;
+    for filter in &before.filters {
+        match (filter.weight >> 16, filter.direction) {
+            (ACTIVE, 1) if v4.is_none() => v4 = Some(filter.weight),
+            // Capture protects selected processes even without a v6 tunnel.
+            (ACTIVE, 3) if spec.selective && v6.is_none() => v6 = Some(filter.weight),
+            (BRIDGE_OBSERVER, 0) if spec.automatic => observer = true,
+            (BRIDGE_OBSERVER, 1) if spec.automatic => (),
+            _ => return Err(io::Error::other("unexpected WFP bridge filter")),
+        }
+    }
+    if v4.is_none() || (spec.automatic && !observer)
+        || (spec.selective && spec.tunnel6.is_some() && v6.is_none())
+        || (v6.is_some() && v6 != v4)
+    {
+        return Err(io::Error::other("WFP bridge filter inventory mismatch"));
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     commands: &mut Commands,
     spec: Spec,
@@ -516,27 +541,7 @@ pub(super) fn run(
             let _ = lane.drain();
         })?;
     let result = (|| {
-        if !before
-            .filters
-            .iter()
-            .any(|f| f.weight >> 16 == ACTIVE && f.direction == 1)
-            || (spec.tunnel6.is_some() && spec.selective
-                && !before.filters.iter().any(|f| f.weight >> 16 == ACTIVE && f.direction == 3))
-            || (spec.automatic
-                && !before
-                    .filters
-                    .iter()
-                    .any(|f| f.weight >> 16 == BRIDGE_OBSERVER && f.direction == 0))
-            || before.filters.iter().any(|f| match f.weight >> 16 {
-                ACTIVE => f.direction != 1 && !(spec.tunnel6.is_some() && spec.selective && f.direction == 3),
-                BRIDGE_OBSERVER => !spec.automatic || f.direction > 1,
-                _ => true,
-            })
-        {
-            return Err(io::Error::other(
-                "unexpected outbound IPv4 filter inventory",
-            ));
-        }
+        verify_inventory(&before, &spec)?;
         inventory
             .confirm_present(&before)
             .map_err(io::Error::other)?;

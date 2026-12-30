@@ -875,6 +875,7 @@ fn failure_text(kind: io::ErrorKind, failure: Failure) -> &'static str {
         Failure::Protocol => tr("Uygulama ve hizmet sürümleri farklı. RouteLeap’i yeniden başlat veya güncelle.", "Service version mismatch. Restart or update RouteLeap."),
         Failure::Helper => tr("RouteLeapService başlatılamadı. Kurulumu, Defender koruma geçmişini ve Kaspersky/ESET karantinasını kontrol et.", "The service could not start. Check setup, Defender history and Kaspersky/ESET quarantine."),
         Failure::Driver => tr("WinDivert kullanılamıyor. Sürücü engelini, Defender koruma geçmişini ve Kaspersky/ESET karantinasını kontrol et.", "WinDivert unavailable. Check driver blocking, Defender history and Kaspersky/ESET quarantine."),
+        Failure::FilterInventory => tr("Windows paket filtreleri doğrulanamadı. Oturum raporunu kontrol et.", "Windows packet filters could not be verified. Check the session report."),
         Failure::Cleanup | Failure::RollbackUnconfirmed => tr("Temizlik doğrulanamadı. İnternetimi geri getir’i veya çevrimdışı bakımı kullan.", "Cleanup unverified. Use Restore my internet or offline maintenance."),
         Failure::Access => tr("RouteLeap etkinleşince normal DNS bozuldu, değişiklik geri alındı. Şimdi dene veya ağı değiştir.", "Windows DNS failed on activation and recovered after rollback. Retry now or change networks."),
         Failure::HttpsAccess => tr("Normal HTTPS erişimi geri alınca düzeldi. Denemeler duraklatıldı. Doktor’u aç.", "Normal HTTPS recovered after rollback. Retries paused. Open Doctor."),
