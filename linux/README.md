@@ -1,17 +1,19 @@
-# RouteLeap for Linux · 0.4.0 Preview 1
+# RouteLeap for Linux · 0.4.3 Preview 1 candidate
 
 Choose the sites and applications that use WireGuard. Unselected traffic normally stays on your existing connection. Shared destinations can affect routing. Built for **Ubuntu Desktop 24.04 x86-64**. English and Türkçe.
 
-[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.4.0-preview.1/routeleap_0.4.0-preview.1_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
+**This branch is a test candidate.** The links below still point to the published Linux 0.4.0 preview.
+
+[Download the previous Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.4.0-preview.1/routeleap_0.4.0-preview.1_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
 
 ![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.4.0-preview.1/RouteLeap-Linux-en.png)
 
 ## Install or upgrade
 
-Disconnect and quit any previous instance. From the directory containing the downloaded package, run
+For the 0.4.3 test build, disconnect and quit any previous instance. From the directory containing the verified candidate package, run
 
 ```sh
-sudo apt install ./routeleap_0.4.0-preview.1_amd64.deb
+sudo apt install ./routeleap_0.4.3-preview.1_amd64.deb
 routeleap
 ```
 
@@ -22,12 +24,19 @@ Open the panel as your regular desktop user. You need a graphical Polkit agent. 
 3. Select **Connect** and approve the session helper. **Interface ready** describes local configuration. The handshake indicates peer contact. **Tunnel verified** requires a separate successful TLS/HTTP check to www.cloudflare.com. The check is optional.
 4. Open **Routes** to search sites, apps, exclusions and learned names. **Connection Doctor** can compare a public site directly and through WireGuard. Application observation shows up to 60 seconds of TCP and UDP counters. **Test service** checks the Discord public gateway response or the Roblox home page on the current IPv4 path. The selected service sees your exit IP. No account, token or cookie is required. These checks do not establish login, voice or gameplay.
 
-## Changes in 0.4.0
+## Changes in the 0.4.3 candidate
+
+- Connection Doctor separates IPv4 and IPv6 results. A network change invalidates the earlier comparison. Look for the two results beside each site.
+- A local DNS timeout or SERVFAIL can trigger one TCP retry to the same system resolver within a shared three-second budget. The resolver still selects the upstream server.
+- Unrelated rule edits can retain pending lookups and live routes. A direct exclusion withdraws known matching destinations while other names are being checked.
+- Login can wait up to five minutes for a missing external profile with a previously saved fingerprint. An edited profile needs confirmation. Discord shares this deadline with connection readiness.
+
+## Desktop controls
 
 - **Choose a profile.** On first use, create a WARP profile after reviewing the provider terms or import your own. While disconnected, drop one local WireGuard `.conf` on the window. Choose Save, Save and connect, or Cancel. The original is untouched.
 - **Find a route.** Ctrl+F opens Routes and focuses search. Enter selects the first match. Esc in the search field clears it. Select a grouped row to see the base and www results separately.
 - **Wait for Discord at login.** This is off by default. Enable both sign-in options, turn off Discord’s own startup, add a Discord tunnel rule, then opt in under Settings and connect once. On the next matching login RouteLeap waits up to five minutes for an authorized session, a WireGuard handshake and an applied route. A conflicting direct rule prevents launch. Requires the standard Discord Debian package in `/usr/share/discord`. Snap and Flatpak launches are unsupported.
-- **Check a disconnected session.** Open Connection Doctor to inspect local rules, the session record and both DNS transports on the local resolver. The optional network comparison uses IPv4 DNS and HTTPS to example.com and www.iana.org, which see the exit address. Open the doctor before connecting for a recent baseline. Two consecutive losses of both previously healthy controls or of both previously healthy local DNS transports with the observer active can stop routing. One site failure cannot. Reconnect manually when ready.
+- **Check a disconnected session.** Open Connection Doctor to inspect local rules, the session record and both DNS transports on the local resolver. The optional network comparison uses DNS and HTTPS over IPv4 and IPv6 to example.com and www.iana.org, which see the exit address. Open the doctor before connecting for a recent baseline. Routing can pause after repeated matching losses of both controls on every previously working family, or repeated failure of both local DNS transports while the observer is active. A working control on either family prevents a network pause. Reconnect manually when ready.
 - **Restore my internet** ends the current session or requests permission to clean up an interrupted one. RouteLeap checks its saved policy rows, table names and link after removal. It does not reset the system firewall or fix an ISP outage.
 - **Repair offline.** After quitting, run `sudo /usr/sbin/routeleap-repair --check` to inspect the installed runtime and `sudo /usr/sbin/routeleap-repair` to restore damaged or missing program files. Requires an intact matching archive, repair utility, system dependencies and parent folders. Profiles and settings are outside the archive.
 - Slow TCP clients now wait outside the DNS worker pool. UDP and TCP have separate bounded quotas. Under heavy load excess requests can still time out. Equal IPv4 and IPv6 exclusions reuse the compiled sets while local networks are unchanged.
@@ -71,11 +80,20 @@ A change in the default network or a return from suspend triggers new route chec
 
 ## Türkçe
 
-**0.4.0 yenilikleri**
+**0.4.3 ön sürüm adayı**
+
+Bu dal test içindir. Sayfanın başındaki indirme bağlantısı yayımlanmış Linux 0.4.0 paketine gider.
+
+- Bağlantı Doktoru IPv4 ve IPv6 sonuçlarını ayrı gösterir. Ağ değiştiğinde önceki karşılaştırmayı kullanmaz.
+- Yerel DNS zaman aşımında veya SERVFAIL yanıtında aynı çözücüye en fazla bir kez TCP ile yeniden sorulur. İki deneme için toplam süre üç saniyedir.
+- İlgisiz bir kural değiştiğinde geçerli sorgular ve yollar korunabilir. Yeni doğrudan istisnaya ait bilinen hedefler diğer sorguların bitmesini beklemez.
+- Oturum açılışında daha önce doğrulanmış harici profil dosyası gecikirse beş dakikaya kadar beklenir. Dosya değiştiyse elle onay gerekir. Discord başlangıcı bu süreyi paylaşır.
+
+**Masaüstü seçenekleri**
 
 - İlk bağlantıda WARP profili oluşturabilir veya kendi profilinizi seçebilirsiniz. Bağlantı kapalıyken pencereye tek bir yerel `.conf` dosyası bırakın. Kaydetme ve bağlanma için ayrı seçenekler vardır.
 - **Ctrl+F** Yollar’da aramayı açar. **Enter** ilk sonucu seçer. Arama alanında **Esc** filtreyi temizler. Gruplu satırı seçince her iki adresin sonucu görünür.
-- **Bağlantı Doktoru** bağlantı kapalıyken de çalışır. Bağlanmadan önce açın. **Ağı karşılaştır** seçeneği example.com ve www.iana.org adreslerine IPv4 ile DNS ve HTTPS denetimi yapar. İki site de çıkış IP’nizi görür. Bir sitenin hatası bağlantıyı durdurmaz. Önceden çalışan iki hedef veya izleme etkinken iki yerel DNS taşıması da art arda iki kez başarısız olursa yönlendirme durabilir. Kontrolden sonra **Bağlan**’ı seçin.
+- **Bağlantı Doktoru** bağlantı kapalıyken de çalışır. Bağlanmadan önce açın. **Ağı karşılaştır** seçeneği example.com ve www.iana.org adreslerine IPv4 ve IPv6 ile DNS ve HTTPS denetimi yapar. İki site de çıkış IP’nizi görür. Bir sitenin veya tek başına bir adres ailesinin kaybı, diğerinde başarılı bir kontrol varken yönlendirmeyi durdurmaz. Önceden çalışan tüm ailelerde iki hedefin de aynı biçimde tekrar başarısız olması veya izleme açıkken iki yerel DNS taşımasının birden tekrar kaybolması yönlendirmeyi duraklatabilir. Kontrolden sonra **Bağlan**’ı seçin.
 - **İnternetimi geri getir** etkin oturumu durdurur. Oturum yarım kalmışsa yönetici onayıyla uygulamanın kendi kurallarını kaldırmayı dener ve sonucu denetler. Ev ağını sıfırlamaz.
 - Kurulum dosyası silindiyse uygulamadan çıkın. Çevrimdışı kontrol için `sudo /usr/sbin/routeleap-repair --check`, uygulama dosyalarını onarmak için `sudo /usr/sbin/routeleap-repair` çalıştırın. Onarım aracı, arşiv, sistem bağımlılıkları ve üst klasörler sağlam olmalıdır. Kaldırmak için `sudo apt remove routeleap` kullanın.
 - Discord’u bekletme varsayılan olarak kapalıdır. Aşağıdaki iki oturum seçeneğini açın, Discord’un otomatik başlatmasını kapatın, tünel kuralı ekleyin ve Ayarlar’dan Discord seçeneğini etkinleştirin. Sonraki oturumda en fazla beş dakika beklenir. Yalnızca standart Discord `.deb` kurulumu desteklenir.

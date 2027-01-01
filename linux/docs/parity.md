@@ -1,4 +1,16 @@
-# Windows 0.4.0 and Linux 0.4.0 Preview 1
+# Linux 0.4.3 Preview 1 candidate
+
+Target platform is Ubuntu Desktop 24.04 on x86-64. Linux uses its existing WireGuard, per-user policy and systemd-resolved integration. The checks below distinguish the candidate from the prior published baseline. Consult the exact candidate run for results.
+
+| Area | Candidate verification | Limit |
+| --- | --- | --- |
+| IPv6 transition | The namespace fixture attaches and removes a default IPv6 route while an IPv4 peer and IPv4 and IPv6 direct controls are active. The separate dual-stack peer test checks both transport protocols. | An IPv4 peer endpoint is still required. This does not reproduce a particular ISP. |
+| DNS and comparison | Tests cover temporary local failure, negative responses, TCP retry, per-family observations, same-cause repeats and cancellation across network generations. | Remote comparisons remain opt-in. The user DNS stub stays on loopback. |
+| Rules | Tests cover unrelated edits during lookups, retained address sets, scoped changes, shared destinations and old-generation observations. | Already-open browser sockets and independent browser DNS can affect results. |
+| Login | A missing known file and Discord readiness share one bounded window. Changed files and cancellation require explicit action. | No unattended Polkit approval. No account or voice session is tested. |
+| Maintenance | Test a forced failed activation, rollback and upgrade from the published Linux 0.4.0 Preview 1 updater to the candidate build. | The package is for candidate testing. The public updater cannot download an unpublished version. |
+
+## Prior baseline
 
 The comparison uses the public [Windows 0.4.0 source](https://github.com/ihsanfd/RouteLeap/tree/v0.4.0). The target for this preview is Ubuntu Desktop 24.04 on x86-64. Tests run on a hosted Ubuntu VM. The operating systems use different networking, privilege, storage and update mechanisms.
 
