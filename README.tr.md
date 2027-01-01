@@ -10,7 +10,7 @@ Windows x64 için Rust ile geliştirildi · Kullanım istatistiği toplamaz · [
 
 **[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/RouteLeap-0.4.3-Setup.exe)** · 7,91 MB · [v0.4.3](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.3) · [İndirmeyi doğrula](#dogrulama)
 
-[Ubuntu Desktop 24.04 x64 için Linux ön sürümü](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) · [Linux kurulumu ve kurtarma](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.0-preview.1/linux/README.md#türkçe)
+[Ubuntu Desktop 24.04 x64 için Linux ön sürümü](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.3-preview.1) · [Linux kurulumu ve kurtarma](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.3-preview.1/linux/README.md#türkçe)
 
 Oyun oynarken yalnızca bir site için tünele ihtiyaç duyduğunuzu düşünün. RouteLeap’te siteyi tünele yönlendirip oyunu doğrudan bağlantıda tutabilirsiniz. Bu iki tercihi birbirinden bağımsız değiştirebilirsiniz.
 

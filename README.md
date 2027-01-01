@@ -140,7 +140,7 @@ Field tests still pending include service recovery after an interrupted upgrade,
 
 ## Linux preview
 
-The separate [Ubuntu Desktop 24.04 x64 preview](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) has its own [installation and recovery guide](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.0-preview.1/linux/README.md). The screenshot and measurements above are for Windows.
+The separate [Ubuntu Desktop 24.04 x64 preview](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.3-preview.1) has its own [installation and recovery guide](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.3-preview.1/linux/README.md). The screenshot and measurements above are for Windows.
 
 ## Build from source
 
