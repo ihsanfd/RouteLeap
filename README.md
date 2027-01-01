@@ -4,7 +4,9 @@
 
 **[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/RouteLeap-0.4.3-Setup.exe)** · 7.91 MB · [Release notes for 0.4.3](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.3) · [Verify your download](#verify-your-download) · [Linux preview](#linux-preview)
 
-![RouteLeap 0.4.3 on Windows: the home panel before connecting, with Smart learning, Routes, Connection Doctor and Restore my internet.](docs/routeleap-windows.png)
+<p align="center">
+  <img src="docs/routeleap-windows.png" width="480" alt="RouteLeap for Windows before connecting, with Smart learning on and no saved routes">
+</p>
 
 ## Performance
 
@@ -26,15 +28,15 @@ We sampled **all five RouteLeap processes** for 30 seconds on one Windows 11 PC 
 
 </details>
 
-## RouteLeap, GoodbyeDPI or WireSock?
+## How RouteLeap compares
 
-| Tool | When to choose it |
+| Tool | How it handles traffic |
 | --- | --- |
-| **RouteLeap** | You want to route individual domains or apps through WireGuard and let **Smart learning** compare direct and tunneled connections. |
-| [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI) | You want to address interference from deep packet inspection on Windows without using a VPN tunnel. |
-| [WireSock Secure Connect](https://wiresock.net/documentation/wiresock-secure-connect/key-features.html) | You want WireGuard or AmneziaWG with app and IP subnet rules, or a VPN kill switch. |
+| **RouteLeap** | Routes selected sites and apps through WireGuard. Smart learning compares direct and tunneled connections. |
+| GoodbyeDPI | Handles interference from deep packet inspection locally, without a VPN tunnel. |
+| WireSock Secure Connect | Splits traffic by app or IP subnet using WireGuard or AmneziaWG. |
 
-The tools do different work. We haven't measured them under matching traffic and routing conditions, so the numbers above describe RouteLeap alone.
+The measurements above are for RouteLeap alone. We haven't tested all three tools under equivalent conditions.
 
 **Switching from WireSock?** Close it before connecting. RouteLeap does not apply the profile's `DNS`, `AllowedApps`, `DisallowedApps` or `#@ws:` directives. Check your routes and DNS settings separately, even if you import the same file.
 
@@ -134,7 +136,7 @@ If the panel won't open, choose **Restore my internet** in the maintenance tool.
 
 Field tests still pending include service recovery after an interrupted upgrade, repair when a site’s web firewall (WAF) blocks the exit address or a profile is broken, clean Windows VM installation, a second ISP, sustained two-way voice and 24/72-hour runs.
 
-[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) matches `curve25519-dalek` 4.1.3 through `boringtun` → `x25519-dalek`. The affected AVX-512 backend in this version requires nightly Rust. This release uses Rust Stable, and X25519 is unaffected.
+Advisory `RUSTSEC-2026-0620` matches `curve25519-dalek` 4.1.3 through `boringtun` → `x25519-dalek`. The affected AVX-512 backend in this version requires nightly Rust. This release uses Rust Stable, and X25519 is unaffected.
 
 </details>
 

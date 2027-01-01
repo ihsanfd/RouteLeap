@@ -92,7 +92,7 @@ Panel 12 saatte bir veya isteğiniz üzerine GitHub’daki sürümleri kontrol e
 
 Saha testi bekleyen konular arasında yarım kalan güncellemeden sonra hizmetin kurtarılması, site güvenlik duvarının (WAF) çıkış adresini engellediği veya profilin bozuk olduğu durumda onarım, temiz Windows sanal makinesinde kurulum, ikinci bir ISS, uzun süreli çift yönlü ses ve 24/72 saatlik kesintisiz çalışma yer alıyor.
 
-[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html), `boringtun` → `x25519-dalek` üzerinden gelen `curve25519-dalek` 4.1.3 ile eşleşir. Bu sürümde etkilenen AVX-512 kodu yalnızca Nightly derlemelerde kullanılabilir. Bu paket Rust Stable ile derlendi; X25519 etkilenmiyor.
+`RUSTSEC-2026-0620` güvenlik duyurusu, `boringtun` → `x25519-dalek` üzerinden gelen `curve25519-dalek` 4.1.3 ile eşleşir. Bu sürümde etkilenen AVX-512 kodu yalnızca Nightly derlemelerde kullanılabilir. Bu paket Rust Stable ile derlendi; X25519 etkilenmiyor.
 
 </details>
 
