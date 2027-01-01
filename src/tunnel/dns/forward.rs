@@ -10,11 +10,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::Networking::WinSock::{
-    IP_UNICAST_IF, IPPROTO_IP, POLLRDNORM, WSAGetLastError, WSAPOLLFD, WSAPoll, setsockopt,
-};
+use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAGetLastError, WSAPOLLFD, WSAPoll};
 
-use super::{MAX_PACKET, name, parse_answers, response, u16_at};
+use super::{MAX_PACKET, name, parse_answers, physical::{Server, Servers}, response, u16_at};
 use super::book::{Book, can_fallback, family_allowed, same_identity, subscribe};
 
 const LIMIT: usize = 256;
@@ -197,7 +195,10 @@ impl DnsCheck {
     // in the failed physical answer. Bind it to this subscriber's own TTL.
     pub(crate) fn respond_direct(&self, ip: Ipv4Addr, lease: u32) {
         let now = Instant::now();
-        if self.direct || now >= self.deadline || self.revisions != crate::routing::revisions() {
+        if self.direct
+            || now >= self.deadline
+            || self.revisions != crate::routing::target_revisions(&self.name)
+        {
             return;
         }
         if let Some(&(_, ttl)) = self.clean.iter().find(|v| v.0 == ip) {
@@ -225,6 +226,10 @@ struct Client {
     id: [u8; 2],
     limit: usize,
 }
+struct Continuation {
+    server: usize,
+    reply: Receiver<io::Result<Vec<u8>>>,
+}
 enum Stage {
     Physical(UdpSocket),
     Unavailable(Vec<u8>),
@@ -238,7 +243,7 @@ enum Stage {
     },
     PhysicalTcp {
         original: Vec<u8>,
-        reply: Receiver<io::Result<Vec<u8>>>,
+        attempts: Vec<Continuation>,
     },
     Tunnel {
         id: u16,
@@ -251,7 +256,6 @@ enum Stage {
         revisions: (u64, u64),
         reply: Receiver<DnsDecision>,
     },
-    Probe6 { id: u16, socket: UdpSocket, until: Instant },
     Tunnel6 { id: u16 },
     Observe6 { original: Vec<u8>, reply: Receiver<Vec<(Ipv6Addr, u32)>> },
     Await6 { clean: Vec<(Ipv6Addr, u32)>, observed: Instant },
@@ -268,6 +272,11 @@ struct Pending {
     revisions: (u64, u64),
     retry_at: Instant,
     next_server: usize,
+    // Only allocated on silence. At most seven previously contacted peers
+    // per question, never carried into another policy or network epoch.
+    earlier: Vec<(usize, UdpSocket)>,
+    // Some(false) means local queueing, not contact with a resolver.
+    tcp: Option<Arc<AtomicBool>>,
     recovery: Recovery,
     recovered: bool,
     strict: bool,
@@ -322,27 +331,25 @@ fn domain(wire: &[u8]) -> Option<String> {
         .then_some(name)
 }
 
-fn physical(servers: &[(u32, Ipv4Addr)], query: &[u8]) -> io::Result<(UdpSocket, usize)> {
+fn identity(domain: Option<&str>) -> (u64, u64) {
+    domain.map_or_else(crate::routing::revisions, crate::routing::target_revisions)
+}
+
+// Only records which may publish an address/endpoint need a mapping.
+// Metadata (TXT, MX, SRV, etc.) stays on the configured namespace, never DoH.
+fn constrained(kind: u16) -> bool {
+    matches!(kind, 1 | 28 | 64 | 65 | 255)
+}
+
+fn required(domain: Option<&str>, kind: u16, routed: &impl Fn(&str) -> bool) -> bool {
+    constrained(kind) && domain.is_some_and(|name| !crate::routing::direct(name) && routed(name))
+}
+
+fn physical(servers: &[Server], query: &[u8]) -> io::Result<(UdpSocket, usize)> {
     let mut last = None;
-    for (position, &(index, ip)) in servers.iter().enumerate() {
+    for (position, server) in servers.iter().enumerate() {
         let result = (|| {
-            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-            if index != 0 {
-                let index = index.to_be();
-                if unsafe {
-                    setsockopt(
-                        socket.as_raw_socket() as _,
-                        IPPROTO_IP,
-                        IP_UNICAST_IF,
-                        (&index as *const u32).cast(),
-                        4,
-                    )
-                } != 0
-                {
-                    return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-                }
-            }
-            socket.connect((ip, 53))?;
+            let socket = server.udp()?;
             socket.set_nonblocking(true)?;
             socket.send(query)?;
             Ok(socket)
@@ -363,15 +370,72 @@ fn any_question(packet: &[u8]) -> Option<(Vec<u8>, u16, u16)> {
     Some((wire, u16_at(packet, end)?, u16_at(packet, end + 2)?))
 }
 
-fn valid_reply(packet: &[u8], query: &[u8], wire: &[u8], kind: u16) -> bool {
-    packet.len() >= 12
-        && packet.get(..2) == query.get(..2)
-        && u16_at(packet, 2).is_some_and(|flags| flags & 0x8000 != 0 && flags & 0x7800 == 0)
-        && any_question(packet).is_some_and(|(q, k, class)| {
-            q == wire
-                && k == kind
-                && any_question(query).is_some_and(|(_, _, expected)| class == expected)
-        })
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Data {
+    Address,
+    Absent(u32),
+    Other,
+}
+
+pub(super) fn valid_reply(packet: &[u8], query: &[u8], wire: &[u8], kind: u16) -> bool {
+    reply_data(packet, query, wire, kind).is_some()
+}
+
+fn reply_data(packet: &[u8], query: &[u8], wire: &[u8], kind: u16) -> Option<Data> {
+    if packet.len() < 12
+        || packet.get(..2)? != query.get(..2)?
+        || packet[2] & 0xf8 != 0x80
+        || u16_at(packet, 4)? != 1
+    {
+        return None;
+    }
+    let (q, end) = name(packet, 12)?;
+    if q != wire
+        || u16_at(packet, end)? != kind
+        || u16_at(packet, end + 2)? != any_question(query)?.2
+    {
+        return None;
+    }
+    // TC can interrupt an RR. Only a complete, matching TCP reply is publishable.
+    if packet[2] & 2 != 0 {
+        return Some(Data::Other);
+    }
+    let an = usize::from(u16_at(packet, 6)?);
+    let rest = usize::from(u16_at(packet, 8)?) + usize::from(u16_at(packet, 10)?);
+    if an + rest > 256 {
+        return None;
+    }
+    let (answers, pos) = super::records(packet, end + 4, an)?;
+    if super::records(packet, pos, rest)?.1 != packet.len() {
+        return None;
+    }
+    if !matches!(kind, 1 | 28) || packet[3] & 15 != 0 {
+        return Some(Data::Other);
+    }
+    // ANCOUNT includes aliases. Only the requested RRset at the end of the
+    // chain can clear physical loss. An authoritative negative belongs to
+    // the canonical name's zone, not necessarily the original name's zone.
+    let mut owner = wire;
+    for _ in 0..=answers.len().min(32) {
+        let mut records = answers
+            .iter()
+            .filter(|r| r.owner == owner && (r.kind == kind || r.kind == 5));
+        let Some(first) = records.next() else {
+            return Some(match super::negative_ttl(packet, owner) {
+                Some(ttl) => Data::Absent(ttl),
+                None if an == 0 => Data::Absent(0),
+                None => Data::Other,
+            });
+        };
+        if first.kind == kind {
+            return (!records.any(|r| r.kind == 5)).then_some(Data::Address);
+        }
+        if records.next().is_some() {
+            return None;
+        }
+        owner = &first.value;
+    }
+    None
 }
 
 fn deliver(local: &UdpSocket, clients: &[Client], packet: &[u8]) {
@@ -389,6 +453,16 @@ fn deliver(local: &UdpSocket, clients: &[Client], packet: &[u8]) {
     } else {
         None
     };
+    if let [client] = clients
+        && packet.len() <= client.limit
+        && packet[..2] == client.id
+    {
+        if local.send_to(packet, client.addr).is_ok() {
+            #[cfg(feature = "desktop")]
+            super::diagnostic::delivered(packet);
+        }
+        return;
+    }
     let mut full = packet.to_vec();
     let mut truncated = truncated;
     for client in clients {
@@ -414,8 +488,8 @@ fn deliver_direct(
     (query, wire, kind): (&[u8], &[u8], u16),
     domain: Option<&str>, revisions: (u64, u64), routed: &impl Fn(&str) -> bool,
 ) {
-    let strict = domain.is_some_and(|name| !crate::routing::direct(name) && routed(name));
-    if same_identity(revisions, false, crate::routing::revisions(), strict) {
+    let strict = required(domain, kind, routed);
+    if same_identity(revisions, false, identity(domain), strict) {
         deliver(local, clients, packet);
     } else {
         let retry = response(query, wire, kind, 2, &[]);
@@ -440,7 +514,9 @@ fn direct_reply(
 // Complete the observation before giving Windows an address that may also
 // belong to a routed name. Other sockets continue while the worker replies.
 fn direct_stage(p: &Pending, packet: &[u8], decide: &impl Fn(DnsCheck) -> bool) -> Option<Receiver<DnsDecision>> {
-    if p.kind != 1 || !p.domain.as_deref().is_some_and(crate::routing::external_allowed) {
+    // An adapter-managed suffix also needs a local overlap guard. The
+    // controller checks permission separately before any external preflight.
+    if p.kind != 1 || p.domain.is_none() {
         return None;
     }
     let (0, mut ips) = parse_answers(packet, &p.query, &p.wire, 1, true)? else {
@@ -492,18 +568,38 @@ fn decide_clean(p: &mut Pending, original: Vec<u8>, ip: Ipv4Addr, failure: Optio
 }
 
 fn can_recover(p: &Pending, routed: &impl Fn(&str) -> bool) -> bool {
-    !p.diagnostic && p.kind == 1 && p.revisions == crate::routing::revisions()
+    !p.diagnostic
+        && p.kind == 1
+        && p.revisions == identity(p.domain.as_deref())
         && p.domain.as_deref().is_some_and(|name| {
-            crate::routing::external_allowed(name)
-                && !crate::routing::direct(name) && ((!p.strict && crate::routing::learning()) || routed(name))
+            !crate::routing::direct(name)
+                && if p.strict {
+                    crate::routing::route_allowed(name) && routed(name)
+                } else {
+                    crate::routing::external_allowed(name)
+                        && (crate::routing::learning() || routed(name))
+                }
         })
 }
 
 // A failed direct preflight is only evidence. It may ask the authenticated
 // resolver for a second opinion, never authorize an arbitrary physical A record.
-fn tunnel_question(p: &mut Pending, original: Vec<u8>, ip: Ipv4Addr, failure: Option<DirectFailure>,
-                   used: &mut Vec<u16>, next: &mut u16, upstream: &UdpSocket) -> Result<(),Vec<u8>> {
-    if !p.domain.as_deref().is_some_and(crate::routing::external_allowed) {
+fn tunnel_question(
+    p: &mut Pending,
+    original: Vec<u8>,
+    ip: Ipv4Addr,
+    failure: Option<DirectFailure>,
+    used: &mut Vec<u16>,
+    next: &mut u16,
+    upstream: &UdpSocket,
+) -> Result<(), Vec<u8>> {
+    if !p.domain.as_deref().is_some_and(|name| {
+        if p.strict {
+            crate::routing::route_allowed(name)
+        } else {
+            crate::routing::external_allowed(name)
+        }
+    }) {
         return Err(original);
     }
     send_question(p, original, ip, failure, used, next, upstream)
@@ -531,28 +627,77 @@ fn recovery_timer(
     Recovery::Due(if matches!(stage, Stage::Unavailable(_)) { started } else { started + ENCRYPTED_AFTER })
 }
 
+fn retry_at(now: Instant, deadline: Instant, left: usize, strict_v6: bool) -> Instant {
+    if left == 0 && !strict_v6 {
+        return deadline;
+    }
+    let share = deadline.saturating_duration_since(now) / (left as u32 + 1);
+    now + share.min(RETRY_AFTER)
+}
+
+// Include queue residence in the attempt. Reserve time for the remaining
+// resolver(s) and for a selected target's independent verification path.
+fn tcp_until(p: &Pending, now: Instant, left: usize) -> Instant {
+    if left != 0 {
+        return retry_at(now, p.deadline, left, false);
+    }
+    if p.strict || matches!(p.recovery, Recovery::Due(_)) {
+        now + (p.deadline.saturating_duration_since(now) / 2).min(ENCRYPTED_AFTER)
+    } else {
+        p.deadline
+    }
+}
+
 // Only silence and non-truncated SERVFAIL may advance the recovery timer.
 // A real physical answer, including NXDOMAIN or NODATA, keeps its normal path.
 fn retry_resolution(
-    p: &mut Pending, packet: &mut Option<Vec<u8>>, now: Instant,
-    servers: &[(u32, Ipv4Addr)], (fallback, lookups): (Option<Fallback>, &mut Lookups),
+    p: &mut Pending,
+    packet: &mut Option<Vec<u8>>,
+    now: Instant,
+    servers: &[Server],
+    (fallback, lookups): (Option<Fallback>, &mut Lookups),
     (used_ids, next_id, upstream): (&mut Vec<u16>, &mut u16, &UdpSocket),
     permitted: impl Fn(&Pending) -> bool,
 ) {
-    let servfail = packet.as_ref().is_some_and(|bytes| bytes[2] & 2 == 0 && bytes[3] & 15 == 2);
-    let silent = packet.is_none() && matches!(p.stage, Stage::Physical(_))
-        && now >= p.retry_at && p.next_server < servers.len();
-    if silent || (servfail && (p.strict || fallback.is_some()) && permitted(p)) {
+    let servfail = packet
+        .as_ref()
+        .is_some_and(|bytes| bytes[2] & 2 == 0 && bytes[3] & 15 == 2);
+    let silent = packet.is_none()
+        && matches!(p.stage, Stage::Physical(_))
+        && now >= p.retry_at
+        && p.next_server < servers.len();
+    if now >= p.deadline {
+        return;
+    }
+    if silent || servfail {
         if p.next_server < servers.len()
             && let Ok((socket, used)) = physical(&servers[p.next_server..], &p.query)
         {
             *packet = None;
-            p.stage = Stage::Physical(socket);
+            let old = std::mem::replace(&mut p.stage, Stage::Physical(socket));
+            if silent && let Stage::Physical(prior) = old {
+                p.earlier.push((p.next_server - 1, prior));
+            }
             p.next_server += used;
             p.poll_slot = usize::MAX;
-            p.retry_at = p.deadline;
+            p.tcp = None;
+            p.retry_at = retry_at(
+                now,
+                p.deadline,
+                servers.len() - p.next_server,
+                p.strict && p.kind == 28,
+            );
+            if let Recovery::Due(at) = &mut p.recovery {
+                *at = (*at).max(now + RETRY_AFTER);
+            }
         } else {
-            p.next_server = servers.len();
+            // Preserve the connected peer's identity if opening every
+            // remaining candidate failed locally (a later TC still belongs to it).
+            p.retry_at = if p.strict && p.kind == 28 {
+                now
+            } else {
+                p.deadline
+            };
             if let Some(failure) = packet.take() {
                 p.stage = Stage::Unavailable(failure);
             }
@@ -560,16 +705,15 @@ fn retry_resolution(
                 *at = now;
             }
         }
-    } else if servfail && !p.strict {
-        // With no allowed fallback this is already a terminal failure.
-        p.stage = Stage::Unavailable(packet.take().unwrap());
-        p.recovery = Recovery::Off;
     }
-    if packet.is_some() || !matches!(p.recovery, Recovery::Due(at) if now >= at) {
+    if packet.is_some()
+        || matches!(p.stage, Stage::PhysicalTcp { .. })
+        || !matches!(p.recovery, Recovery::Due(at) if now >= at)
+    {
         return;
     }
     p.recovery = Recovery::Off;
-    if now >= p.deadline || !permitted(p) {
+    if !permitted(p) {
         return;
     }
     // A required A lookup must not depend on a response from either the
@@ -578,7 +722,10 @@ fn retry_resolution(
     if p.strict && matches!(p.stage, Stage::Physical(_) | Stage::PhysicalTcp { .. } | Stage::Unavailable(_)) {
         let _ = send_question(p, Vec::new(), Ipv4Addr::UNSPECIFIED, None, used_ids, next_id, upstream);
     }
-    if let (Some(resolve), Some(name)) = (fallback, p.domain.as_deref()) {
+    // The non-strict admission above already requires external permission.
+    // A saved tunnel route, however, can outlive permission for public DoH.
+    if let (Some(resolve), Some(name)) = (fallback, p.domain.as_deref())
+        && (!p.strict || crate::routing::external_allowed(name)) {
         let deadline = p.deadline.min(now + Duration::from_millis(1250));
         p.recovery = lookups.start(resolve, name, deadline);
     }
@@ -598,17 +745,122 @@ fn recovered_answers(p: &mut Pending, permitted: impl FnOnce(&Pending) -> bool) 
     result
 }
 
-#[cfg(feature = "desktop")]
+// Each connected peer yields at most one TCP continuation. A late TC must
+// not retire the other UDP sockets. All continuations share one attempt
+// cutoff and only a completed exchange may win the question.
+fn read_physical(
+    p: &mut Pending,
+    buf: &mut [u8],
+    ready: &impl Fn(usize) -> bool,
+    now: Instant,
+) -> Option<(usize, Data, Vec<u8>)> {
+    if p.poll_slot != usize::MAX {
+        let primary = if let Stage::Physical(socket) = &p.stage {
+            Some((p.next_server - 1, socket))
+        } else {
+            None
+        };
+        let peers = primary
+            .into_iter()
+            .chain(p.earlier.iter().map(|(i, s)| (*i, s)));
+        for (offset, (index, socket)) in peers.enumerate() {
+            if !ready(p.poll_slot + offset) {
+                continue;
+            }
+            let Ok(n) = socket.recv(buf) else { continue };
+            let Some(data) = reply_data(&buf[..n], &p.query, &p.wire, p.kind) else {
+                continue;
+            };
+            if buf[2] & 2 == 0 {
+                if buf[3] & 15 == 2 && !primary.is_some_and(|(i, _)| i == index) {
+                    continue;
+                }
+                p.tcp = None;
+            }
+            return Some((index, data, buf[..n].to_vec()));
+        }
+    }
+    let Stage::PhysicalTcp { attempts, .. } = &mut p.stage else {
+        return None;
+    };
+    let mut slot = 0;
+    while slot < attempts.len() {
+        match attempts[slot].reply.try_recv() {
+            Ok(Ok(packet))
+                if packet.get(2).is_some_and(|flags| flags & 2 == 0)
+                    && let Some(data) = reply_data(&packet, &p.query, &p.wire, p.kind)
+                    && packet[3] & 15 != 2 =>
+            {
+                return Some((attempts[slot].server, data, packet));
+            }
+            Err(TryRecvError::Empty) => slot += 1,
+            _ => {
+                attempts.swap_remove(slot);
+            }
+        }
+    }
+    if now < p.retry_at && (!attempts.is_empty() || !p.earlier.is_empty()) {
+        return None;
+    }
+    Some((0, Data::Other, response(&p.query, &p.wire, p.kind, 2, &[])))
+}
+
+fn continue_tcp(
+    p: &mut Pending,
+    original: Vec<u8>,
+    source: usize,
+    servers: &[Server],
+    now: Instant,
+    send: &SyncSender<super::physical_tcp::Job>,
+) {
+    let (tx, reply) = mpsc::sync_channel(1);
+    let attempt = Continuation {
+        server: source,
+        reply,
+    };
+    p.earlier.retain(|(index, _)| *index != source);
+    if let Stage::PhysicalTcp { attempts, .. } = &mut p.stage {
+        attempts.push(attempt);
+    } else {
+        p.retry_at = tcp_until(p, now, servers.len() - p.next_server);
+        let next = Stage::PhysicalTcp {
+            original,
+            attempts: vec![attempt],
+        };
+        if let Stage::Physical(socket) = std::mem::replace(&mut p.stage, next)
+            && source != p.next_server - 1
+        {
+            p.earlier.push((p.next_server - 1, socket));
+        }
+    }
+    p.poll_slot = usize::MAX;
+    let started = p
+        .tcp
+        .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .clone();
+    // A full queue disconnects the receiver. No failure vote is generated
+    // unless at least one worker actually contacted a server.
+    let _ = send.try_send(super::physical_tcp::Job {
+        server: servers[source],
+        query: p.query.clone(),
+        deadline: p.retry_at,
+        started,
+        reply: tx,
+    });
+}
+
 fn terminal_failure(p: &Pending, now: Instant, public: impl FnOnce(&str) -> bool) -> Option<&[u8]> {
     let expired = now >= p.deadline;
     let failed = match &p.stage {
-        Stage::Physical(_) => expired,
-        Stage::Unavailable(packet) => (expired || matches!(p.recovery, Recovery::Off))
-            && packet[3] & 15 == 2,
+        Stage::Physical(_) | Stage::PhysicalTcp { .. } => expired,
+        Stage::Unavailable(packet) => {
+            (expired || matches!(p.recovery, Recovery::Off)) && packet[3] & 15 == 2
+        }
         _ => false,
     };
     (failed && !p.strict && !p.diagnostic && !p.recovered && !p.clients.is_empty()
-        && p.kind == 1 && p.domain.as_deref().is_some_and(public)).then_some(&p.wire)
+        && p.tcp.as_ref().is_none_or(|started| started.load(Ordering::Acquire))
+        && matches!(p.kind, 1 | 28) && p.domain.as_deref().is_some_and(public)).then_some(&p.wire)
 }
 
 fn tunnel_answer(
@@ -653,7 +905,7 @@ fn adopt_route(p: &mut Pending, epoch: (u64, u64), at: Instant, used: &mut Vec<u
 pub(crate) fn forward(
     (local, upstream): (super::Listener, UdpSocket),
     stop: &AtomicBool,
-    servers: &[(u32, Ipv4Addr)],
+    servers: &Servers,
     (filters, fallback): (&crate::tunnel::filters::Rules, Option<Fallback>),
     routed: impl Fn(&str) -> bool,
     decide: impl Fn(DnsCheck) -> bool,
@@ -704,8 +956,8 @@ fn renewal(request: Renew, now: Instant, epoch: (u64, u64), pending: &[Pending],
     };
     Some(Pending {
         tested: Vec::new(), query, wire, kind, domain: Some(request.name), clients: Vec::new(),
-        deadline, revisions: epoch, retry_at: deadline, next_server: 0, recovered: false, strict: true,
-        diagnostic: false,
+        deadline, revisions: epoch, retry_at: deadline, next_server: 0, tcp: None, recovered: false, strict: true,
+        diagnostic: false, earlier: Vec::new(),
         recovery: if request.six { Recovery::Off } else { Recovery::Due(now + ENCRYPTED_AFTER) },
         observation6: None, poll_slot: usize::MAX, stage,
     })
@@ -714,7 +966,7 @@ fn renewal(request: Renew, now: Instant, epoch: (u64, u64), pending: &[Pending],
 fn forward_udp(
     (local, upstream): (UdpSocket, UdpSocket),
     Workers { stop, tcp_ports, physical_tcp }: Workers<'_>,
-    servers: &[(u32, Ipv4Addr)],
+    servers: &Servers,
     (filters, fallback): (&crate::tunnel::filters::Rules, Option<Fallback>),
     routed: impl Fn(&str) -> bool,
     decide: impl Fn(DnsCheck) -> bool,
@@ -722,6 +974,8 @@ fn forward_udp(
 ) -> io::Result<()> {
     local.set_nonblocking(true)?;
     upstream.set_nonblocking(true)?;
+    #[cfg(feature = "desktop")]
+    let observer = super::diagnostic::Observer::for_socket(&local);
     let mut pending: Vec<Pending> = Vec::new();
     let mut negative_cache = Book::<u16>::default();
     let mut next_id = 0u16;
@@ -754,26 +1008,31 @@ fn forward_udp(
         for p in &mut pending {
             wake = wake.min(p.deadline);
             match p.recovery {
-                Recovery::Due(at) => wake = wake.min(at),
+                Recovery::Due(at) => if !matches!(p.stage, Stage::PhysicalTcp { .. }) { wake = wake.min(at); },
                 Recovery::Waiting(_) => wake = wake.min(now + Duration::from_millis(5)),
                 Recovery::Off => {}
             }
             match &p.stage {
                 Stage::Physical(socket) => {
                     p.poll_slot = watch(socket);
-                    if p.next_server < servers.len() {
-                        wake = wake.min(p.retry_at);
-                    }
-                }
-                Stage::Probe6 { socket, until, .. } => {
-                    p.poll_slot = watch(socket);
-                    wake = wake.min(*until);
+                    for (_, prior) in &p.earlier { watch(prior); }
+                    wake = wake.min(p.retry_at);
                 }
                 Stage::Direct { release, .. } => {
                     let poll_ms = if bell.is_some() { 10 } else { 1 };
                     wake = wake.min(*release).min(now + Duration::from_millis(poll_ms));
                 }
-                Stage::Decision { .. } | Stage::Observe6 { .. } | Stage::Await6 { .. } | Stage::Decision6 { .. } | Stage::PhysicalTcp { .. } => {
+                Stage::PhysicalTcp { .. } => {
+                    p.poll_slot = usize::MAX;
+                    for (_, prior) in &p.earlier {
+                        p.poll_slot = p.poll_slot.min(watch(prior));
+                    }
+                    wake = wake.min(p.retry_at).min(now + Duration::from_millis(5));
+                }
+                Stage::Decision { .. }
+                | Stage::Observe6 { .. }
+                | Stage::Await6 { .. }
+                | Stage::Decision6 { .. } => {
                     wake = wake.min(now + Duration::from_millis(5));
                 }
                 Stage::Tunnel { .. } | Stage::Tunnel6 { .. } | Stage::Unavailable(_) => (),
@@ -800,17 +1059,20 @@ fn forward_udp(
         // deadlines and probe budget. No second resolver or blocking wait.
         for request in family.2.try_iter().take(8) {
             if (request.six && !family.0) || !routed(&request.name)
-                || crate::routing::direct(&request.name) || !crate::routing::external_allowed(&request.name)
+                || crate::routing::direct(&request.name) || !crate::routing::route_allowed(&request.name)
                 || filters.blocks(&request.name) || !crate::automatic::bridge::exact(&request.name) {
                 continue;
             }
             while pending.iter().any(|p| matches!(p.stage,
-                Stage::Tunnel { id, .. } | Stage::Tunnel6 { id } | Stage::Probe6 { id, .. } if id == next_id)) {
+                Stage::Tunnel { id, .. } | Stage::Tunnel6 { id } if id == next_id)) {
                 next_id = next_id.wrapping_add(1);
             }
-            if let Some(p) = renewal(request, Instant::now(), crate::routing::revisions(), &pending, next_id) {
+            let epoch = crate::routing::target_revisions(&request.name);
+            if let Some(p) = renewal(request, Instant::now(), epoch, &pending, next_id) {
                 next_id = next_id.wrapping_add(1);
-                if upstream.send(&p.query).is_ok() { pending.push(p); }
+                if upstream.send(&p.query).is_ok() {
+                    pending.push(p);
+                }
             }
         }
         for _ in 0..batch(local_slot) {
@@ -845,19 +1107,26 @@ fn forward_udp(
             let diagnostic = false;
             let direct = domain.as_deref().is_some_and(crate::routing::direct);
             let blocked = !direct && domain.as_deref().is_some_and(|name| filters.blocks(name));
-            let strict = !direct && domain.as_deref().is_some_and(&routed);
-            let public_scope = domain.as_deref().is_some_and(crate::routing::external_allowed);
-            if strict && !public_scope {
+            let selected = !direct && domain.as_deref().is_some_and(&routed);
+            let strict = selected && constrained(kind);
+            let public_scope = domain.as_deref().is_some_and(|name| {
+                if selected {
+                    crate::routing::route_allowed(name)
+                } else {
+                    crate::routing::external_allowed(name)
+                }
+            });
+            if selected && !public_scope {
                 let packet = response(query, &wire, kind, 2, &[]);
                 deliver(&local, &[Client { addr, id, limit }], &packet);
                 continue;
             }
-            if blocked || !family_allowed(strict, family.0, kind) || (strict && matches!(kind, 64 | 65)) {
+            if blocked || !family_allowed(strict, family.0, kind) || (strict && matches!(kind, 64 | 65 | 255)) {
                 let packet = response(query, &wire, kind, if blocked { 3 } else { 0 }, &[]);
                 deliver(&local, &[Client { addr, id, limit }], &packet);
                 continue;
             }
-            let revisions = crate::routing::revisions();
+            let revisions = identity(domain.as_deref());
             if class == 1 && !strict && !diagnostic && let Some((code, _)) = negative_cache.get(&wire, kind, revisions, Instant::now()) {
                 let packet = response(query, &wire, kind, *code, &[]);
                 deliver(&local, &[Client { addr, id, limit }], &packet);
@@ -879,35 +1148,7 @@ fn forward_udp(
                 deliver(&local, &[Client { addr, id, limit }], &packet);
                 continue;
             }
-            if kind == 28 && family.0 && strict && public_scope {
-                let mut id6 = next_id;
-                while pending.iter().any(|p| matches!(p.stage, Stage::Tunnel { id, .. } | Stage::Tunnel6 { id } | Stage::Probe6 { id, .. } if id == id6)) {
-                    id6 = id6.wrapping_add(1);
-                }
-                next_id = id6.wrapping_add(1);
-                let stage = if let Ok((socket, _)) = physical(servers, query) {
-                    Stage::Probe6 { id: id6, socket, until: started + RETRY_AFTER }
-                } else {
-                    let mut upstream_query = query.to_vec();
-                    upstream_query[..2].copy_from_slice(&id6.to_be_bytes());
-                    if upstream.send(&upstream_query).is_err() {
-                        let packet = response(query, &wire, kind, 2, &[]);
-                        deliver(&local, &[Client { addr, id, limit }], &packet);
-                        continue;
-                    }
-                    Stage::Tunnel6 { id: id6 }
-                };
-                pending.push(Pending {
-                    tested: Vec::new(),
-                    query: query.to_vec(), wire, kind, domain,
-                    clients: vec![Client { addr, id, limit }],
-                    deadline: started + DEADLINE, revisions, retry_at: started + DEADLINE,
-                    next_server: servers.len(), recovery: Recovery::Off, recovered: false, strict: true,
-                    diagnostic,
-                    observation6: None, poll_slot: usize::MAX, stage,
-                });
-                continue;
-            }
+            let servers = servers.candidates(&wire);
             let (stage, next_server) = match physical(servers, query) {
                 Ok((socket, next)) => (Stage::Physical(socket), next),
                 Err(_) => (Stage::Unavailable(response(query, &wire, kind, 2, &[])), servers.len()),
@@ -923,8 +1164,10 @@ fn forward_udp(
                 clients: vec![Client { addr, id, limit }],
                 deadline: started + DEADLINE,
                 revisions,
-                retry_at: started + if matches!(recovery, Recovery::Off) { DEADLINE / 2 } else { RETRY_AFTER },
+                retry_at: retry_at(started, started + DEADLINE, servers.len() - next_server, strict && kind == 28),
                 next_server,
+                earlier: Vec::new(),
+                tcp: None,
                 recovery,
                 recovered: false,
                 strict,
@@ -949,14 +1192,14 @@ fn forward_udp(
             else {
                 continue;
             };
-            let strict_now = p.domain.as_deref().is_some_and(|name| !crate::routing::direct(name) && routed(name));
-            if Instant::now() >= p.deadline || !same_identity(p.revisions, p.strict, crate::routing::revisions(), strict_now) {
+            let strict_now = required(p.domain.as_deref(), p.kind, &routed);
+            if Instant::now() >= p.deadline || !same_identity(p.revisions, p.strict, identity(p.domain.as_deref()), strict_now) {
                 continue;
             }
             let mut tunnel_query = p.query.clone();
             tunnel_query[..2].copy_from_slice(&id.to_be_bytes());
             if matches!(p.stage, Stage::Tunnel6 { .. }) {
-                if p.revisions != crate::routing::revisions() { continue; }
+                if p.revisions != identity(p.domain.as_deref()) { continue; }
                 let Some((code, clean)) = super::parse_answers6(&buf[..len], &tunnel_query, &p.wire, false) else { continue; };
                 if code != 0 || clean.is_empty() {
                     let packet = super::response6(&p.query, &p.wire, code, &[]);
@@ -972,19 +1215,31 @@ fn forward_udp(
         }
         used_ids.clear();
         used_ids.extend(pending.iter().filter_map(|p| match &p.stage {
-            Stage::Tunnel { id, .. } | Stage::Tunnel6 { id } | Stage::Probe6 { id, .. } => Some(*id),
+            Stage::Tunnel { id, .. } | Stage::Tunnel6 { id } => Some(*id),
             _ => None,
         }));
         let mut i = 0;
         while i < pending.len() {
             let p = &mut pending[i];
             let mut remove = false;
-            let strict_now = p.domain.as_deref().is_some_and(|name| !crate::routing::direct(name) && routed(name));
+            let strict_now = required(p.domain.as_deref(), p.kind, &routed);
             if strict_now && !p.strict {
-                adopt_route(p, crate::routing::revisions(), Instant::now(), &mut used_ids,
-                    &mut next_id, &upstream, crate::routing::external_allowed);
+                adopt_route(
+                    p,
+                    identity(p.domain.as_deref()),
+                    Instant::now(),
+                    &mut used_ids,
+                    &mut next_id,
+                    &upstream,
+                    crate::routing::route_allowed,
+                );
             }
-            if !same_identity(p.revisions, p.strict, crate::routing::revisions(), strict_now) {
+            if !same_identity(
+                p.revisions,
+                p.strict,
+                identity(p.domain.as_deref()),
+                strict_now,
+            ) {
                 let retry = response(&p.query, &p.wire, p.kind, 2, &[]);
                 deliver(&local, &p.clients, &retry);
                 pending.swap_remove(i);
@@ -1006,70 +1261,115 @@ fn forward_udp(
                             deliver_direct(&local, &p.clients, original, (&p.query, &p.wire, p.kind), p.domain.as_deref(), p.revisions, &routed);
                         }
                     }
-                    Stage::Physical(_) | Stage::Probe6 { .. } | Stage::Tunnel6 { .. } | Stage::Await6 { .. } | Stage::Decision6 { .. } => {
+                    Stage::Physical(_) | Stage::Tunnel6 { .. } | Stage::Await6 { .. } | Stage::Decision6 { .. } => {
                         let packet = response(&p.query, &p.wire, p.kind, 2, &[]);
                         deliver(&local, &p.clients, &packet);
                     }
                 }
                 remove = true;
             } else {
-                let probe6 = match &p.stage {
-                    Stage::Probe6 { id, socket, until } if ready(p.poll_slot) || Instant::now() >= *until => {
-                        let packet = if ready(p.poll_slot) { socket.recv(&mut buf).ok().map(|n| buf[..n].to_vec()) } else { None };
-                        Some((*id, packet))
+                let servers = servers.candidates(&p.wire);
+                let (source, data, mut physical_reply) =
+                    match read_physical(p, &mut buf, &ready, now) {
+                        Some((index, data, bytes)) => (index, data, Some(bytes)),
+                        None => (0, Data::Other, None),
+                    };
+                if let Some(packet) = &physical_reply
+                    && packet[2] & 2 == 0
+                {
+                    let code = packet[3] & 15;
+                    // Negative and explicit policy answers are terminal. A
+                    // selected name must never publish an unverified address.
+                    if p.strict && (code != 0 && code != 2 || matches!(data, Data::Absent(_))) {
+                        let negative = response(&p.query, &p.wire, p.kind, u16::from(code), &[]);
+                        deliver(&local, &p.clients, &negative);
+                        pending.swap_remove(i);
+                        continue;
                     }
-                    _ => None,
-                };
-                if let Some((id, packet)) = probe6 {
-                    if let Some(packet) = packet
-                        && let Some((0, clean)) = super::parse_answers6(&packet, &p.query, &p.wire, true)
+                    #[cfg(feature = "desktop")]
+                    if !p.strict && !p.diagnostic && data == Data::Address
+                        && p.domain.as_deref().is_some_and(crate::routing::observable)
+                        && let Some(server) = servers.get(source)
+                    {
+                        observer.physical(
+                            p.deadline - DEADLINE,
+                            &p.wire,
+                            p.kind,
+                            p.tcp.is_some(),
+                            Some(server.endpoint.is_ipv6()),
+                        );
+                    }
+                }
+                retry_resolution(
+                    p,
+                    &mut physical_reply,
+                    now,
+                    servers,
+                    (fallback, &mut lookups),
+                    (&mut used_ids, &mut next_id, &upstream),
+                    |p| can_recover(p, &routed),
+                );
+                if physical_reply
+                    .as_ref()
+                    .is_some_and(|reply| reply[2] & 2 == 0)
+                    || !matches!(p.stage, Stage::Physical(_) | Stage::PhysicalTcp { .. })
+                {
+                    p.earlier.clear();
+                }
+                // A selected AAAA follows the same scoped UDP/TCP path as A.
+                // This reply can describe overlap, never authorize the tunnel.
+                if p.kind == 28
+                    && p.strict
+                    && (matches!(p.stage, Stage::Unavailable(_))
+                        || matches!(p.stage, Stage::Physical(_))
+                            && now >= p.retry_at
+                            && physical_reply.is_none()
+                        || physical_reply
+                            .as_ref()
+                            .is_some_and(|packet| packet[2] & 2 == 0))
+                {
+                    let mut admit = p
+                        .domain
+                        .as_deref()
+                        .is_some_and(crate::routing::route_allowed);
+                    if let Some(packet) = physical_reply.take()
+                        && let Some((0, clean)) =
+                            super::parse_answers6(&packet, &p.query, &p.wire, true)
                         && !clean.is_empty()
                     {
                         let (tx, rx) = mpsc::sync_channel(1);
-                        if (family.1)(DnsCheck6 {
-                            name: p.domain.clone().unwrap_or_default(), clean, direct: true,
+                        admit &= (family.1)(DnsCheck6 {
+                            name: p.domain.clone().unwrap_or_default(),
+                            clean,
+                            direct: true,
                             observed: Instant::now(),
-                            no_v4_until: None, failure: None,
-                            deadline: p.deadline, revisions: p.revisions, reply: tx,
-                        }) {
-                            p.observation6 = Some(rx);
-                        } else {
-                            p.deadline = Instant::now();
-                        }
+                            no_v4_until: None,
+                            failure: None,
+                            deadline: p.deadline,
+                            revisions: p.revisions,
+                            reply: tx,
+                        });
+                        p.observation6 = Some(rx);
                     }
+                    while used_ids.contains(&next_id) {
+                        next_id = next_id.wrapping_add(1);
+                    }
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1);
                     let mut query = p.query.clone();
                     query[..2].copy_from_slice(&id.to_be_bytes());
-                    if upstream.send(&query).is_ok() {
+                    if admit && upstream.send(&query).is_ok() {
+                        used_ids.push(id);
                         p.stage = Stage::Tunnel6 { id };
                     } else {
                         let packet = response(&p.query, &p.wire, p.kind, 2, &[]);
                         deliver(&local, &p.clients, &packet);
-                        remove = true;
+                        pending.swap_remove(i);
+                        continue;
                     }
                 }
-                let mut physical_reply = match &p.stage {
-                    Stage::Physical(socket) if ready(p.poll_slot) => match socket.recv(&mut buf) {
-                        Ok(len) if valid_reply(&buf[..len], &p.query, &p.wire, p.kind) => {
-                            Some(buf[..len].to_vec())
-                        }
-                        _ => None,
-                    },
-                    Stage::PhysicalTcp { original, reply } => match reply.try_recv() {
-                        Ok(Ok(packet))
-                            if valid_reply(&packet, &p.query, &p.wire, p.kind)
-                                && u16_at(&packet, 2).is_some_and(|flags| flags & 0x0200 == 0) =>
-                        {
-                            Some(packet)
-                        }
-                        Ok(_) | Err(TryRecvError::Disconnected) => Some(original.clone()),
-                        Err(TryRecvError::Empty) => None,
-                    },
-                    _ => None,
-                };
-                retry_resolution(p, &mut physical_reply, now, servers,
-                    (fallback, &mut lookups), (&mut used_ids, &mut next_id, &upstream),
-                    |p| can_recover(p, &routed));
-                if physical_reply.is_none() && let Some(ips) = recovered_answers(p, |p| can_recover(p, &routed)) {
+                if physical_reply.is_none() && let Some(ips) = recovered_answers(p, |p|
+                    can_recover(p, &routed) && (!p.strict || p.domain.as_deref().is_some_and(crate::routing::external_allowed))) {
                     if let Stage::Tunnel { original, ip, failure, .. } = &mut p.stage {
                         let (bytes, ip, failure) = (std::mem::take(original), *ip, *failure);
                         decide_clean(p, bytes, ip, failure, ips, &decide);
@@ -1080,9 +1380,12 @@ fn forward_udp(
                 if let Some(original) = physical_reply {
                     let truncated = u16_at(&original, 2).is_some_and(|flags| flags & 0x0200 != 0);
                     if !p.diagnostic && !truncated && p.kind == 28 && !p.strict && family.0
-                        && let Some((0,clean))=super::parse_answers6(&original,&p.query,&p.wire,true)
-                        && !clean.is_empty() {
-                        let (reply,rx)=mpsc::sync_channel(1);
+                        && p.domain.is_some()
+                        && let Some((0, clean)) =
+                            super::parse_answers6(&original, &p.query, &p.wire, true)
+                        && !clean.is_empty()
+                    {
+                        let (reply, rx) = mpsc::sync_channel(1);
                         let now = Instant::now();
                         let no_v4_until = negative_cache.no_v4_until(&p.wire, p.revisions, now);
                         let deadline = if no_v4_until.is_some() {
@@ -1098,38 +1401,19 @@ fn forward_udp(
                             continue;
                         }
                     }
-                    if !p.diagnostic && !p.strict && p.kind == 1 && !truncated
-                        && let Some((code, ips)) = parse_answers(&original, &p.query, &p.wire, p.kind, true)
-                        && (code == 3 || (code == 0 && ips.is_empty() && u16_at(&original, 6) == Some(0)))
-                        && let Some(ttl) = super::negative_ttl(&original, &p.wire)
+                    if !p.diagnostic && !p.strict && matches!(p.kind, 1 | 28) && !truncated
+                        && let code = u16::from(original[3] & 15)
+                        && let Some(ttl) = match data {
+                            Data::Absent(ttl) => Some(ttl),
+                            _ if code == 3 => super::negative_ttl(&original, &p.wire),
+                            _ => None,
+                        }
                         && ttl > 0
                     {
                         negative_cache.store(&p.wire, p.kind, p.revisions, Instant::now(), ttl, code);
                     }
-                    if truncated && matches!(&p.stage, Stage::Physical(_)) {
-                        let (tx, rx) = mpsc::sync_channel(1);
-                        let server = servers[p.next_server - 1];
-                        let job = super::physical_tcp::Job {
-                            server,
-                            query: p.query.clone(),
-                            deadline: p.deadline,
-                            reply: tx,
-                        };
-                        if server.0 != 0 && physical_tcp.try_send(job).is_ok() {
-                            p.stage = Stage::PhysicalTcp {
-                                original,
-                                reply: rx,
-                            };
-                        } else {
-                            if p.strict {
-                                let mut packet = response(&p.query, &p.wire, p.kind, 0, &[]);
-                                packet[2] |= 2;
-                                deliver(&local, &p.clients, &packet);
-                            } else {
-                                deliver_direct(&local, &p.clients, &original, (&p.query, &p.wire, p.kind), p.domain.as_deref(), p.revisions, &routed);
-                            }
-                            remove = true;
-                        }
+                    if truncated && matches!(&p.stage, Stage::Physical(_) | Stage::PhysicalTcp { .. }) {
+                        continue_tcp(p, original, source, servers, now, physical_tcp);
                     } else if truncated && p.strict {
                         let mut packet = response(&p.query, &p.wire, p.kind, 0, &[]);
                         packet[2] |= 2;
@@ -1138,7 +1422,7 @@ fn forward_udp(
                     } else {
                         let candidate = if !p.diagnostic && !truncated && p.kind == 1
                             && p.domain.as_deref().is_some_and(|name| !crate::routing::direct(name)
-                                && crate::routing::external_allowed(name)) {
+                                && crate::routing::route_allowed(name)) {
                             parse_answers(&original, &p.query, &p.wire, 1, true).and_then(
                                 |(code, ips)| {
                                     (code == 0)
@@ -1159,7 +1443,7 @@ fn forward_udp(
                         } else {
                             candidate
                         };
-                        if let Some((ip, _)) = candidate.filter(|_| p.revisions == crate::routing::revisions()) {
+                        if let Some((ip, _)) = candidate.filter(|_| p.revisions == identity(p.domain.as_deref())) {
                             if p.recovered && let Some((0, clean)) = parse_answers(&original, &p.query, &p.wire, 1, false) {
                                 decide_clean(p, original, ip, None, clean, &decide);
                             } else if let Err(original) = tunnel_question(p, original, ip, None, &mut used_ids, &mut next_id, &upstream) {
@@ -1171,9 +1455,15 @@ fn forward_udp(
                                 }
                                 remove = true;
                             }
-                        } else if !p.diagnostic && p.revisions == crate::routing::revisions()
-                            && let Some(reply) = direct_stage(p, &original, &decide) {
-                            let hold = if p.recovered { RECOVERY_HOLD } else { DIRECT_HOLD };
+                        } else if !p.diagnostic
+                            && p.revisions == identity(p.domain.as_deref())
+                            && let Some(reply) = direct_stage(p, &original, &decide)
+                        {
+                            let hold = if p.recovered {
+                                RECOVERY_HOLD
+                            } else {
+                                DIRECT_HOLD
+                            };
                             p.recovery = Recovery::Off;
                             let observed = Instant::now();
                             p.stage = Stage::Direct { original, release: observed + hold, hold_until: p.deadline.min(observed + RECOVERY_HOLD), observed, revisions: p.revisions, reply };
@@ -1198,7 +1488,7 @@ fn forward_udp(
                         remove = true;
                     }
                     Stage::Direct { original, release, hold_until, observed, revisions, reply } => match direct_reply(reply, release, *hold_until) {
-                        Ok(DnsDecision::Preferred(preferred)) if *revisions == crate::routing::revisions() => {
+                        Ok(DnsDecision::Preferred(preferred)) if *revisions == identity(p.domain.as_deref()) => {
                             if let Some((0, ips)) = parse_answers(original, &p.query, &p.wire, 1, true)
                                 && let Some(&(_, ttl)) = ips.iter().find(|(ip, _)| *ip == preferred)
                             {
@@ -1211,7 +1501,7 @@ fn forward_udp(
                                 remove = true;
                             }
                         }
-                        Ok(DnsDecision::Verify(failure, tested)) if *revisions == crate::routing::revisions() && crate::routing::learning() && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
+                        Ok(DnsDecision::Verify(failure, tested)) if *revisions == identity(p.domain.as_deref()) && crate::routing::learning() && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
                             if let Some((0, ips)) = parse_answers(original, &p.query, &p.wire, 1, true)
                                 && let Some(&(ip, _)) = tested.iter().find(|(ip, end)| {
                                     *end > Instant::now() && ips.iter().any(|v| v.0 == *ip && v.1 != 0)
@@ -1231,9 +1521,19 @@ fn forward_udp(
                                 remove=true;
                             }
                         }
-                        Err(TryRecvError::Empty) if Instant::now() < *release && *revisions == crate::routing::revisions() => (),
-                        _=>{
-                            deliver_direct(&local, &p.clients, original, (&p.query, &p.wire, p.kind), p.domain.as_deref(), p.revisions, &routed);
+                        Err(TryRecvError::Empty)
+                            if Instant::now() < *release
+                                && *revisions == identity(p.domain.as_deref()) => {}
+                        _ => {
+                            deliver_direct(
+                                &local,
+                                &p.clients,
+                                original,
+                                (&p.query, &p.wire, p.kind),
+                                p.domain.as_deref(),
+                                p.revisions,
+                                &routed,
+                            );
                             remove = true;
                         }
                     },
@@ -1244,16 +1544,19 @@ fn forward_udp(
                         reply,
                     } => match reply.try_recv() {
                         Ok(DnsDecision::VerifiedDirect(ip, until))
-                            if !p.strict && *revisions == crate::routing::revisions()
-                                && Instant::now() < until => {
-                            let ttl = until.saturating_duration_since(Instant::now()).as_secs() as u32;
+                            if !p.strict
+                                && *revisions == identity(p.domain.as_deref())
+                                && Instant::now() < until =>
+                        {
+                            let ttl =
+                                until.saturating_duration_since(Instant::now()).as_secs() as u32;
                             let packet = response(&p.query, &p.wire, 1, 0, &[(ip, ttl)]);
                             deliver_direct(&local, &p.clients, &packet, (&p.query, &p.wire, p.kind), p.domain.as_deref(), p.revisions, &routed);
                             remove = true;
                         }
                         Ok(DnsDecision::Mapped(clean)) if !clean.is_empty()
                             && clean.iter().all(|(ip, ttl)| ip.to_bits() >> 17 == 0x6309 && (1..=60).contains(ttl))
-                            && *revisions == crate::routing::revisions()
+                            && *revisions == identity(p.domain.as_deref())
                             && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
                             let packet = response(&p.query, &p.wire, 1, 0, &clean);
                             deliver(&local, &p.clients, &packet);
@@ -1310,7 +1613,7 @@ fn forward_udp(
                         }
                     },
                     Stage::Decision6 { reply } => match reply.try_recv() {
-                        Ok(mut selected) if p.revisions == crate::routing::revisions()
+                        Ok(mut selected) if p.revisions == identity(p.domain.as_deref())
                             && p.domain.as_deref().is_some_and(|n| !crate::routing::direct(n)) => {
                             // A strict response carries only worker-acknowledged aliases.
                             selected.retain(|(ip, ttl)| ip.to_bits() >> 80 == 0x2001_0002_0000 && (1..=60).contains(ttl));
@@ -1325,16 +1628,17 @@ fn forward_udp(
                         }
                         Err(TryRecvError::Empty) => {}
                     },
-                    Stage::Tunnel { .. } | Stage::Probe6 { .. } | Stage::Tunnel6 { .. } => {}
+                    Stage::Tunnel { .. } | Stage::Tunnel6 { .. } => {}
                 }
             }
             if remove {
                 // Count once per completed question, not once per attempt or subscriber.
-                #[cfg(feature = "desktop")]
-                if let Some(wire) = terminal_failure(p, now, |name| {
-                    crate::routing::external_allowed(name) && !crate::routing::direct(name)
-                }) {
-                    super::diagnostic::failed(wire);
+                if let Some(wire) = terminal_failure(p, now, crate::routing::observable) {
+                    // A one-second hold coalesces bursts after the last shared
+                    // request fails. It never proves a name or record absent.
+                    negative_cache.store(wire, p.kind, p.revisions, now, 1, 2);
+                    #[cfg(feature = "desktop")]
+                    observer.physical(p.deadline - DEADLINE, wire, p.kind, p.tcp.is_some(), None);
                 }
                 pending.swap_remove(i);
             } else {

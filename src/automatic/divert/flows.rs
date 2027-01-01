@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Per-trial IPv4 flow authorization and address translation.
+//! Per-trial flow authorization and address translation for both IP families.
 pub(super) mod media;
 pub(super) mod observation;
 pub(super) mod audit;
 mod ipv6;
 mod scoped;
-use scoped::{Opener, Scope, Translation};
+use scoped::{Lease, Opener, Scope, Translation};
 use crate::automatic::{bridge::{Spec, SlotMask, SLOTS}, owner, packet::Tuple, split::Trial};
+use crate::routing::AppRule;
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -151,6 +153,9 @@ struct Delivery {
     invalid: u32,
     quic_veto: u32,
     resumed: u32,
+    ipv6_sent: u32,
+    ipv6_delivered: u32,
+    ipv6_unsupported: u32,
 }
 
 impl Delivery {
@@ -166,12 +171,203 @@ impl Delivery {
 
 type Owner = (u32, u64, u32);
 
-// The worker owns these direct sockets only as negative routing evidence.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    now: u64,
+    iface: (u32, u32),
+    packet: &'a [u8],
+}
+
+impl<'a> Frame<'a> {
+    fn new(now: u64, iface: (u32, u32), packet: &'a [u8]) -> Self {
+        Self { now, iface, packet }
+    }
+}
+
+// Probe, pin and admission checks must all see the same socket snapshot,
+// including a failed lookup. Never carry this evidence to the next frame.
+struct Admission {
+    tuple: Tuple,
+    owner: OnceCell<Option<Owner>>,
+    probe: Option<u8>,
+    required: Option<u64>,
+    exception: Option<(Owner, Opener)>,
+}
+
+impl Admission {
+    fn new(tuple: Tuple) -> Self {
+        Self {
+            tuple,
+            owner: OnceCell::new(),
+            probe: None,
+            required: None,
+            exception: None,
+        }
+    }
+
+    fn owner(&self, identify: &impl Fn(Tuple) -> Option<Owner>) -> Option<Owner> {
+        *self.owner.get_or_init(|| identify(self.tuple))
+    }
+}
+
+// A learned association is permission, not a requirement. Only a live,
+// explicitly selected identity may override a stale negative socket cache.
+struct Policy<I, A> {
+    identify: I,
+    application: A,
+    has_manual: bool,
+    rule: fn(u64) -> Option<AppRule>,
+}
+
+impl<I: Fn(Tuple) -> Option<Owner>, A: Fn(Owner) -> Option<u64>> Policy<I, A> {
+    fn saved(&self, app: u64) -> Option<AppRule> {
+        if app == 0 { None } else { (self.rule)(app) }
+    }
+
+    fn required(&self, admission: &Admission) -> Option<u64> {
+        if !self.has_manual {
+            return None;
+        }
+        let who = admission.owner(&self.identify)?;
+        let app = (self.application)(who)?;
+        (self.saved(app) == Some(AppRule::Manual)).then_some(app)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectMode {
+    Veto,
+    Exception,
+}
+
+struct DirectLease {
+    tag: u64,
+    until: u64,
+    exception_until: u64,
+}
+
+// A cached physical answer can veto a shared address for its entire TTL.
+// Only the latest named exception can authorize a new mandatory socket.
+#[derive(Default)]
+struct DirectAnswers {
+    entries: HashMap<IpAddr, Vec<DirectLease>>,
+    overflow: u64,
+}
+
+impl DirectAnswers {
+    fn observe(&mut self, ip: IpAddr, ttl: u32, tag: u64, exception: Option<u64>, now: u64) {
+        let until = now.saturating_add(u64::from(ttl.min(86_400)) * 1000);
+        let exception_until = exception
+            .filter(|&end| tag != 0 && end > now && end <= until)
+            .unwrap_or(0);
+        if self.entries.len() >= ALLOW_CAPACITY && !self.entries.contains_key(&ip) {
+            self.entries
+                .retain(|_, leases| leases.iter().any(|lease| lease.until > now));
+            if self.entries.len() >= ALLOW_CAPACITY {
+                self.overflow = self.overflow.max(until);
+                return;
+            }
+        }
+        let leases = self.entries.entry(ip).or_default();
+        leases.retain(|lease| lease.until > now);
+        if let Some(lease) = leases.iter_mut().find(|lease| lease.tag == tag) {
+            lease.until = lease.until.max(until);
+            lease.exception_until = exception_until;
+        } else if leases.len() < 16 {
+            leases.push(DirectLease {
+                tag,
+                until,
+                exception_until,
+            });
+        } else {
+            let latest = leases.iter().fold(until, |max, lease| max.max(lease.until));
+            leases.clear();
+            leases.push(DirectLease {
+                tag: 0,
+                until: latest,
+                exception_until: 0,
+            });
+        }
+    }
+
+    fn mode(&self, ip: IpAddr, now: u64) -> Option<DirectMode> {
+        if now < self.overflow {
+            return Some(DirectMode::Veto);
+        }
+        let mut live = self
+            .entries
+            .get(&ip)?
+            .iter()
+            .filter(|lease| lease.until > now);
+        let first = live.next()?;
+        Some(if first.exception_until > now && live.next().is_none() {
+            DirectMode::Exception
+        } else {
+            DirectMode::Veto
+        })
+    }
+
+    fn revoke(&mut self, tag: u64) {
+        for lease in self.entries.values_mut().flatten() {
+            if lease.tag == tag {
+                lease.exception_until = 0;
+            }
+        }
+    }
+}
+
+fn exception_opener(scope: &Scope, tuple: Tuple, transport: &[u8], now: u64) -> Option<Opener> {
+    if scope.has_peer(tuple.remote.ip(), now) {
+        return None;
+    }
+    match tuple.protocol {
+        6 if transport[13] & 0x17 == 2 => Some(Opener::Syn(u32::from_be_bytes(
+            transport[4..8].try_into().unwrap(),
+        ))),
+        17 if tuple.remote.port() == 443 && quic_initial(&transport[8..]) => {
+            scope.initial(&transport[8..])
+        }
+        _ => None,
+    }
+}
+
+struct DirectPin {
+    until: u64,
+    exception: Option<(Owner, Opener)>,
+}
+
+impl DirectPin {
+    fn continues(&self, who: Owner, transport: &[u8], scope: &Scope) -> bool {
+        let Some((owner, opener)) = self.exception else {
+            return false;
+        };
+        if who != owner {
+            return false;
+        }
+        match opener {
+            Opener::Syn(seq) => transport[13] & 0x17 != 2 || transport[4..8] == seq.to_be_bytes(),
+            Opener::Initial { .. } => {
+                let payload = &transport[8..];
+                if quic_initial(payload) {
+                    return scope.initial(payload) == Some(opener);
+                }
+                // Never treat a truncated Initial as an established datagram.
+                payload.first().is_some_and(|b| b & 0xc0 == 0x40)
+                    || (payload.len() >= 7
+                        && matches!(
+                            (payload[0] & 0xf0, &payload[1..5]),
+                            (0xd0 | 0xe0, [0, 0, 0, 1]) | (0xe0 | 0xf0, [0x6b, 0x33, 0x43, 0xcf])
+                        ))
+            }
+        }
+    }
+}
+
 // Never evict a live pin to admit a later flow. After saturation, another
 // full scan cannot free anything until the earliest possible expiry.
 #[derive(Default)]
 struct DirectPins {
-    entries: HashMap<Tuple, u64>,
+    entries: HashMap<Tuple, DirectPin>,
     sweep_at: u64,
     overflow: u64,
 }
@@ -181,43 +377,89 @@ impl DirectPins {
         now.saturating_add(if tuple.protocol == 6 { TCP_IDLE } else { UDP_IDLE })
     }
 
-    fn refresh(&mut self, tuple: Tuple, now: u64) -> bool {
-        let Some(end) = self.entries.get_mut(&tuple) else { return false };
-        if *end <= now { return false; }
-        *end = Self::deadline(tuple, now);
+    fn refresh(
+        &mut self,
+        admission: &mut Admission,
+        now: u64,
+        transport: &[u8],
+        scope: &Scope,
+        policy: &Policy<impl Fn(Tuple) -> Option<Owner>, impl Fn(Owner) -> Option<u64>>,
+    ) -> bool {
+        let tuple = admission.tuple;
+        let Some(pin) = self.entries.get_mut(&tuple) else {
+            return false;
+        };
+        if pin.until <= now {
+            return false;
+        }
+        if admission.required.is_none()
+            && policy.has_manual
+            && (tuple.protocol == 17 || transport[13] & 0x17 == 2 || pin.exception.is_some())
+            && crate::client_hello::public(tuple.remote.ip())
+        {
+            admission.required = policy.required(admission);
+        }
+        if admission.required.is_some()
+            && !admission
+                .owner(&policy.identify)
+                .is_some_and(|who| pin.continues(who, transport, scope))
+        {
+            self.entries.remove(&tuple);
+            return false;
+        }
+        pin.until = Self::deadline(tuple, now);
         true
     }
 
-    fn insert(&mut self, tuple: Tuple, now: u64) {
+    fn pass(&mut self, admission: &Admission, now: u64) -> Decision {
+        let tuple = admission.tuple;
         if self.entries.len() == CAPACITY && now >= self.sweep_at {
             let mut next = u64::MAX;
-            self.entries.retain(|_, end| {
-                if *end <= now { return false; }
-                next = next.min(*end);
+            self.entries.retain(|_, pin| {
+                if pin.until <= now {
+                    return false;
+                }
+                next = next.min(pin.until);
                 true
             });
             self.sweep_at = next;
         }
         let until = Self::deadline(tuple, now);
         if self.entries.len() < CAPACITY {
-            self.entries.insert(tuple, until);
+            self.entries.insert(
+                tuple,
+                DirectPin {
+                    until,
+                    exception: admission.exception,
+                },
+            );
             self.sweep_at = self.sweep_at.min(until);
+        } else if admission.exception.is_some() {
+            return Decision::Drop;
         } else {
             self.overflow = self.overflow.max(until);
         }
+        Decision::Pass
     }
 }
 
 // Only the controller's exact, live socket lease can bypass a direct-table
 // overflow. A port number, destination or process ID alone is not sufficient.
 fn controller_probe<A: Copy + Eq>(
-    leases: &[Option<(A, u16, u64)>; 4], peer: A, tuple: Tuple,
-    now: u64, trial: Trial, identify: &impl Fn(Tuple) -> Option<Owner>,
-) -> Option<(u8, Owner)> {
-    let slot = leases.iter().position(|v| v.is_some_and(|(ip, port, until)|
-        ip == peer && port == tuple.local.port() && now < until))?;
-    let who = identify(tuple)?;
-    ((who.0, who.1) == (trial.pid, trial.controller_start)).then_some((slot as u8, who))
+    leases: &[Option<(A, u16, u64)>; 4],
+    peer: A,
+    admission: &Admission,
+    now: u64,
+    trial: Trial,
+    identify: &impl Fn(Tuple) -> Option<Owner>,
+) -> Option<u8> {
+    let slot = leases.iter().position(|v| {
+        v.is_some_and(|(ip, port, until)| {
+            ip == peer && port == admission.tuple.local.port() && now < until
+        })
+    })?;
+    let who = admission.owner(identify)?;
+    ((who.0, who.1) == (trial.pid, trial.controller_start)).then_some(slot as u8)
 }
 
 enum UdpBinding {
@@ -385,9 +627,7 @@ pub(super) struct Flows {
     associations: Vec<(u64, SlotMask)>,
     mappings: Vec<(u16, Ipv4Addr, u64, u64)>,
     scope: Scope,
-    // Independent (expiry, name) leases. One proof cannot release another name.
-    direct: HashMap<Ipv4Addr, Vec<(u64, u64)>>,
-    direct_overflow: u64,
+    direct: DirectAnswers,
     probe: [Option<(Ipv4Addr, u16, u64)>; 4],
     probes: u32,
 }
@@ -412,8 +652,7 @@ impl Flows {
             published: SlotMask::default(),
             associations: Vec::new(),
             mappings: Vec::new(),
-            direct: HashMap::new(),
-            direct_overflow: 0,
+            direct: DirectAnswers::default(),
             probe: [None; 4],
             probes: 0,
         }
@@ -498,9 +737,20 @@ impl Flows {
         self.v6.probe(index, endpoint, now);
     }
 
+    pub(in crate::automatic) fn direct6(
+        &mut self,
+        ip: std::net::Ipv6Addr,
+        ttl: u32,
+        tag: u64,
+        exception: Option<u64>,
+        now: u64,
+    ) {
+        self.v6.direct.observe(ip.into(), ttl, tag, exception, now);
+    }
 
-    pub(in crate::automatic) fn direct6(&mut self, ip: std::net::Ipv6Addr, ttl: u32, tag: u64, now: u64) {
-        self.v6.direct(ip, ttl, tag, now);
+    pub(super) fn revoke_direct(&mut self, tag: u64) {
+        self.direct.revoke(tag);
+        self.v6.direct.revoke(tag);
     }
 
     pub(in crate::automatic) fn probe_count(&self) -> u32 {
@@ -525,7 +775,17 @@ impl Flows {
         if !self.published.contains(usize::from(slot)) || (ip.is_ipv6() && self.spec.tunnel6.is_none()) {
             return None;
         }
-        self.scope.install(slot, ip, until, tag, source, now, scoped::available)
+        self.scope.install(
+            Lease {
+                slot,
+                peer: ip,
+                until,
+                tag,
+                source,
+            },
+            now,
+            scoped::available,
+        )
     }
 
     pub(super) fn flow_event(&mut self, now: u64) -> Option<crate::automatic::bridge::FlowEvent> {
@@ -538,7 +798,7 @@ impl Flows {
 
     pub(super) fn resume(&mut self, now: u64, trial: Trial, held: &scoped::Held,
                          out: &mut [u8; crate::automatic::bridge::MAX_MTU]) -> Decision {
-        self.outbound_checked(now, trial, held.iface, &held.packet, out, |tuple|
+        self.outbound_checked(Frame::new(now, held.iface, &held.packet), trial, out, |tuple|
             (tuple == held.tuple).then(|| owner::identify(tuple)).flatten().filter(|id| *id == held.owner),
             owner::application)
     }
@@ -568,6 +828,56 @@ impl Flows {
         }
     }
 
+    // During the final queue drain there is no tunnel consumer. Keep
+    // unrelated direct packets, but never re-inject an alias, the internal
+    // resolver socket or a known mandatory application's public traffic.
+    pub(super) fn withhold(&self, packet: &[u8]) -> bool {
+        self.withhold_checked(
+            packet,
+            &Policy {
+                identify: owner::identify,
+                application: owner::application,
+                has_manual: self.spec.automatic && owner::has_manual_apps(),
+                rule: owner::app_rule,
+            },
+        )
+    }
+
+    fn withhold_checked(
+        &self,
+        packet: &[u8],
+        policy: &Policy<impl Fn(Tuple) -> Option<Owner>, impl Fn(Owner) -> Option<u64>>,
+    ) -> bool {
+        if self.synthetic(packet) {
+            return true;
+        }
+        let tuple = if packet.first().is_some_and(|b| b >> 4 == 6) {
+            if !policy.has_manual {
+                return false;
+            }
+            let Some(tuple) = ipv6::extension_tuple(packet) else {
+                return false;
+            };
+            tuple
+        } else {
+            let Some(p) = parse(packet) else { return false };
+            if p.protocol == 17
+                && p.dst == DNS
+                && p.destination_port == 53
+                && p.source_port == self.spec.dns
+            {
+                return true;
+            }
+            Tuple {
+                local: (p.src, p.source_port).into(),
+                remote: (p.dst, p.destination_port).into(),
+                protocol: p.protocol,
+            }
+        };
+        crate::client_hello::public(tuple.remote.ip())
+            && policy.required(&Admission::new(tuple)).is_some()
+    }
+
     fn authorizes(&self, slot: u16, ip: Ipv4Addr, app: u64, now: u64) -> bool {
         self.published.contains(usize::from(slot)) && !self.ambiguous(ip, now)
             && self.app_slots(app).is_some_and(|bits| bits.contains(usize::from(slot)))
@@ -586,15 +896,22 @@ impl Flows {
         }
         // A proof can release only the matching direct observation. Unknown
         // aliases and explicit direct preferences always veto the address.
-        if ttl == 0 || tag == 0 || now < self.direct_overflow {
+        if ttl == 0 || tag == 0 || now < self.direct.overflow {
             return Ok(false);
         }
-        if let Some(leases) = self.direct.get_mut(&ip) {
-            leases.retain(|&(expiry, owner)| expiry > now && owner != tag);
-            if !leases.is_empty() {
+        if let Some(leases) = self.direct.entries.get(&ip.into()) {
+            if leases.iter().any(|lease| lease.exception_until > now) {
+                // Even a rejected proof for another name is evidence of sharing.
+                self.direct.observe(ip.into(), ttl, 0, None, now);
                 return Ok(false);
             }
-            self.direct.remove(&ip);
+            if leases
+                .iter()
+                .any(|lease| lease.until > now && lease.tag != tag)
+            {
+                return Ok(false);
+            }
+            self.direct.entries.remove(&ip.into());
         }
         self.mappings.retain(|entry| entry.2 > now);
         let until = now.saturating_add(u64::from(ttl.min(60)) * 1000);
@@ -603,7 +920,7 @@ impl Flows {
         if let Some(expiry) = self.mappings.iter()
             .filter(|entry| entry.1 == ip && entry.3 != tag).map(|entry| entry.2).max() {
             let seconds = (expiry - now).div_ceil(1000) as u32;
-            self.direct(ip, ttl.max(seconds), 0, now);
+            self.direct(ip, ttl.max(seconds), 0, None, now);
             return Ok(false);
         }
         if let Some(entry) = self
@@ -624,40 +941,44 @@ impl Flows {
         Ok(true)
     }
 
-    pub(in crate::automatic) fn direct(&mut self, ip: Ipv4Addr, ttl: u32, tag: u64, now: u64) {
-        let until = now.saturating_add(u64::from(ttl.min(86_400)) * 1000);
-        // A later direct DNS answer for the same verified name must not
-        // undo its tunnel mapping. A different name still protects shared IPs.
-        if tag != 0 && self.mappings.iter().any(|entry| {
-            entry.1 == ip && entry.2 > now && entry.3 == tag
-        }) {
+    pub(in crate::automatic) fn direct(
+        &mut self,
+        ip: Ipv4Addr,
+        ttl: u32,
+        tag: u64,
+        exception: Option<u64>,
+        now: u64,
+    ) {
+        // Resolve overlap here, not by walking every mapping on each packet.
+        if exception.is_some() {
+            if let Some(expiry) = self
+                .mappings
+                .iter()
+                .filter(|m| m.1 == ip && m.2 > now)
+                .map(|m| m.2)
+                .max()
+            {
+                self.direct.observe(
+                    ip.into(),
+                    (expiry - now).div_ceil(1000) as u32,
+                    0,
+                    None,
+                    now,
+                );
+            }
+        } else if tag != 0
+            && self
+                .mappings
+                .iter()
+                .any(|m| m.1 == ip && m.2 > now && m.3 == tag)
+        {
             return;
         }
-        if self.direct.len() >= ALLOW_CAPACITY && !self.direct.contains_key(&ip) {
-            self.direct.retain(|_, leases| leases.iter().any(|&(expiry, _)| expiry > now));
-            if self.direct.len() >= ALLOW_CAPACITY {
-                // Losing a direct observation must not grant an ambiguous address.
-                self.direct_overflow = self.direct_overflow.max(until);
-                return;
-            }
-        }
-        let leases = self.direct.entry(ip).or_default();
-        leases.retain(|&(expiry, _)| expiry > now);
-        if let Some(lease) = leases.iter_mut().find(|entry| entry.1 == tag) {
-            lease.0 = lease.0.max(until);
-        } else if leases.len() < 16 {
-            leases.push((until, tag));
-        } else {
-            // Fall back to a non-releasable veto on excessive alias fan-out.
-            let latest = leases.iter().fold(until, |max, x| max.max(x.0));
-            leases.clear();
-            leases.push((latest, 0));
-        }
+        self.direct.observe(ip.into(), ttl, tag, exception, now);
     }
 
     fn ambiguous(&self, ip: Ipv4Addr, now: u64) -> bool {
-        now < self.direct_overflow || self.direct.get(&ip)
-            .is_some_and(|leases| leases.iter().any(|&(expiry, _)| expiry > now))
+        self.direct.mode(ip.into(), now).is_some()
     }
 
     fn reject_temporarily(&mut self, tuple: Tuple, until: u64, now: u64) {
@@ -720,7 +1041,7 @@ impl Flows {
             if slot.is_none_or(|slot| slot == id) {
                 self.mappings.swap_remove(i);
                 if excluded && expiry > now {
-                    self.direct(ip, (expiry - now).div_ceil(1000) as u32, tag, now);
+                    self.direct(ip, (expiry - now).div_ceil(1000) as u32, tag, None, now);
                 }
             }
         }
@@ -751,8 +1072,7 @@ impl Flows {
             self.probes = 0;
             self.flows.clear();
             self.reverse.clear();
-            self.direct.clear();
-            self.direct_overflow = 0;
+            self.direct = DirectAnswers::default();
             // Direct sockets survive a policy reset; keep their path pinned.
             self.next_expiry = u64::MAX;
         }
@@ -789,10 +1109,20 @@ impl Flows {
     }
 
     pub(in crate::automatic) fn forget_hash(&mut self, hash: [u8; 32], ids: &[u64]) {
+        self.forget_hash_checked(ids, |who| owner::observation_identity(who, hash));
+    }
+
+    fn forget_hash_checked(&mut self, ids: &[u64], matches: impl Fn(Owner) -> Option<bool>) {
         self.forget_apps(ids);
-        self.v6.forget_hash(hash);
+        // A held opener has never been sent. It must prove it is unrelated
+        // before a late DNS refresh can release it after this policy change.
+        let mut owners = HashMap::new();
+        let mut affected = |who| *owners.entry(who).or_insert_with(|| matches(who));
+        self.scope
+            .forget_owners(&mut |who| affected(who) != Some(false));
+        self.v6.forget_hash(&mut affected);
         for index in (0..self.flows.len()).rev() {
-            if owner::observation_identity(self.flows[index].owner, hash) == Some(true) {
+            if affected(self.flows[index].owner) == Some(true) {
                 self.remove(index);
             }
         }
@@ -853,7 +1183,40 @@ impl Flows {
             d.invalid,
             d.quic_veto,
             d.resumed,
+            d.ipv6_sent,
+            d.ipv6_delivered,
+            d.ipv6_unsupported,
         ]
+    }
+
+    // Admission/NAT counters are not delivery evidence. These two advance
+    // only after the respective IPC or injection operation succeeded.
+    pub(super) fn sent(&mut self, packet: &[u8]) {
+        if packet[0] >> 4 == 6 {
+            self.delivery.ipv6_sent = self.delivery.ipv6_sent.saturating_add(1);
+        }
+    }
+
+    pub(super) fn delivered(&mut self, packet: &[u8]) {
+        if packet[0] >> 4 == 6 {
+            self.delivery.ipv6_delivered = self.delivery.ipv6_delivered.saturating_add(1);
+        }
+    }
+
+    fn oversize(&mut self, protocol: u8) -> Decision {
+        self.stats[7] = self.stats[7].saturating_add(1);
+        let counter = if protocol == 6 { 1 } else { 2 };
+        self.extra[counter] = self.extra[counter].saturating_add(1);
+        Decision::Drop
+    }
+
+    fn admitted(&mut self, v6_count: usize, app_wide: bool, protocol: u8) {
+        self.stats[0] = self.stats[0].saturating_add(1);
+        self.extra[0] = self.extra[0].max((self.flows.len() + v6_count) as u32);
+        if app_wide {
+            let counter = if protocol == 6 { 3 } else { 4 };
+            self.extra[counter] = self.extra[counter].saturating_add(1);
+        }
     }
 
     pub(super) fn app_datagrams(&self) -> [u32; 2] {
@@ -890,155 +1253,222 @@ impl Flows {
         packet: &[u8],
         out: &mut [u8; crate::automatic::bridge::MAX_MTU],
     ) -> Decision {
-        self.outbound_checked(now, trial, iface, packet, out, owner::identify, owner::application)
+        self.outbound_checked(
+            Frame::new(now, iface, packet),
+            trial,
+            out,
+            owner::identify,
+            owner::application,
+        )
     }
 
     fn outbound_checked(
-        &mut self, now: u64, trial: Trial, iface: (u32, u32), packet: &[u8],
+        &mut self,
+        frame: Frame<'_>,
+        trial: Trial,
         out: &mut [u8; crate::automatic::bridge::MAX_MTU],
         identify: impl Fn(Tuple) -> Option<Owner>, application: impl Fn(Owner) -> Option<u64>,
     ) -> Decision {
+        self.outbound_policy(
+            frame,
+            trial,
+            out,
+            Policy {
+                identify,
+                application,
+                has_manual: self.spec.automatic && owner::has_manual_apps(),
+                rule: owner::app_rule,
+            },
+        )
+    }
+
+    fn outbound_policy(
+        &mut self,
+        frame: Frame<'_>,
+        trial: Trial,
+        out: &mut [u8; crate::automatic::bridge::MAX_MTU],
+        policy: Policy<impl Fn(Tuple) -> Option<Owner>, impl Fn(Owner) -> Option<u64>>,
+    ) -> Decision {
+        let Frame { now, packet, .. } = frame;
         let synthetic = self.spec.automatic && self.synthetic(packet);
         if packet.first().is_some_and(|b| b >> 4 == 6) {
             let mut v6 = std::mem::take(&mut self.v6);
-            let result = v6.outbound(self, now, trial, iface, packet, out, synthetic, identify, application);
+            let result = v6.outbound(self, frame, trial, out, synthetic, &policy);
             self.v6 = v6;
             if synthetic && matches!(result, Decision::Pass) { return Decision::Drop; }
             if matches!(result, Decision::Forward(_)) {
                 let counter = if packet.get(6) == Some(&6) { 1 } else { 3 };
                 self.stats[counter] = self.stats[counter].saturating_add(1);
-            } else if matches!(result, Decision::Drop) && packet.len() > usize::from(self.spec.mtu) {
-                self.stats[7] = self.stats[7].saturating_add(1);
             }
             return result;
         }
-        let parsed = parse(packet);
-        let tuple = parsed.map(|p| Tuple {
+        let Some(p) = parse(packet) else {
+            self.expire(now);
+            if synthetic { return Decision::Drop; }
+            return self.malformed(frame, trial, &policy);
+        };
+        let tuple = Tuple {
             local: (p.src, p.source_port).into(),
             remote: (p.dst, p.destination_port).into(),
             protocol: p.protocol,
-        });
-        let probe = if self.spec.automatic && !synthetic && let (Some(p), Some(tuple)) = (parsed, tuple)
-            && p.protocol == 6 && p.flags & 0x17 == 2 && p.destination_port == 443
-            && p.source_port != self.spec.outer
-        {
-            controller_probe(&self.probe, p.dst, tuple, now, trial, &identify)
-        } else { None };
-        if !synthetic && probe.is_none() && let Some(tuple) = tuple
-            && self.direct_flows.refresh(tuple, now)
-        {
-            if let Some(p) = parsed && p.destination_port == 443
-                && (p.protocol == 17 || packet.len() > p.header + p.tcp_header) {
-                self.scope.direct_packet(now, tuple, false, false);
+        };
+        let mut admission = Admission::new(tuple);
+        if !synthetic {
+            let opening = p.protocol == 6 && p.flags & 0x17 == 2;
+            if self.spec.automatic && opening && p.destination_port == 443 {
+                admission.probe =
+                    controller_probe(&self.probe, p.dst, &admission, now, trial, &policy.identify);
             }
-            return Decision::Pass;
+            if admission.probe.is_none()
+                && self.direct_flows.refresh(
+                    &mut admission,
+                    now,
+                    &packet[p.header..],
+                    &self.scope,
+                    &policy,
+                )
+            {
+                if p.destination_port == 443
+                    && (p.protocol == 17 || packet.len() > p.header + p.tcp_header)
+                {
+                    self.scope.direct_packet(now, tuple, false, false);
+                }
+                return Decision::Pass;
+            }
+            // TCP cannot acquire a new tunnel mapping mid-stream. With no
+            // reverse keys or mandatory apps, a continuation only needs a pin.
+            if p.protocol == 6 && !opening && !policy.has_manual && self.reverse.is_empty() {
+                self.expire(now);
+                return self.direct_flows.pass(&admission, now);
+            }
         }
-        let decision = self.outbound_inner(now, trial, iface, packet, out, parsed, synthetic, probe, identify, application);
-        if synthetic && matches!(decision, Decision::Pass) { return Decision::Drop; }
-        if let Some(tuple) = tuple {
-            if matches!(decision, Decision::Pass) {
-                self.direct_flows.insert(tuple, now);
-            } else if probe.is_some() && matches!(decision, Decision::Forward(_)) {
-                // A verified fresh SYN can reuse a port from a closed direct socket.
-                self.direct_flows.entries.remove(&tuple);
-            }
+        let decision = self.outbound_inner(frame, trial, out, (p, &mut admission), synthetic, &policy);
+        if matches!(decision, Decision::Pass) {
+            if synthetic { return Decision::Drop; }
+            return self.direct_flows.pass(&admission, now);
+        }
+        if (admission.probe.is_some() || admission.required.is_some())
+            && matches!(decision, Decision::Forward(_))
+        {
+            // The former direct owner no longer controls this socket.
+            self.direct_flows.entries.remove(&tuple);
         }
         decision
     }
-    fn outbound_inner(
-        &mut self,
-        now: u64,
+
+    // Classify enough of a malformed packet to avoid passing an identifiable
+    // authorized flow direct; unrelated packets must remain untouched.
+    #[cold]
+    fn malformed(
+        &self,
+        frame: Frame<'_>,
         trial: Trial,
-        iface: (u32, u32),
-        packet: &[u8],
-        out: &mut [u8; crate::automatic::bridge::MAX_MTU],
-        parsed: Option<Parsed>, synthetic: bool, control: Option<(u8, Owner)>,
-        identify: impl Fn(Tuple) -> Option<Owner>, application: impl Fn(Owner) -> Option<u64>,
+        policy: &Policy<impl Fn(Tuple) -> Option<Owner>, impl Fn(Owner) -> Option<u64>>,
     ) -> Decision {
-        self.expire(now);
-        // Classify enough of a malformed packet to avoid passing an identifiable
-        // authorized flow direct; unrelated packets must remain untouched.
-        let Some(p) = parsed else {
-            if synthetic { return Decision::Drop; }
-            if packet.len() >= 20 && packet[0] >> 4 == 4 {
-                let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-                let h = usize::from(packet[0] & 15) * 4;
-                if h >= 20 && packet.len() >= h + 4 {
-                    let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
-                    let sport = u16::from_be_bytes([packet[h], packet[h + 1]]);
-                    let dport = u16::from_be_bytes([packet[h + 2], packet[h + 3]]);
-                    let tuple = Tuple {
-                        local: SocketAddr::new(IpAddr::V4(src), sport),
-                        remote: SocketAddr::new(IpAddr::V4(dst), dport),
-                        protocol: packet[9],
-                    };
-                    let dns = packet[9] == 17
-                        && dst == DNS
-                        && dport == 53
-                        && sport == self.spec.dns
-                        && sport != self.spec.outer;
-                    if dns
-                        || self.flows.iter().any(|f| {
-                            f.local == src
-                                && f.remote == dst
-                                && f.local_port == sport
-                                && f.remote_port == dport
-                                && f.protocol == packet[9]
-                                && f.iface == iface
-                        })
-                    {
-                        return Decision::Drop;
-                    }
-                    let eligible = (!self.spec.selective
-                        && packet[9] == 6
-                        && dport == 443
-                        && self.spec.targets.contains(&dst))
-                        || (self.spec.selective
-                            && crate::client_hello::public(dst.into())
-                            && (packet[9] == 6 || packet[9] == 17));
-                    if eligible
-                        && owner::identify(tuple).is_some_and(|o| {
-                            if self.spec.automatic {
-                                if (o.0, o.1) == (trial.pid, trial.controller_start) {
-                                    packet[9] == 6
-                                        && dport == 443
-                                        && sport != self.spec.outer
-                                        && self.probe.iter().flatten().any(|&(ip, port, until)| {
-                                            ip == dst && port == sport && now < until
-                                        })
-                                } else {
-                                    if self.ambiguous(dst, now) {
-                                        return false;
-                                    }
-                                    let mapped = dport == 443 && self.mappings.iter().any(|&(slot, ip, until, _)| {
-                                        ip == dst && until > now && self.published.contains(usize::from(slot))
-                                    });
-                                    (mapped && !owner::exceptions_enabled()) ||
-                                        owner::application(o).is_some_and(|app| {
-                                            mapped || owner::manual_selected(app)
-                                                || self.app_slots(app).is_some_and(|slots| slots.count_ones() >= 2)
-                                        })
-                                }
+        let Frame { now, iface, packet } = frame;
+        let identify = &policy.identify;
+        let application = &policy.application;
+        if packet.len() >= 20 && packet[0] >> 4 == 4 {
+            let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+            let h = usize::from(packet[0] & 15) * 4;
+            if h >= 20 && packet.len() >= h + 4 {
+                let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+                let sport = u16::from_be_bytes([packet[h], packet[h + 1]]);
+                let dport = u16::from_be_bytes([packet[h + 2], packet[h + 3]]);
+                let tuple = Tuple {
+                    local: SocketAddr::new(IpAddr::V4(src), sport),
+                    remote: SocketAddr::new(IpAddr::V4(dst), dport),
+                    protocol: packet[9],
+                };
+                let dns = packet[9] == 17
+                    && dst == DNS
+                    && dport == 53
+                    && sport == self.spec.dns
+                    && sport != self.spec.outer;
+                if dns
+                    || self.flows.iter().any(|f| {
+                        f.local == src
+                            && f.remote == dst
+                            && f.local_port == sport
+                            && f.remote_port == dport
+                            && f.protocol == packet[9]
+                            && f.iface == iface
+                    })
+                {
+                    return Decision::Drop;
+                }
+                let eligible = (!self.spec.selective
+                    && packet[9] == 6
+                    && dport == 443
+                    && self.spec.targets.contains(&dst))
+                    || (self.spec.selective
+                        && crate::client_hello::public(dst.into())
+                        && (packet[9] == 6 || packet[9] == 17));
+                if eligible
+                    && identify(tuple).is_some_and(|o| {
+                        if self.spec.automatic {
+                            if (o.0, o.1) == (trial.pid, trial.controller_start) {
+                                packet[9] == 6
+                                    && dport == 443
+                                    && self.probe.iter().flatten().any(|&(ip, port, until)| {
+                                        ip == dst && port == sport && now < until
+                                    })
                             } else {
-                                (self.spec.selective
-                                    && (owner::discord(o)
-                                        || (dport == 443
-                                            && self
-                                                .allowed
-                                                .iter()
-                                                .any(|&(ip, until)| ip == dst && until > now))))
-                                    || (!self.spec.selective
-                                        && packet[9] == 6
-                                        && trial.probe == Some((o.0, o.1)))
+                                if self.ambiguous(dst, now) {
+                                    return policy.has_manual
+                                        && application(o).and_then(|app| policy.saved(app))
+                                            == Some(AppRule::Manual);
+                                }
+                                application(o).is_some_and(|app| {
+                                    policy.saved(app).is_some()
+                                        || if dport == 443 {
+                                            self.mappings.iter().any(|&(slot, ip, until, _)| {
+                                                ip == dst
+                                                    && until > now
+                                                    && self.authorizes(slot, ip, app, now)
+                                            })
+                                        } else {
+                                            self.app_slots(app)
+                                                .is_some_and(|slots| slots.count_ones() >= 2)
+                                        }
+                                })
                             }
-                        })
-                    {
-                        return Decision::Drop;
-                    }
+                        } else {
+                            (self.spec.selective
+                                && (owner::discord(o)
+                                    || (dport == 443
+                                        && self
+                                            .allowed
+                                            .iter()
+                                            .any(|&(ip, until)| ip == dst && until > now))))
+                                || (!self.spec.selective
+                                    && packet[9] == 6
+                                    && trial.probe == Some((o.0, o.1)))
+                        }
+                    })
+                {
+                    return Decision::Drop;
                 }
             }
-            return Decision::Pass;
-        };
+        }
+        Decision::Pass
+    }
+
+    fn outbound_inner(
+        &mut self,
+        frame: Frame<'_>,
+        trial: Trial,
+        out: &mut [u8; crate::automatic::bridge::MAX_MTU],
+        (p, admission): (Parsed, &mut Admission),
+        synthetic: bool,
+        policy: &Policy<impl Fn(Tuple) -> Option<Owner>, impl Fn(Owner) -> Option<u64>>,
+    ) -> Decision {
+        let Frame { now, iface, packet } = frame;
+        let identify = &policy.identify;
+        let application = &policy.application;
+        self.expire(now);
+        let control = admission.probe;
+        let mut required = admission.required;
         let dns = p.protocol == 17
             && p.dst == DNS
             && p.destination_port == 53
@@ -1054,19 +1484,14 @@ impl Flows {
         if !eligible {
             return Decision::Pass;
         }
-        let tuple = Tuple {
-            local: SocketAddr::new(IpAddr::V4(p.src), p.source_port),
-            remote: SocketAddr::new(IpAddr::V4(p.dst), p.destination_port),
-            protocol: p.protocol,
-        };
+        let tuple = admission.tuple;
         let key = (p.protocol, p.dst, p.destination_port, p.source_port);
-        let matching = self
-            .reverse
-            .get(&key)
-            .copied()
-            .filter(|&i| self.flows[i].local == p.src && self.flows[i].iface == iface && self.flows[i].remote == p.dst);
-        if matching.is_none() && !synthetic && !dns && control.is_none() && now < self.direct_flows.overflow {
-            return Decision::Pass;
+        let indexed = self.reverse.get(&key).copied();
+        let matching =
+            indexed.filter(|&i| self.flows[i].local == p.src && self.flows[i].remote == p.dst);
+        let collision = indexed.is_some() && matching.is_none();
+        if matching.is_some_and(|i| self.flows[i].iface != iface) {
+            return Decision::Drop;
         }
         // Admit TCP only on a verified SYN. TCP/IP can remove the owner row
         // before emitting the final ACK/RST. Keep that traffic on the original
@@ -1091,18 +1516,34 @@ impl Flows {
         let mut translation = None;
         let (existing, who) = if p.protocol == 6 && !opening {
             let Some(i) = matching else {
-                return if synthetic { Decision::Drop } else { Decision::Pass };
+                return if synthetic || policy.required(admission).is_some() {
+                    Decision::Drop
+                } else {
+                    Decision::Pass
+                };
             };
             (Some(i), self.flows[i].owner)
         } else {
             if self.spec.selective
-                && !dns && control.is_none()
+                && !synthetic
+                && !dns
+                && control.is_none()
                 && matching.is_none()
-                && self.negative.get(&tuple).is_some_and(|until| *until > now)
+                && (now < self.direct_flows.overflow
+                    || self.negative.get(&tuple).is_some_and(|until| *until > now)
+                    || (self.spec.automatic
+                        && p.protocol == 17
+                        && p.destination_port == 443
+                        && !initial))
             {
-                return Decision::Pass;
+                required = required.or_else(|| policy.required(admission));
+                if required.is_none() {
+                    return Decision::Pass;
+                }
             }
-            let who = control.map(|(_, owner)| owner).or_else(|| identify(tuple));
+            // Synthetic tuples never consult direct pins or controller
+            // probes: their owner is read exactly once, here.
+            let who = if synthetic { identify(tuple) } else { admission.owner(identify) };
             let matching = if synthetic && let Some(opener) = opener && let Some(i) = matching
                 && let Some(id) = who && (id != self.flows[i].owner
                     || !self.flows[i].translation.as_ref().is_some_and(|t| t.matches(opener))
@@ -1140,12 +1581,11 @@ impl Flows {
             let same = matching;
             if synthetic && same.is_none() {
                 let Some(opener) = opener else { return Decision::Drop };
-                if p.destination_port != 443
-                    || packet.len() > usize::from(self.spec.mtu) || self.flows.len() >= CAPACITY
-                    || self.reverse.contains_key(&key) { return Decision::Drop; }
+                if packet.len() > usize::from(self.spec.mtu) { return self.oversize(p.protocol); }
+                if p.destination_port != 443 || self.flows.len() >= CAPACITY || collision { return Decision::Drop; }
                 let accepted = who.filter(|o| (o.0, o.1) != (trial.pid, trial.controller_start))
                     .and_then(|o| application(o).map(|id| { app = id; o }));
-                match self.scope.admit(now, iface, tuple, packet, opener, accepted,
+                match self.scope.admit(frame, tuple, opener, accepted,
                     |ip| if let IpAddr::V4(ip) = ip { Some(ip) } else { None },
                     |ip, port| self.reverse.contains_key(&(p.protocol, ip, p.destination_port, port))) {
                     Ok((slot, path)) => { slots.push(slot); translation = Some(path); }
@@ -1171,14 +1611,25 @@ impl Flows {
                 controller
             } else if self.spec.automatic {
                 if controller {
-                    probe = control.map(|(index, _)| index);
+                    probe = control;
                     same.is_some_and(|i| self.flows[i].probe.is_some()) || probe.is_some()
                 } else if same.is_some() || translation.is_some() {
                     true
-                } else if self.ambiguous(p.dst, now) {
+                } else if let Some(mode) = self.direct.mode(p.dst.into(), now) {
+                    if required.is_some() || policy.required(admission).is_some() {
+                        if mode != DirectMode::Exception {
+                            return Decision::Drop;
+                        }
+                        let Some(opener) =
+                            exception_opener(&self.scope, tuple, &packet[p.header..], now)
+                        else {
+                            return Decision::Drop;
+                        };
+                        admission.exception = Some((who, opener));
+                    }
                     false
                 } else {
-                    let identity = application(who);
+                    let identity = required.or_else(|| application(who));
                     let Some(identity) = identity else {
                         self.reject_temporarily(tuple, now.saturating_add(1000), now);
                         return Decision::Pass;
@@ -1192,8 +1643,12 @@ impl Flows {
                             }
                         }
                     }
-                    app_wide = owner::manual_selected(app)
-                        || (p.destination_port != 443 && self.app_slots(app).is_some_and(|dependencies| dependencies.count_ones() >= 2));
+                    app_wide = required.is_some()
+                        || policy.saved(app).is_some()
+                        || (p.destination_port != 443
+                            && self
+                                .app_slots(app)
+                                .is_some_and(|dependencies| dependencies.count_ones() >= 2));
                     !slots.is_empty() || app_wide
                 }
             } else if self.spec.selective {
@@ -1225,22 +1680,15 @@ impl Flows {
             (same, who)
         };
         if packet.len() > usize::from(self.spec.mtu) {
-            self.stats[7] = self.stats[7].saturating_add(1);
-            let counter = if p.protocol == 6 { 1 } else { 2 };
-            self.extra[counter] = self.extra[counter].saturating_add(1);
-            return Decision::Drop;
+            return self.oversize(p.protocol);
         }
         let index = if let Some(i) = existing {
             i
         } else {
             // A reverse key cannot distinguish two LAN addresses or interfaces.
             // Never replace a live mapping with an ambiguous new connection.
-            if self.flows.len() == CAPACITY || self.reverse.contains_key(&key) {
+            if self.flows.len() == CAPACITY || collision {
                 return Decision::Drop;
-            }
-            if app_wide {
-                let counter = if p.protocol == 6 { 3 } else { 4 };
-                self.extra[counter] = self.extra[counter].saturating_add(1);
             }
             self.flows.push(Flow {
                 local: p.src,
@@ -1269,8 +1717,7 @@ impl Flows {
             self.next_expiry = self
                 .next_expiry
                 .min(now.saturating_add(self.flows[index].idle(self.spec.selective)));
-            self.stats[0] = self.stats[0].saturating_add(1);
-            self.extra[0] = self.extra[0].max(self.flows.len() as u32);
+            self.admitted(self.v6.len(), app_wide, p.protocol);
             index
         };
         // A veto belongs to this owner-checked flow, not to the next socket
@@ -1365,7 +1812,10 @@ impl Flows {
             return None;
         };
         let f = &mut self.flows[index];
-        if key != f.wire() { return None; }
+        if key != f.wire() {
+            self.delivery.no_match(p.protocol);
+            return None;
+        }
         if p.protocol == 17 {
             // The receiver may close or change owner without another outbound packet.
             let tuple = Tuple {

@@ -44,7 +44,7 @@ fn invalid() -> io::Error {
 fn frame(nonce: u128) -> Vec<u8> {
     format!("{nonce:032x}:{VERSION}\n").into_bytes()
 }
-#[cfg(any(routeleap_setup, test))]
+#[cfg(routeleap_setup)]
 fn validate_frame(bytes: &[u8], nonce: u128) -> io::Result<()> {
     if bytes == frame(nonce) {
         Ok(())
@@ -94,7 +94,7 @@ fn receive(pipe: &mut File, deadline: Instant, max: usize) -> io::Result<Vec<u8>
 pub(crate) const WANTED: usize = 1;
 pub(crate) const IDLE: usize = 2;
 
-#[cfg(any(routeleap_setup, test))]
+#[cfg(routeleap_setup)]
 pub(crate) fn continue_panel(reply: usize, in_app: bool) -> bool {
     // Older panels return zero for the replacement command. Only a staged
     // in-app upgrade of a running, verified panel can use that legacy case.
@@ -121,7 +121,7 @@ struct Commit {
 }
 
 impl Commit {
-    #[cfg(any(routeleap_setup, test))]
+    #[cfg(routeleap_setup)]
     fn encode(&self) -> String {
         let verb = if self.resume { "resume" } else { "commit" };
         match self.download {
@@ -130,7 +130,7 @@ impl Commit {
         }
     }
 
-    #[cfg(any(not(routeleap_setup), test))]
+    #[cfg(not(routeleap_setup))]
     fn parse(bytes: &[u8]) -> io::Result<Self> {
         let line = std::str::from_utf8(bytes).ok().and_then(|s| s.strip_suffix('\n')).ok_or_else(invalid)?;
         let (verb, download) = match line.split_once(':') {

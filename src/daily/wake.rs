@@ -13,22 +13,60 @@ static RESUMED: AtomicU64 = AtomicU64::new(0);
 
 fn signal(time: u64, event: Event) {
     let Some(controller) = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()).upgrade() else { return };
-    routeleap::doctor::network_changed();
+    // A notification is a hint, not proof that the current attempt belongs
+    // to an obsolete path. Don't query IP Helper under the controller lock.
+    let resume = matches!(event, Event::Resume);
+    let observed = if resume {
+        None
+    } else {
+        let plan = controller.lock();
+        if plan.exit {
+            return;
+        }
+        let generation = plan.view.generation;
+        let sample = plan.view.wanted && !plan.paused();
+        drop(plan);
+        sample.then(|| (generation, crate::automatic::route_state()))
+    };
     let mut plan = controller.lock();
-    let wake = plan.wake(time, false);
-    let note = wake || (plan.view.wanted && matches!(event, Event::Resume));
+    if plan.exit {
+        return;
+    }
+    let wake = if resume {
+        super::RESUMES.fetch_add(1, Ordering::Release);
+        plan.interrupt(time)
+    } else if let Some((generation, current)) = observed
+        && generation == plan.view.generation
+        && plan.view.wanted
+        && !plan.paused()
+    {
+        let changed = plan.routes.is_some_and(|old| old.requires_restart(current));
+        if plan.due.is_some() {
+            plan.routes = Some(current);
+        }
+        changed && plan.interrupt(time)
+    } else {
+        false
+    };
+    let note = wake || (plan.view.wanted && resume);
     let id = plan.view.generation;
     drop(plan);
+    routeleap::doctor::network_changed();
     if wake { controller.changed.notify_one(); }
     if note { record(event, id, 1); }
 }
 
-pub(super) fn resume(time: u64) -> bool {
+pub(super) fn resume(time: u64) {
     // The power broadcast and the SCM relay can report the same resume.
-    if RESUMED.try_update(Ordering::AcqRel, Ordering::Acquire, |last|
-        (last == 0 || time.saturating_sub(last) >= 2_000).then_some(time)).is_err() { return false; }
+    if RESUMED
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+            (last == 0 || time.saturating_sub(last) >= 2_000).then_some(time.max(1))
+        })
+        .is_err()
+    {
+        return;
+    }
     signal(time, Event::Resume);
-    true
 }
 
 unsafe extern "system" fn route(_: *const std::ffi::c_void, _: *const MIB_IPFORWARD_ROW2, _: i32) {

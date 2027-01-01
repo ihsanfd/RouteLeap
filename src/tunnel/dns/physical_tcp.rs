@@ -1,22 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::{
     io,
-    net::Ipv4Addr,
-    os::windows::io::AsRawSocket,
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use windows_sys::Win32::Networking::WinSock::{IPPROTO_IP, IP_UNICAST_IF, WSAGetLastError, setsockopt};
-
-use super::MAX_PACKET;
+use super::{MAX_PACKET, physical::Server};
 
 pub(super) struct Job {
-    pub server: (u32, Ipv4Addr),
+    pub server: Server,
     pub query: Vec<u8>,
     pub deadline: Instant,
+    pub started: Arc<AtomicBool>,
     pub reply: SyncSender<io::Result<Vec<u8>>>,
 }
 
@@ -36,32 +34,72 @@ pub(super) fn with_worker<T>(stop: &AtomicBool, run: impl FnOnce(&SyncSender<Job
 
 fn worker(rx: Receiver<Job>, stop: &AtomicBool, done: &AtomicBool) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    while !stop.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
-        let job = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(job) => job,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        let remaining = job.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { continue; }
-        let result = runtime.block_on(async {
-            tokio::time::timeout(remaining, exchange(job.server, &job.query)).await
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-        });
-        let _ = job.reply.try_send(result);
-    }
+    runtime.block_on(async {
+        let mut jobs = tokio::task::JoinSet::new();
+        while !stop.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
+            let job = if jobs.is_empty() {
+                match rx.recv_timeout(super::WAIT) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else if jobs.len() < 8
+                && let Ok(job) = rx.try_recv()
+            {
+                job
+            } else {
+                let _ = tokio::time::timeout(Duration::from_millis(5), jobs.join_next()).await;
+                continue;
+            };
+            if job.deadline <= Instant::now() {
+                continue;
+            }
+            jobs.spawn(async move {
+                let current = || {
+                    if Instant::now() >= job.deadline {
+                        return false;
+                    }
+                    job.started.store(true, Ordering::Release);
+                    true
+                };
+                let result = tokio::time::timeout_at(
+                    job.deadline.into(),
+                    exchange(job.server, &job.query, current),
+                )
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                let _ = job.reply.try_send(result);
+            });
+        }
+        jobs.shutdown().await;
+    });
 }
 
-async fn exchange((index, ip): (u32, Ipv4Addr), query: &[u8]) -> io::Result<Vec<u8>> {
-    if index == 0 { return Err(io::ErrorKind::InvalidInput.into()); }
-    let socket = tokio::net::TcpSocket::new_v4()?;
-    let index = index.to_be();
-    if unsafe { setsockopt(socket.as_raw_socket() as _, IPPROTO_IP, IP_UNICAST_IF, (&index as *const u32).cast(), 4) } != 0 {
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+pub(super) async fn exchange(
+    server: Server,
+    query: &[u8],
+    current: impl Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    let socket = if server.endpoint.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    server.pin(&socket)?;
+    socket.bind(server.bind_addr())?;
+    if !current() {
+        return Err(io::ErrorKind::Interrupted.into());
     }
-    socket.bind((Ipv4Addr::UNSPECIFIED, 0).into())?;
-    let mut stream = socket.connect((ip, 53).into()).await?;
-    stream.write_all(&(query.len() as u16).to_be_bytes()).await?;
+    let mut stream = socket.connect(server.endpoint).await?;
+    if !current() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    stream
+        .write_all(&(query.len() as u16).to_be_bytes())
+        .await?;
+    if !current() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     stream.write_all(query).await?;
     let size = stream.read_u16().await? as usize;
     if !(12..=MAX_PACKET).contains(&size) { return Err(io::ErrorKind::InvalidData.into()); }

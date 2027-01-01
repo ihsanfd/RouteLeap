@@ -139,14 +139,21 @@ fn select(name: &str, v6: bool, records: &[Answer]) -> Result<SocketAddr, Window
         }
         match alias {
             Some(target) => owner = target.clone(),
-            None => return Err(if unsafe_answer { WindowsDns::Unsafe } else { WindowsDns::Failed }),
+            None => {
+                return Err(if unsafe_answer {
+                    WindowsDns::Unsafe
+                } else {
+                    WindowsDns::Negative
+                });
+            }
         }
     }
 }
 
 fn dns_status(status: i32) -> WindowsDns {
     match status {
-        5 | 10013 => WindowsDns::Denied,
+        5 | 9005 | 10013 => WindowsDns::Denied,
+        9003 | 9501 | 11001 | 11004 => WindowsDns::Negative,
         1460 | 10060 => WindowsDns::NoReply,
         _ => WindowsDns::Failed,
     }

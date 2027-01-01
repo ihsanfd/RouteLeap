@@ -254,6 +254,7 @@ pub(crate) struct Counters {
     ipc_failures: AtomicU64,
     shutdown_aborted: AtomicU64,
     stale_out: AtomicU64,
+    packet_too_big: AtomicU64,
     rehandshakes: AtomicU64,
     reconnect_attempts: AtomicU64,
     reconnect_successes: AtomicU64,
@@ -269,6 +270,10 @@ impl Counters {
         self.reconnect_successes.load(Ordering::Relaxed).min(u32::MAX as u64) as u32
     }
 
+    pub(crate) fn packet_too_big(&self) -> u64 {
+        self.packet_too_big.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn health(&self) -> [u64; 3] {
         [
             self.drops.load(Ordering::Relaxed),
@@ -278,6 +283,7 @@ impl Counters {
     }
     pub(crate) fn report(&self) {
         let [tx, rx] = self.bytes();
+        println!("icmpv6_packet_too_big={}", self.packet_too_big());
         println!(
             "tunnel payload tx={tx} rx={rx} drops={} ipc_failures={} rehandshakes={} stale_out={} active_dropped={} active_ipc_errors={} shutdown_aborted={} reconnect_attempts={} reconnect_successes={}",
             self.drops.load(Ordering::Relaxed),
@@ -392,6 +398,23 @@ fn ipv6_valid(packet: &[u8], spec: Spec, outbound: bool) -> bool {
             usize::from(u16::from_be_bytes([payload[4], payload[5]])) == payload.len(),
         _ => false,
     }
+}
+
+// Count only authenticated ICMPv6 errors quoting our own IPv6 source. This
+// is diagnostic evidence, not a data packet or permission to change the MTU.
+fn packet_too_big(packet: &[u8], spec: Spec) -> bool {
+    let Some(local) = spec.tunnel6 else {
+        return false;
+    };
+    packet.len() >= 88
+        && packet[0] >> 4 == 6
+        && packet[6] == 58
+        && 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]])) == packet.len()
+        && packet[24..40] == local.octets()
+        && packet[40..42] == [2, 0]
+        && packet[44..48] != [0; 4]
+        && packet[48] >> 4 == 6
+        && packet[56..72] == local.octets()
 }
 
 fn inbound_valid(packet: &[u8], spec: Spec) -> bool {
@@ -845,6 +868,9 @@ fn run_connected(
                                 }
                             }
                         } else {
+                            if packet_too_big(data, spec) {
+                                counters.packet_too_big.fetch_add(1, Ordering::Relaxed);
+                            }
                             counters.drops.fetch_add(1, Ordering::Relaxed);
                         }
                         break;

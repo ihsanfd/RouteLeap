@@ -382,10 +382,7 @@ pub(super) unsafe fn paint(hwnd: HWND, app: &App, dc: HDC) {
                 GdipSaveGraphics(c.0, &mut saved);
                 GdipTranslateWorldTransform(c.0, 28.8, -14.0, MatrixOrderPrepend);
                 GdipScaleWorldTransform(c.0, 1.20, 1.20, MatrixOrderPrepend);
-                c.pond(
-                    dark,
-                    app.last.get().is_some_and(|s| s.state == State::Active),
-                );
+                c.pond(dark, app.last.get().is_some_and(presentation::verified));
                 GdipRestoreGraphics(c.0, saved);
             }
             c.fill(p.edge, |brush| {
@@ -473,7 +470,9 @@ unsafe fn draw_button(hwnd: HWND, app: &App, dc: HDC, mut rect: RECT, hot: bool)
             } else {
                 (if hot || down { p.edge } else { p.bg }, p.ink)
             }
-        } else if id == TOGGLE {
+        } else if id == TOGGLE
+            || (id == RECOVER && app.last.get().is_some_and(presentation::recovery))
+        {
             (
                 if down {
                     0x00584d

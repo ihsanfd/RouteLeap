@@ -317,7 +317,18 @@ struct View {
 impl View {
     fn read(user: &ShellUser, registered: bool) -> io::Result<Self> {
         use crate::paths::{lock_tree, lock_dir};
-        let probe = files::probe()?;
+        // Inaccessible files or SCM must disable file mutations, not access
+        // to the separate, locally authenticated orphan-policy recovery.
+        let probe = files::probe().unwrap_or(Probe {
+            state: State::Untrusted,
+            service: false,
+            shortcut: Shortcut::Changed,
+            present: 0,
+            expected: 0,
+            backups: 0,
+            current: false,
+            version: None,
+        });
         let panel = panel_path()?;
         let receipt = crate::maintenance::registration::read(&crate::maintenance::directory()?);
         user.with_user(|| {
@@ -352,14 +363,16 @@ impl View {
         }
     }
 
-    fn safe(self) -> bool {
-        matches!(self.probe.state, State::Trusted | State::Partial | State::ServiceMissing | State::Absent)
-    }
-
     fn removable(self) -> bool {
-        self.safe() && (self.probe.state != State::Absent || self.registered
-            || self.probe.backups != 0 || self.data != Some(false)
-            || self.desktop != Some(Shortcut::Missing) || self.startup != Some(false))
+        matches!(
+            self.probe.state,
+            State::Trusted | State::Partial | State::ServiceMissing | State::Absent
+        ) && (self.probe.state != State::Absent
+            || self.registered
+            || self.probe.backups != 0
+            || self.data != Some(false)
+            || self.desktop != Some(Shortcut::Missing)
+            || self.startup != Some(false))
     }
 }
 
@@ -392,6 +405,17 @@ struct Report {
 }
 
 impl Report {
+    fn install_result(&mut self, result: io::Result<()>, committed: bool) -> io::Result<()> {
+        self.machine_done = result.is_ok();
+        if !self.machine_done && committed {
+            self.phase = tr(
+                "Yeni sürüm kuruldu. Son kontrol için işlemi kurtarın",
+                "New version installed. Recover the transaction to finish verification",
+            );
+        }
+        result
+    }
+
     fn fully_removed(&self) -> bool {
         let c = &self.counts;
         self.machine_done && self.data_done && self.registration_clear
@@ -426,36 +450,44 @@ fn remove_user(user: &ShellUser, panel: &Path, erase: bool, report: &mut Report)
     })
 }
 
-fn restore(user: &ShellUser, panel: &Path, report: &mut Report) -> io::Result<()> {
+fn fence_panel(panel: &Path) -> io::Result<Vec<std::fs::File>> {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    report.phase = tr("Paneli güvenle kapatma", "Closing the verified panel");
     let dir = panel.parent().unwrap();
-    let _dirs = match crate::paths::lock_tree(dir) {
-        Ok(locks) => {
-            crate::maintenance::validate_acl(dir)?;
-            match crate::maintenance::pin(panel) {
-                Ok(_file) => {
-                    crate::maintenance::validate_acl(panel)?;
-                    files::close_panel(dir, false)?;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            locks
+    let mut locks = match crate::paths::lock_tree(dir) {
+        Ok(locks) => locks,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return crate::paths::lock_tree(dir.parent().unwrap());
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => crate::paths::lock_tree(dir.parent().unwrap())?,
         Err(e) => return Err(e),
     };
-    // Fail closed if another session still maps the image. Hold it without
-    // sharing until intent persistence and local cleanup have both finished.
-    let _idle = match OpenOptions::new().write(true).share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(panel)
-    {
-        Ok(file) => Some(file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+    crate::maintenance::validate_acl(dir)?;
+    let mut pin = match crate::maintenance::pin(panel) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(locks),
         Err(e) => return Err(e),
     };
+    crate::maintenance::validate_acl(panel)?;
+    if !files::panel_known(&crate::maintenance::digest(&mut pin)?) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    files::close_panel(dir, false)?;
+    drop(pin);
+    // Exclusive write access also excludes surviving mapped instances.
+    // No executable is started and no file is written.
+    locks.push(
+        OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(panel)?,
+    );
+    Ok(locks)
+}
+
+fn restore(user: &ShellUser, panel: &Path, report: &mut Report) -> io::Result<()> {
+    report.phase = tr("Paneli güvenle kapatma", "Closing the verified panel");
+    let idle = fence_panel(panel);
     let stop = user.with_user(|| routeleap::tunnel::profiles::want_stopped_at(&user.local));
     report.stopped = stop.is_ok();
     report.phase = tr("Geçici kuralları temizleme", "Removing temporary rules");
@@ -463,17 +495,25 @@ fn restore(user: &ShellUser, panel: &Path, report: &mut Report) -> io::Result<()
     routeleap::automatic::restore_offline()?;
     report.restored = true;
     report.phase = tr("Durdurma kararını kaydetme", "Saving the Stop decision");
-    stop
+    stop?;
+    report.phase = tr(
+        "Panelin kapandığı doğrulanamadı. Değişmiş dosyalar korundu",
+        "Panel shutdown unverified. Modified files were preserved",
+    );
+    idle.map(drop)
 }
 
 fn perform(request: Request, view: Option<View>, maintenance: bool, report: &mut Report) -> io::Result<()> {
     report.phase = tr("Bakım kimliği ve işlem kilidi", "Maintenance identity and setup lock");
     let _lock = cache::exclusive(maintenance)?;
     report.phase = tr("Kurulum envanteri ve hizmet", "Installation inventory and service");
-    if let Some(before) = view {
+    if request.action == Action::Restore {
+        if view.is_none() || request.erase {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    } else if let Some(before) = view {
         if before.probe != files::probe()? { return Err(io::ErrorKind::ResourceBusy.into()); }
         let allowed = match request.action {
-            Action::Restore => before.safe(),
             Action::Remove => before.removable(),
             action => before.primary() == Some(action),
         };
@@ -494,24 +534,33 @@ fn perform(request: Request, view: Option<View>, maintenance: bool, report: &mut
     }
     let install = request.action != Action::Remove;
     report.phase = tr("Korumalı bakım aracı ve Windows kaydı", "Protected maintenance tool and Windows registration");
-    let pending = cache::Pending::prepare(install)?;
-    report.phase = tr("Uygulama dosyaları, hizmet ve Başlat kısayolu", "Application files, service and Start shortcut");
-    let result = if install { files::install() } else { files::remove(request.erase, &mut report.counts) };
-    if let Err(error) = result {
-        if pending.abort().is_err() { report.cleanup = cache::Cleanup::Retained; }
-        return Err(error);
-    }
-    if !install {
+    if install {
+        let result = files::install();
+        report.install_result(result, files::installation_committed())?;
+    } else {
+        if files::probe()?.state == State::Interrupted {
+            report.phase = tr(
+                "Önce çevrimdışı kurucuda İşlemi kurtar’ı seçin",
+                "Select Recover transaction in the offline installer first",
+            );
+            return Err(io::Error::other("Recovery required"));
+        }
+        let pending = cache::Removal::prepare()?;
+        report.phase = tr(
+            "Uygulama dosyaları, hizmet ve Başlat kısayolu",
+            "Application files, service and Start shortcut",
+        );
+        files::remove(request.erase, &mut report.counts)?;
         report.phase = tr("Hizmet ve kurulum dosyalarının son kontrolü", "Service and installation verification");
         files::verify_machine(&report.counts)?;
-    }
-    report.machine_done = true;
-    // Keep the verified maintenance entry until user cleanup also succeeds,
-    // so an interrupted removal can be resumed from Windows.
-    if !install { remove_user(user.as_ref().unwrap(), &panel, request.erase, report)?; }
-    report.phase = tr("Windows kaydı ve eski bakım aracı", "Windows registration and old maintenance tool");
-    report.cleanup = pending.commit()?;
-    if !install {
+        report.machine_done = true;
+        // An interrupted removal remains resumable from Windows.
+        remove_user(user.as_ref().unwrap(), &panel, request.erase, report)?;
+        report.phase = tr(
+            "Windows kaydı ve eski bakım aracı",
+            "Windows registration and old maintenance tool",
+        );
+        report.cleanup = pending.commit()?;
         report.phase = tr("Windows kaldırma kaydının son kontrolü", "Uninstall registration verification");
         if crate::maintenance::registration::read(&crate::maintenance::directory()?)?.is_some() {
             return Err(io::ErrorKind::ResourceBusy.into());

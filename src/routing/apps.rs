@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Stable local identities. No executable path is persisted or exported.
-use super::{DATA_ID, Route, STATE, State, canonical, check, is_direct, mutate, now, revisions};
+use super::{DATA_ID, Route, STATE, State, app_current, canonical, check, is_direct, mutate, now};
 use std::{
     fs::{self, File},
     io,
@@ -315,7 +315,7 @@ pub(crate) fn remember_app(
 ) -> io::Result<()> {
     let name = canonical(name, true)?;
     mutate(false, |s| {
-        if generation != revisions() { return Err(io::ErrorKind::Interrupted.into()); }
+        if !app_current(generation, &name, &id) { return Err(io::ErrorKind::Interrupted.into()); }
         if !s.learning
             || is_direct(s, &name, true)
             || s.apps.contains_key(&id)

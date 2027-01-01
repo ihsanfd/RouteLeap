@@ -12,6 +12,9 @@ mod probe;
 use probe::Inventory;
 #[cfg(not(routeleap_install_fixture))]
 pub(super) use scm::{close_panel, create_stage};
+#[cfg(routeleap_install_fixture)]
+pub(super) use std::fs::create_dir as create_stage;
+use super::cache;
 #[cfg(not(routeleap_install_fixture))]
 #[path = "scm.rs"]
 mod scm;
@@ -84,6 +87,10 @@ pub(super) fn probe() -> io::Result<Probe> {
     probe::read()
 }
 
+pub(super) fn panel_known(digest: &[u8; 32]) -> bool {
+    digest == FILES[0].2 || inventory::previous_panel(digest)
+}
+
 /// Count completed operations, not the size of the proposed removal plan.
 /// Backups and retained data directories count as single top-level entries.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +132,58 @@ fn verify_network(dir: &Path, counts: &mut Counts) -> io::Result<()> {
 
 use std::sync::atomic::{AtomicBool, Ordering};
 static COMPLETED_RECOVERY: AtomicBool = AtomicBool::new(false);
+static INSTALLATION_COMMITTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn installation_committed() -> bool {
+    INSTALLATION_COMMITTED.load(Ordering::Acquire)
+}
+
 static INACTIVE_REPAIR: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryIssue {
+    OfflineSetup,
+    MatchingSetup,
+    RegistrationConflict,
+    EmptyTransaction,
+    MissingMaintenance,
+}
+
+impl RecoveryIssue {
+    pub fn error(self) -> io::Error {
+        let kind = match self {
+            Self::EmptyTransaction => io::ErrorKind::AlreadyExists,
+            Self::RegistrationConflict => io::ErrorKind::InvalidData,
+            Self::OfflineSetup | Self::MatchingSetup | Self::MissingMaintenance => {
+                io::ErrorKind::NotFound
+            }
+        };
+        io::Error::new(kind, self)
+    }
+
+    pub fn from_error(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
+impl std::fmt::Display for RecoveryIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OfflineSetup => {
+                "Original RouteLeap-0.4.2-Setup.exe required for explicit recovery"
+            }
+            Self::MatchingSetup => {
+                "Recover with the exact offline installer that committed the transaction"
+            }
+            Self::RegistrationConflict => {
+                "The Windows maintenance registration conflicts with the transaction"
+            }
+            Self::EmptyTransaction => "Empty transaction directory has no ownership record",
+            Self::MissingMaintenance => "Rollback complete; offline maintenance repair required",
+        })
+    }
+}
+impl std::error::Error for RecoveryIssue {}
 
 pub(super) fn recovery_completed() -> bool {
     COMPLETED_RECOVERY.load(Ordering::Acquire)
@@ -155,7 +213,7 @@ pub(super) fn recovered_version() -> Option<&'static str> {
     *RECOVERED.lock().unwrap()
 }
 
-fn hash(bytes: &[u8]) -> io::Result<[u8; 32]> {
+pub(super) fn hash(bytes: &[u8]) -> io::Result<[u8; 32]> {
     let mut out = [0; 32];
     if unsafe {
         BCryptHash(
@@ -232,7 +290,38 @@ fn create(path: &Path, data: &[u8]) -> io::Result<()> {
     out.write_all(data)?;
     out.sync_all()
 }
-fn create_link(target: &Path, link: &Path) -> io::Result<[u8; 32]> {
+// A killed writer must not leave an unauthenticatable partial payload. Arm
+// deletion on the exclusive handle, then cancel it only after FlushFileBuffers.
+pub(super) fn write_new(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
+    let mut out = OpenOptions::new()
+        .write(true)
+        .access_mode(FILE_GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    dispose(&out)?;
+    write(&mut out)?;
+    out.sync_all()?;
+    disposition(&out, false)
+}
+
+pub(super) fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use crate::paths::wide;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let from = wide(from.as_os_str());
+    let to = wide(to.as_os_str());
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn draft_link(target: &Path, link: &Path) -> io::Result<(File, [u8; 32])> {
     use std::io::Seek;
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
     let mut f = OpenOptions::new()
@@ -242,46 +331,94 @@ fn create_link(target: &Path, link: &Path) -> io::Result<[u8; 32]> {
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(link)?;
-    let result = (|| {
-        shell::save_link(target, &mut f)?;
-        f.rewind()?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        hash(&bytes)
-    })();
-    if result.is_err() { let _ = dispose(&f); }
-    result
+    dispose(&f)?;
+    shell::save_link(target, &mut f)?;
+    f.rewind()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok((f, hash(&bytes)?))
+}
+
+fn create_link(target: &Path, link: &Path) -> io::Result<[u8; 32]> {
+    let (file, digest) = draft_link(target, link)?;
+    disposition(&file, false)?;
+    Ok(digest)
+}
+
+// Common Programs need not be on the Program Files volume. Never replace a
+// file that appeared after the probe. While the draft exists, rollback owns
+// only the draft; retire it before disarming deletion on the new shortcut.
+fn publish_link(draft: &Path, link: &Path, digest: &[u8; 32]) -> io::Result<()> {
+    let mut source = crate::maintenance::pin(draft)?;
+    let len = source.metadata()?.len();
+    if len > 65536 {
+        return Err(invalid("Invalid shortcut size"));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    source.read_to_end(&mut bytes)?;
+    if &hash(&bytes)? != digest {
+        return Err(invalid("Shortcut draft changed"));
+    }
+    drop(source);
+    write_new(link, |out| {
+        out.write_all(&bytes)?;
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(32)?;
+        delete_verified(draft, digest)?;
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(33)?;
+        Ok(())
+    })?;
+    if link_status(link, Some(digest))? != Shortcut::Owned {
+        return Err(invalid("Başlat kısayolu değişti / Start shortcut changed"));
+    }
+    Ok(())
 }
 
 fn dispose(file: &File) -> io::Result<()> {
+    disposition(file, true)
+}
+
+fn disposition(file: &File, delete: bool) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
-    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
-        (&raw const disposition).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 {
+    let disposition = FILE_DISPOSITION_INFO {
+        DeleteFile: delete.into(),
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
-// A desktop path can be renamed between a digest check and remove_file.
+// A path can be renamed between a digest check and remove_file.
 // Verify again on a non-redirectable handle and dispose of that file only.
 fn delete_verified(path: &Path, digest: &[u8; 32]) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_SHARE_READ};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
+    // Even a reader sharing DELETE can keep a disposed receipt pending
+    // until after the directory cleanup, preventing its reinstatement.
     let mut file = OpenOptions::new()
         .access_mode(FILE_GENERIC_READ | DELETE)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.len() > 65536 {
-        return Err(invalid("Kısayol değişti / Shortcut changed"));
+        return Err(invalid("Dosya değişti / File changed"));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut bytes)?;
     if &hash(&bytes)? != digest {
-        return Err(invalid("Kısayol değişti / Shortcut changed"));
+        return Err(invalid("Dosya değişti / File changed"));
     }
     dispose(&file)
 }
@@ -317,10 +454,7 @@ fn inspect(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// Caller verified the installation or created this private stage. Delete only
-// known names, with the ownership record last, so an interrupted removal can
-// re-authenticate every remaining file the next time it runs.
-fn cleanup_counted(dir: &Path, files: &mut usize) -> io::Result<()> {
+fn reserve_removal(dir: &Path) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
@@ -335,6 +469,29 @@ fn cleanup_counted(dir: &Path, files: &mut usize) -> io::Result<()> {
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(invalid("Unsafe installation directory"));
     }
+    Ok(guard)
+}
+
+fn remove_last(guard: &File, marker: &Path, receipt: &[u8]) -> io::Result<()> {
+    delete_verified(marker, &hash(receipt)?)?;
+    #[cfg(routeleap_install_fixture)]
+    if take_failure(35) {
+        create(&marker.with_file_name("late-child"), b"unrelated")?;
+    }
+    // A late failure (for example, a new unknown child) must not turn the
+    // verified remainder into an unowned directory. Never replace a new file.
+    if let Err(error) = dispose(guard) {
+        write_new(marker, |out| out.write_all(receipt))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+// Caller verified the installation or created this private stage. Delete only
+// known names, with the ownership record last, so an interrupted removal can
+// re-authenticate every remaining file the next time it runs.
+fn cleanup_counted(dir: &Path, files: &mut usize) -> io::Result<()> {
+    let guard = reserve_removal(dir)?;
     for &(name, _, _) in FILES {
         let path = dir.join(name);
         if regular(&path)? {
@@ -346,15 +503,7 @@ fn cleanup_counted(dir: &Path, files: &mut usize) -> io::Result<()> {
     }
     let marker = dir.join(MARKER);
     if !regular(&marker)? { return dispose(&guard); }
-    let receipt = fs::read(&marker)?;
-    fs::remove_file(&marker)?;
-    // A late failure (for example, a new unknown child) must not turn the
-    // verified remainder into an unowned directory. Never replace a new file.
-    if let Err(error) = dispose(&guard) {
-        create(&marker, &receipt)?;
-        return Err(error);
-    }
-    Ok(())
+    remove_last(&guard, &marker, &fs::read(&marker)?)
 }
 
 fn cleanup(dir: &Path) -> io::Result<()> {
@@ -368,7 +517,7 @@ struct Locations {
     _exclusive: File,
 }
 impl Locations {
-    fn acquire() -> io::Result<Self> {
+    fn acquire(explicit_recovery: bool) -> io::Result<Self> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
         let root = folder(&FOLDERID_ProgramFiles)?;
         let locks = lock_tree(&root)?;
@@ -379,12 +528,21 @@ impl Locations {
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(root.join("RouteLeap.setup.lock"))?;
         COMPLETED_RECOVERY.store(false, Ordering::Release);
+        INSTALLATION_COMMITTED.store(false, Ordering::Release);
         INACTIVE_REPAIR.store(false, Ordering::Release);
         #[cfg(not(routeleap_install_fixture))]
         { *RECOVERED.lock().unwrap() = None; }
         let dir = root.join("RouteLeap");
         let previous = root.join("RouteLeap.rollback");
-        let mut recovered = journal::recover(&root, &dir, &previous)?;
+        let mut recovered = match journal::recover(&root, &dir, &previous, explicit_recovery) {
+            Err(error)
+                if RecoveryIssue::from_error(&error) == Some(RecoveryIssue::MissingMaintenance) =>
+            {
+                COMPLETED_RECOVERY.store(true, Ordering::Release);
+                return Err(error);
+            }
+            result => result?,
+        };
         if !recovered && backup_exists(&previous) && Inventory::verified(&previous).is_ok() {
             if exists(&dir)? {
                 return Err(invalid("Önceki kurulum korundu; kurtarma gerekli / Previous installation preserved; recovery required"));
@@ -396,7 +554,9 @@ impl Locations {
         }
         if recovered {
             #[cfg(not(routeleap_install_fixture))]
-            record_recovered(&dir)?;
+            if exists(&dir)? {
+                record_recovered(&dir)?;
+            }
             COMPLETED_RECOVERY.store(true, Ordering::Release);
             return Err(io::Error::other("Yarım işlem kurtarıldı; istenen işlemi yeniden seçin / Recovered interrupted transaction; select the requested action again"));
         }
@@ -408,9 +568,7 @@ impl Locations {
         })
     }
 
-    // Preserve the old bytes (including any missing-file bitmap) through
-    // promotion, the user-context launch handshake and durable commit.
-    fn replace(&self, stage: &Path, old: Option<Inventory>) -> io::Result<()> {
+    fn replace(&self, old: Option<Inventory>, link: &Path, shortcut: Shortcut) -> io::Result<()> {
         #[cfg(not(routeleap_install_fixture))]
         let mut service = scm::Registration::open(&self.dir)?;
         #[cfg(not(routeleap_install_fixture))]
@@ -420,100 +578,159 @@ impl Locations {
         #[cfg(not(routeleap_install_fixture))]
         let state = service.snapshot(old.is_some_and(|m| !m.complete()))?;
         #[cfg(routeleap_install_fixture)]
-        let state = [0; 6];
+        let state = if old.is_some() && FIXTURE_SERVICE.load(Ordering::SeqCst) == 0 {
+            [1, 2, 0, 0, 0, 1]
+        } else {
+            [0; 6]
+        };
         let inactive = state[0] != 0 && state[5] == 0;
-        let journal = old.map(|original| {
-            journal::Journal::begin(self.dir.parent().unwrap(), stage, original.identity, state)
-        }).transpose()?;
-        let stage = journal.as_ref().map_or(stage, |j| j.stage.as_path());
-        let mut saved = false;
-        let mut promoted = false;
-        let result = (|| {
-            #[cfg(not(routeleap_install_fixture))]
-            let dns_before = old.map(|_| crate::local_dns::snapshot()).transpose()?;
-            #[cfg(not(routeleap_install_fixture))]
-            let resume = service.pause_install(&self.dir, state)?;
-            #[cfg(routeleap_install_fixture)]
-            if old.is_some() { fixture_failure(1)?; }
-            if let Some(journal) = &journal {
-                wait_idle(&self.dir)?;
-                fs::rename(&self.dir, &self.previous)?;
-                saved = true;
-                journal.verify_previous(&self.previous)?;
-                #[cfg(routeleap_install_fixture)]
-                fixture_failure(2)?;
-            }
-            inspect(stage)?;
-            fs::rename(stage, &self.dir)?;
-            promoted = true;
-            #[cfg(routeleap_install_fixture)]
-            if old.is_some() { fixture_failure(3)?; }
-            #[cfg(not(routeleap_install_fixture))]
-            if inactive {
-                // A file repair is not permission to undo an operator stop.
-                service.restore(true, true)?;
-            } else {
-                service.activate()?;
-                if old.is_some() {
-                    super::verify_first_launch(resume)?;
-                }
-            }
-            #[cfg(not(routeleap_install_fixture))]
-            if let Some(before) = dns_before && before != crate::local_dns::snapshot()? {
-                return Err(invalid("DNS ayarları değişti; güncelleme geri alındı / DNS settings changed; update rolled back"));
-            }
-            if let Some(journal) = &journal {
-                #[cfg(routeleap_install_fixture)]
-                {
-                    fixture_failure(4)?;
-                    fixture_failure(6)?;
-                    fixture_failure(7)?;
-                }
-                journal.commit()?;
-                #[cfg(routeleap_install_fixture)]
-                fixture_failure(5)?;
-                #[cfg(not(routeleap_install_fixture))]
-                if !inactive { super::finish_first_launch(true)?; }
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            if let Some(journal) = &journal {
-                journal.uncommit()?;
-            }
-            if promoted {
-                #[cfg(not(routeleap_install_fixture))]
-                if old.is_some() && !inactive { super::finish_first_launch(false)?; }
-                #[cfg(not(routeleap_install_fixture))]
-                service.undo_activation()?;
-                wait_idle(&self.dir)?;
-                fs::rename(&self.dir, stage)?;
-            }
-            if saved {
-                journal.as_ref().unwrap().verify_previous(&self.previous)?;
-                fs::rename(&self.previous, &self.dir)?;
-            }
-            #[cfg(not(routeleap_install_fixture))]
-            {
-                if let Some(journal) = &journal {
-                    journal.verify_previous(&self.dir)?;
-                }
-                service.restore(promoted, old.is_some())?;
-                if saved { record_recovered(&self.dir)?; }
-            }
-            if let Some(journal) = journal {
-                journal.remove()?;
-            }
-            return result;
+        let mut pending = cache::Pending::prepare()?;
+        let transaction = self.dir.with_file_name("RouteLeap.transaction");
+        journal::start(&transaction)?;
+        let draft = transaction.join("menu.tmp");
+        let new_link = shortcut == Shortcut::Missing;
+        let (file, digest) = if new_link {
+            let (file, digest) = draft_link(&self.dir.join("RouteLeap.exe"), &draft)?;
+            (Some(file), digest)
+        } else {
+            (None, old.unwrap().link)
+        };
+        let mut record = Vec::with_capacity(OWNER.len() + 32 + FILES.len() * 32);
+        record.extend_from_slice(OWNER);
+        record.extend_from_slice(&digest);
+        for &(_, _, hash) in FILES {
+            record.extend_from_slice(hash);
         }
+        let mut journal = journal::Journal::begin(
+            transaction,
+            old,
+            state,
+            hash(&record)?,
+            new_link.then_some(digest),
+            pending.images,
+        )?;
+        if let Some(file) = file {
+            disposition(&file, false)?;
+        }
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(10)?;
+        pending.stage(&journal.dir)?;
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(11)?;
+        let stage = journal.dir.join("candidate");
+        create_stage(&stage)?;
+        write_new(&stage.join(MARKER), |out| out.write_all(&record))?;
+        for &(name, data, digest) in FILES {
+            if &hash(data)? != digest {
+                return Err(invalid("Kurulum paketi bozuk"));
+            }
+            write_new(&stage.join(name), |out| {
+                #[cfg(routeleap_install_fixture)]
+                if name == "RouteLeapService.exe" {
+                    fixture_failure(8)?;
+                    fixture_failure(12)?;
+                }
+                out.write_all(data)
+            })?;
+        }
+        journal.verify_next(&stage)?;
+        if new_link {
+            publish_link(&draft, link, &digest)?;
+        }
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(13)?;
+        #[cfg(not(routeleap_install_fixture))]
+        let dns_before = old.map(|_| crate::local_dns::snapshot()).transpose()?;
+        journal.advance("prepared")?;
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(23)?;
+        #[cfg(not(routeleap_install_fixture))]
+        let resume = service.pause_install(&self.dir, state, &mut journal)?;
+        #[cfg(routeleap_install_fixture)]
+        {
+            if state[0] != 0 {
+                journal.advance("paused")?;
+            }
+            fixture_failure(1)?;
+        }
+        if let Some(old) = old {
+            wait_idle(&self.dir)?;
+            move_new(&self.dir, &self.previous)?;
+            if Inventory::verified(&self.previous)? != old {
+                return Err(invalid(
+                    "Önceki kurulum değişti / Previous installation changed",
+                ));
+            }
+            #[cfg(routeleap_install_fixture)]
+            fixture_failure(2)?;
+        }
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(14)?;
+        move_new(&stage, &self.dir)?;
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(24)?;
+        journal.advance("activating")?;
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(3)?;
+        #[cfg(not(routeleap_install_fixture))]
+        if inactive {
+            service.restore(true, true)?;
+        } else {
+            service.activate()?;
+            if old.is_some() {
+                super::verify_first_launch(resume)?;
+            }
+        }
+        #[cfg(not(routeleap_install_fixture))]
+        if let Some(before) = dns_before
+            && before != crate::local_dns::snapshot()?
+        {
+            return Err(invalid(
+                "DNS ayarları değişti; güncelleme geri alındı / DNS settings changed; update rolled back",
+            ));
+        }
+        #[cfg(routeleap_install_fixture)]
+        for phase in [4, 6, 7, 15] {
+            fixture_failure(phase)?;
+        }
+        journal.verify_next(&self.dir)?;
+        journal.advance("publishing")?;
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(16)?;
+        let changed = pending.images.old != pending.images.next;
+        pending.publish()?;
+        if changed {
+            INSTALLATION_COMMITTED.store(true, Ordering::Release);
+        }
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(17)?;
+        journal.advance("committed")?;
+        INSTALLATION_COMMITTED.store(true, Ordering::Release);
         INACTIVE_REPAIR.store(inactive, Ordering::Release);
-        if let Some(journal) = journal {
-            journal.verify_previous(&self.previous)?;
-            wait_idle(&self.previous)?;
-            cleanup(&self.previous)?;
-            journal.remove()?;
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(5)?;
+        #[cfg(not(routeleap_install_fixture))]
+        if old.is_some() && !inactive {
+            super::finish_first_launch(true)?;
         }
-        Ok(())
+        #[cfg(routeleap_install_fixture)]
+        fixture_failure(18)?;
+        #[cfg(routeleap_install_fixture)]
+        let _busy = if take_failure(20) {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            Some(
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&self.previous)?,
+            )
+        } else {
+            None
+        };
+        journal.finish(&self.dir, &self.previous, false)
     }
 }
 
@@ -521,14 +738,34 @@ impl Locations {
 static FIXTURE_FAILURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(routeleap_install_fixture)]
+pub(super) fn fixture_interrupt(phase: u8) {
+    fixture_set_failure(phase | 128);
+}
+
+#[cfg(routeleap_install_fixture)]
 pub(super) fn fixture_set_failure(phase: u8) {
     FIXTURE_FAILURE.store(phase, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(routeleap_install_fixture)]
-fn fixture_failure(phase: u8) -> io::Result<()> {
-    if FIXTURE_FAILURE.compare_exchange(phase, 0, std::sync::atomic::Ordering::SeqCst,
-        std::sync::atomic::Ordering::SeqCst).is_ok() {
+fn take_failure(phase: u8) -> bool {
+    FIXTURE_FAILURE
+        .compare_exchange(phase, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+#[cfg(routeleap_install_fixture)]
+pub(super) fn fixture_failure(phase: u8) -> io::Result<()> {
+    if take_failure(phase | 128) {
+        std::process::exit(93);
+    }
+    if (phase == 16 && matches!(FIXTURE_FAILURE.load(Ordering::SeqCst) & 127, 26 | 27))
+        || (phase == 2 && FIXTURE_FAILURE.load(Ordering::SeqCst) & 127 == 28)
+    {
+        // Force pre-decision rollback, then exit during one of its renames.
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if take_failure(phase) {
         return Err(match phase {
             6 => io::ErrorKind::TimedOut.into(),
             7 => io::ErrorKind::InvalidData.into(),
@@ -547,14 +784,14 @@ pub(super) fn fixture_journal_state(dir: &Path) -> io::Result<[u8; 38]> {
 }
 
 pub(super) fn recover_only() -> io::Result<()> {
-    let _locations = Locations::acquire()?;
+    let _locations = Locations::acquire(true)?;
     // The journal disappeared between the read-only probe and the lock.
     // Never turn a recovery request into a new install or uninstall.
     Err(io::ErrorKind::Interrupted.into())
 }
 
 pub(super) fn install() -> io::Result<()> {
-    let p = Locations::acquire()?;
+    let p = Locations::acquire(false)?;
     if exists(&p.previous)? {
         return Err(invalid("Doğrulanamayan yedek korundu / Unverified backup preserved"));
     }
@@ -566,55 +803,21 @@ pub(super) fn install() -> io::Result<()> {
     if old.is_none() && shortcut == Shortcut::Changed {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    let stage = p
-        .dir
-        .with_file_name(format!("RouteLeap.stage-{}", std::process::id()));
-    #[cfg(routeleap_install_fixture)]
-    fs::create_dir(&stage)?;
-    #[cfg(not(routeleap_install_fixture))]
-    scm::create_stage(&stage)?;
-    let mut new_link = None;
-    let result = (|| {
-        let guard = lock_dir(&stage)?;
-        for &(name, data, digest) in FILES {
-            if &hash(data)? != digest {
-                return Err(invalid("Kurulum paketi bozuk"));
-            }
-            let path = stage.join(name);
-            #[cfg(routeleap_install_fixture)]
-            if name == "RouteLeapService.exe" { fixture_failure(8)?; }
-            create(&path, data)?;
-            if &hash(&fs::read(path)?)? != digest {
-                return Err(invalid("Yazılan dosya doğrulanamadı"));
-            }
-        }
-        let digest = if shortcut != Shortcut::Missing {
-            // A foreign replacement is not ours. Keep the old digest, never
-            // adopt the replacement or overwrite it during a repair.
-            old.unwrap().link
-        } else {
-            let digest = create_link(&p.dir.join("RouteLeap.exe"), &link)?;
-            new_link = Some(digest);
-            digest
-        };
-        let mut record = Vec::with_capacity(OWNER.len() + 32 + FILES.len() * 32);
-        record.extend_from_slice(OWNER);
-        record.extend_from_slice(&digest);
-        for &(_, _, hash) in FILES {
-            record.extend_from_slice(hash);
-        }
-        create(&stage.join(MARKER), &record)?;
-        drop(guard);
-        p.replace(&stage, old)
-    })();
+    let result = p.replace(old, &link, shortcut);
     if result.is_err() {
-        if let Some(digest) = new_link
-            && matches!(link_status(&link, Some(&digest)), Ok(Shortcut::Owned))
-            && !Inventory::verified(&p.dir).is_ok_and(|m| m.link == digest)
-        {
-            let _ = delete_verified(&link, &digest);
+        // Never turn a cleanup error into a rollback. Even an ambiguous
+        // publication failure is resolved from the receipt and journal.
+        #[cfg(not(routeleap_install_fixture))]
+        super::finish_first_launch(false)?;
+        if !installation_committed() {
+            let root = p.dir.parent().unwrap();
+            if journal::recover(root, &p.dir, &p.previous, false)? {
+                #[cfg(not(routeleap_install_fixture))]
+                if exists(&p.dir)? {
+                    record_recovered(&p.dir)?;
+                }
+            }
         }
-        let _ = cleanup(&stage);
     }
     result
 }
@@ -638,7 +841,7 @@ fn remove_menu(digest: Option<&[u8; 32]>, counts: &mut Counts) -> io::Result<()>
 }
 
 pub(super) fn remove(erase_backups: bool, counts: &mut Counts) -> io::Result<()> {
-    let p = Locations::acquire()?;
+    let p = Locations::acquire(false)?;
     let installed = exists(&p.dir)?.then(|| Inventory::verified(&p.dir)).transpose()?;
     #[cfg(not(routeleap_install_fixture))]
     let mut service = scm::Registration::open(&p.dir)?;
@@ -748,7 +951,7 @@ fn store_file(name: &str, erase: bool) -> bool {
     }
     // The historical before/enrolled snapshots have no ownership receipt.
     // Even explicit erasure applies to the active store, not those backups.
-    if erase && name == "profiles.lock" {
+    if erase && matches!(name, "profiles.lock" | "panel.lock") {
         return true;
     }
     let file = if let Some(stem) = name.strip_suffix(".tmp") {
@@ -767,7 +970,7 @@ fn store_file(name: &str, erase: bool) -> bool {
     } else {
         name
     };
-    matches!(file, "intent.dat" | "events.dat")
+    matches!(file, "intent.dat" | "intent.stop" | "events.dat")
         || erase && matches!(file, "profiles.dat" | "filters.dat" | "direct.dat" | "hints.dat"
             | "rules.dat" | "rules-v2.dat" | "panel.bin" | "updates.json")
 }
@@ -783,6 +986,7 @@ pub(super) fn remove_user_data(erase: bool, base: &Path, counts: &mut Counts) ->
     let mut result = Ok(());
     let mut retained = false;
     let mut deleted = false;
+    let mut stop_marker = None;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let filename = entry.file_name();
@@ -793,6 +997,12 @@ pub(super) fn remove_user_data(erase: bool, base: &Path, counts: &mut Counts) ->
             counts.foreign += 1;
             counts.retained_data += 1;
             retained = true;
+            continue;
+        }
+        // A failed stop may have left an older Connect record intact. Never
+        // uncover it on a partial removal, regardless of enumeration order.
+        if name == "intent.stop" {
+            stop_marker = Some(entry.path());
             continue;
         }
         let (removed, kept) = if name == "profiles.dat" {
@@ -813,6 +1023,17 @@ pub(super) fn remove_user_data(erase: bool, base: &Path, counts: &mut Counts) ->
         }
         retained = true;
         *kept += 1;
+    }
+    if let Some(path) = stop_marker {
+        if exists(&dir.join("intent.dat"))? {
+            counts.retained_data += 1;
+            return result.and(Err(io::ErrorKind::ResourceBusy.into()));
+        }
+        if regular(&path)? {
+            fs::remove_file(path)?;
+            counts.data += 1;
+            deleted = true;
+        }
     }
     drop(guard);
     if deleted && !retained { fs::remove_dir(dir)?; }

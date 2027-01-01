@@ -132,53 +132,80 @@ enum UdpBinding {
     Owned(u32),
 }
 
-fn udp(tuple: Tuple) -> Option<UdpBinding> {
-    // Require a single binding at this port across both families, including
-    // wildcards and mapped addresses. This deliberately rejects safe cases
-    // rather than guessing whether a v6 socket is dual stack or shared.
-    let mut found = None;
-    let mut matches = false;
-    let mut bindings = 0usize;
-    table(true, AF_INET, |data, bytes| {
-        for row in mib!(MIB_UDPROW_OWNER_PID, data, bytes) {
-            if port(row.dwLocalPort) == tuple.local.port() {
-                bindings += 1;
-                unique(&mut found, row.dwOwningPid)?;
-                let addr = std::net::Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
-                matches = match tuple.local.ip() {
-                    IpAddr::V4(ip) => addr.is_unspecified() || addr == ip,
-                    IpAddr::V6(ip) => ip
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| addr.is_unspecified() || addr == v4),
-                };
+fn udp_source(local: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(addr) = local
+        && let Some(ip) = addr.ip().to_ipv4_mapped()
+    {
+        return (ip, addr.port()).into();
+    }
+    local
+}
+
+// Only sockets capable of using this source compete for a port. An
+// inconclusive snapshot must not be mistaken for a vacant socket either.
+fn udp_row(
+    local: SocketAddr,
+    addr: IpAddr,
+    scope: u32,
+    pid: u32,
+    found: &mut Option<u32>,
+) -> Option<()> {
+    let candidate = match (local, addr) {
+        (SocketAddr::V4(local), IpAddr::V4(ip)) => ip.is_unspecified() || ip == *local.ip(),
+        (SocketAddr::V4(local), IpAddr::V6(ip)) => {
+            // IP Helper does not expose IPV6_V6ONLY. A wildcard could also
+            // own this IPv4 datagram, even when a native IPv4 row exists.
+            if ip.is_unspecified() {
+                return None;
+            }
+            match ip.to_ipv4_mapped() {
+                Some(mapped) if mapped.is_unspecified() => return None,
+                Some(mapped) => mapped == *local.ip(),
+                None => false,
             }
         }
-        Some(())
-    })?;
+        (SocketAddr::V6(_), IpAddr::V4(_)) => false,
+        (SocketAddr::V6(local), IpAddr::V6(ip)) => {
+            (ip.is_unspecified() || ip == *local.ip()) && (scope == 0 || scope == local.scope_id())
+        }
+    };
+    if candidate {
+        unique(found, pid)?;
+    }
+    Some(())
+}
+
+fn udp(tuple: Tuple) -> Option<UdpBinding> {
+    let local = udp_source(tuple.local);
+    let mut found = None;
+    // Native IPv6 cannot originate on an AF_INET socket.
+    if local.is_ipv4() {
+        table(true, AF_INET, |data, bytes| {
+            for row in mib!(MIB_UDPROW_OWNER_PID, data, bytes) {
+                if port(row.dwLocalPort) == local.port() {
+                    let addr = std::net::Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                    udp_row(local, addr.into(), 0, row.dwOwningPid, &mut found)?;
+                }
+            }
+            Some(())
+        })?;
+    }
     table(true, AF_INET6, |data, bytes| {
         for row in mib!(MIB_UDP6ROW_OWNER_PID, data, bytes) {
-            if port(row.dwLocalPort) == tuple.local.port() {
-                bindings += 1;
-                unique(&mut found, row.dwOwningPid)?;
+            if port(row.dwLocalPort) == local.port() {
                 let addr = Ipv6Addr::from(row.ucLocalAddr);
-                matches = match tuple.local {
-                    // A v6 wildcard may be IPV6_V6ONLY; the table does not
-                    // reveal that socket option, so it cannot prove ownership.
-                    SocketAddr::V4(local) => addr.to_ipv4_mapped() == Some(*local.ip()),
-                    SocketAddr::V6(local) => {
-                        (addr.is_unspecified() || addr == *local.ip())
-                            && (row.dwLocalScopeId == 0 || row.dwLocalScopeId == local.scope_id())
-                    }
-                };
+                udp_row(
+                    local,
+                    addr.into(),
+                    row.dwLocalScopeId,
+                    row.dwOwningPid,
+                    &mut found,
+                )?;
             }
         }
         Some(())
     })?;
-    match bindings {
-        0 => Some(UdpBinding::Vacant),
-        1 if matches => found.map(UdpBinding::Owned),
-        _ => None,
-    }
+    Some(found.map_or(UdpBinding::Vacant, UdpBinding::Owned))
 }
 
 // Only used after an inconclusive identity check. A failed or ambiguous
@@ -210,13 +237,6 @@ static ROUTING: std::sync::OnceLock<super::bridge::Routing> = std::sync::OnceLoc
 #[cfg(feature = "dev-live")]
 pub(super) fn set_routing(rules: super::bridge::Routing) -> std::io::Result<()> {
     ROUTING.set(rules).map_err(|_| std::io::ErrorKind::AlreadyExists.into())
-}
-
-#[cfg(feature = "dev-live")]
-pub(super) fn exceptions_enabled() -> bool {
-    ROUTING.get().is_some_and(|r| !r.direct.is_empty())
-        || EXCEPTIONS.with_borrow(|exceptions| !exceptions.is_empty())
-        || EXACT_EXCEPTIONS.with_borrow(|exceptions| !exceptions.is_empty())
 }
 
 fn token(process: HANDLE) -> Option<OwnedHandle> {
@@ -392,19 +412,30 @@ thread_local! {
     static EXCEPTIONS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
     static EXACT_EXCEPTIONS: RefCell<std::collections::HashSet<[u8; 32]>> = RefCell::new(std::collections::HashSet::new());
     static MANUAL: RefCell<std::collections::HashSet<[u8; 32]>> = RefCell::new(std::collections::HashSet::new());
+    static LEARNED: RefCell<std::collections::HashSet<[u8; 32]>> = RefCell::new(std::collections::HashSet::new());
 }
 
 #[cfg(feature = "dev-live")]
-pub(in crate::automatic) fn clear_manual() {
+pub(in crate::automatic) fn clear_app_rules() {
     MANUAL.with_borrow_mut(|apps| apps.clear());
+    LEARNED.with_borrow_mut(|apps| apps.clear());
 }
 
 #[cfg(feature = "dev-live")]
-pub(in crate::automatic) fn manual_app(hash: [u8; 32], enabled: bool) -> Vec<u64> {
-    MANUAL.with_borrow_mut(|apps| {
-        if enabled { apps.insert(hash); } else { apps.remove(&hash); }
-    });
-    if enabled { return Vec::new(); }
+pub(in crate::automatic) fn set_app_rule(
+    hash: [u8; 32],
+    rule: Option<crate::routing::AppRule>,
+) -> Vec<u64> {
+    use crate::routing::AppRule;
+    for (rules, kind) in [(&MANUAL, AppRule::Manual), (&LEARNED, AppRule::Learned)] {
+        rules.with_borrow_mut(|apps| {
+            if rule == Some(kind) {
+                apps.insert(hash);
+            } else {
+                apps.remove(&hash);
+            }
+        });
+    }
     MEMBERS.with_borrow(|members| members.iter()
         .filter(|m| m.digest == Some(hash)).map(|m| m.id).collect())
 }
@@ -504,16 +535,45 @@ pub(in crate::automatic) fn app_identity(app: u64) -> Option<(String, [u8; 32], 
 }
 
 #[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn evidence_member(app: u64) -> bool {
+    MEMBERS.with_borrow(|members| {
+        members
+            .iter()
+            .any(|m| m.id == app && m.digest.is_some() && m.alive())
+    })
+}
+
+#[cfg(feature = "dev-live")]
 pub(in crate::automatic) fn has_manual_apps() -> bool {
     MANUAL.with_borrow(|apps| !apps.is_empty())
 }
 
 #[cfg(feature = "dev-live")]
+pub(in crate::automatic) fn app_rule(app: u64) -> Option<crate::routing::AppRule> {
+    use crate::routing::AppRule;
+    if app == 0 || (!has_manual_apps() && LEARNED.with_borrow(|apps| apps.is_empty())) {
+        return None;
+    }
+    MEMBERS.with_borrow(|members| {
+        members.iter().find_map(|member| {
+            if member.id != app || !member.alive() {
+                return None;
+            }
+            let hash = member.digest?;
+            if MANUAL.with_borrow(|apps| apps.contains(&hash)) {
+                Some(AppRule::Manual)
+            } else {
+                LEARNED
+                    .with_borrow(|apps| apps.contains(&hash))
+                    .then_some(AppRule::Learned)
+            }
+        })
+    })
+}
+
+#[cfg(feature = "dev-live")]
 pub(in crate::automatic) fn manual_selected(app: u64) -> bool {
-    MEMBERS.with_borrow(|members| members.iter().any(|m| {
-        m.id == app && m.alive() && m.digest.is_some_and(|hash|
-            MANUAL.with_borrow(|apps| apps.contains(&hash)))
-    }))
+    app_rule(app) == Some(crate::routing::AppRule::Manual)
 }
 
 #[cfg(feature = "dev-live")]

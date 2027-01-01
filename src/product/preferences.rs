@@ -21,18 +21,19 @@ unsafe fn theme_label(hwnd: HWND, dark: bool) {
     unsafe { text(GetDlgItem(hwnd, THEME as _), label); }
 }
 
-pub(super) fn persist(app: &App, discord_startup: bool) -> io::Result<()> {
+pub(super) fn persist(app: &App, discord_startup: Option<bool>) -> io::Result<()> {
     profiles::PanelPreferences {
         english: EN.get(),
         dark: app.dark.get(),
         tray_explained: app.tray_explained.get(),
         hotkey_warned: app.hotkey_warned.get(),
-        discord_startup,
-    }.save()
+        ..Default::default()
+    }
+    .save(discord_startup)
 }
 
 pub(super) unsafe fn save(hwnd: HWND, app: &App) {
-    if persist(app, app.discord.enabled.get()).is_err() {
+    if persist(app, None).is_err() {
         unsafe { message(hwnd, tr(
             "Görünüm tercihleri kaydedilemedi. Değişiklik yalnızca bu oturum için geçerli.",
             "Could not save display preferences. The change applies only to this session.",

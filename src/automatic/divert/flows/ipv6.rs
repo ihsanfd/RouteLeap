@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Bounded IPv6 flow authorization. Extension headers are not diverted.
+//! Bounded IPv6 flow authorization. Inspect extensions for ownership only.
 use super::*;
 use std::net::Ipv6Addr;
 
@@ -66,24 +66,15 @@ fn parse(bytes: &[u8]) -> Option<Packet> {
 
 // Locate ports only when the entire bounded extension chain and the first
 // fragment are present. Non-first fragments deliberately have no tuple.
-fn extension_tuple(bytes: &[u8]) -> Option<Tuple> {
+fn transport(bytes: &[u8]) -> Option<(u8, usize)> {
     if bytes.len() < 40 || bytes[0] >> 4 != 6 {
         return None;
     }
-    let local = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).ok()?);
-    let remote = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).ok()?);
     let mut next = bytes[6];
     let mut offset = 40usize;
     for _ in 0..8 {
         match next {
-            6 | 17 => {
-                let t = bytes.get(offset..offset.checked_add(4)?)?;
-                return Some(Tuple {
-                    local: (local, u16::from_be_bytes([t[0], t[1]])).into(),
-                    remote: (remote, u16::from_be_bytes([t[2], t[3]])).into(),
-                    protocol: next,
-                });
-            }
+            6 | 17 | 58 => return Some((next, offset)),
             0 | 43 | 60 => {
                 let h = bytes.get(offset..offset.checked_add(2)?)?;
                 next = h[0];
@@ -112,6 +103,21 @@ fn extension_tuple(bytes: &[u8]) -> Option<Tuple> {
         }
     }
     None
+}
+
+pub(super) fn extension_tuple(bytes: &[u8]) -> Option<Tuple> {
+    let (protocol, offset) = transport(bytes)?;
+    if protocol == 58 {
+        return None;
+    }
+    let local = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).ok()?);
+    let remote = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).ok()?);
+    let t = bytes.get(offset..offset + 4)?;
+    Some(Tuple {
+        local: (local, u16::from_be_bytes([t[0], t[1]])).into(),
+        remote: (remote, u16::from_be_bytes([t[2], t[3]])).into(),
+        protocol,
+    })
 }
 
 fn clamp(bytes: &mut [u8], p: Packet, mtu: u16) -> bool {
@@ -179,13 +185,16 @@ pub(super) struct Flows6 {
     flows: Vec<Flow6>,
     reverse: HashMap<Key, usize>,
     next_expiry: u64,
-    direct: HashMap<Ipv6Addr, Vec<(u64, u64)>>,
-    overflow: u64,
+    pub(super) direct: DirectAnswers,
     pinned: DirectPins,
     probes: [Option<(Ipv6Addr, u16, u64)>; 4],
     probe_bits: u32,
 }
 impl Flows6 {
+    pub(super) fn len(&self) -> usize {
+        self.flows.len()
+    }
+
     fn index(&mut self, i: usize) {
         let f = &self.flows[i];
         self.reverse.insert(f.key(), i);
@@ -228,34 +237,6 @@ impl Flows6 {
             next = next.min(f.seen.saturating_add(f.idle()));
         }
         self.next_expiry = next;
-    }
-    fn ambiguous(&self, ip: Ipv6Addr, now: u64) -> bool {
-        now < self.overflow
-            || self
-                .direct
-                .get(&ip)
-                .is_some_and(|v| v.iter().any(|x| x.0 > now))
-    }
-    pub(super) fn direct(&mut self, ip: Ipv6Addr, ttl: u32, tag: u64, now: u64) {
-        let until = now.saturating_add(u64::from(ttl.min(86_400)) * 1000);
-        if self.direct.len() >= ALLOW_CAPACITY && !self.direct.contains_key(&ip) {
-            self.direct.retain(|_, v| v.iter().any(|x| x.0 > now));
-            if self.direct.len() >= ALLOW_CAPACITY {
-                self.overflow = self.overflow.max(until);
-                return;
-            }
-        }
-        let leases = self.direct.entry(ip).or_default();
-        leases.retain(|x| x.0 > now);
-        if let Some(lease) = leases.iter_mut().find(|x| x.1 == tag) {
-            lease.0 = lease.0.max(until);
-        } else if leases.len() < 16 {
-            leases.push((until, tag));
-        } else {
-            let max = leases.iter().fold(until, |m, x| m.max(x.0));
-            leases.clear();
-            leases.push((max, 0));
-        }
     }
     pub(super) fn probe(&mut self, index: u8, endpoint: Option<(Ipv6Addr, u16)>, now: u64) {
         let Some(place) = self.probes.get_mut(usize::from(index)) else {
@@ -320,8 +301,7 @@ impl Flows6 {
             self.next_expiry = u64::MAX;
             self.probes.fill(None);
             self.probe_bits = 0;
-            self.direct.clear();
-            self.overflow = 0;
+            self.direct = DirectAnswers::default();
         }
     }
     pub(super) fn forget_apps(&mut self, ids: &[u64], excluded: &mut impl FnMut(Owner) -> bool) {
@@ -332,9 +312,9 @@ impl Flows6 {
             }
         }
     }
-    pub(super) fn forget_hash(&mut self, hash: [u8; 32]) {
+    pub(super) fn forget_hash(&mut self, affected: &mut impl FnMut(Owner) -> Option<bool>) {
         for i in (0..self.flows.len()).rev() {
-            if owner::observation_identity(self.flows[i].owner, hash) == Some(true) {
+            if affected(self.flows[i].owner) == Some(true) {
                 self.remove(i);
             }
         }
@@ -342,24 +322,49 @@ impl Flows6 {
     pub(super) fn outbound(
         &mut self,
         parent: &mut Flows,
-        now: u64,
+        frame: Frame<'_>,
         trial: Trial,
-        iface: (u32, u32),
-        bytes: &[u8],
-        out: &mut [u8],
+        out: &mut [u8; crate::automatic::bridge::MAX_MTU],
         synthetic: bool,
-        identify: impl Fn(Tuple) -> Option<Owner>,
-        application: impl Fn(Owner) -> Option<u64>,
+        policy: &Policy<impl Fn(Tuple) -> Option<Owner>, impl Fn(Owner) -> Option<u64>>,
     ) -> Decision {
+        let Frame {
+            now,
+            iface,
+            packet: bytes,
+        } = frame;
+        let identify = &policy.identify;
+        let application = &policy.application;
         let Some(p) = parse(bytes) else {
             if synthetic { return Decision::Drop; }
             if bytes.len() >= 40 && bytes[0] >> 4 == 6 {
                 let src = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).unwrap());
                 let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).unwrap());
-                let tuple = extension_tuple(bytes);
-                if tuple.is_some_and(|t| self.pinned.entries.get(&t).is_some_and(|end| *end > now)) {
+                if !parent.spec.selective || !crate::client_hello::public(dst.into()) {
                     return Decision::Pass;
                 }
+                let tuple = extension_tuple(bytes);
+                if tuple.is_none() && matches!(transport(bytes), Some((58, _))) {
+                    return Decision::Pass;
+                }
+                if let Some(t) = tuple
+                    && policy.required(&Admission::new(t)).is_some()
+                {
+                    if parent.spec.tunnel6.is_none() {
+                        parent.delivery.ipv6_unsupported =
+                            parent.delivery.ipv6_unsupported.saturating_add(1);
+                    }
+                    return Decision::Drop;
+                }
+                if tuple.is_some_and(|t| {
+                    self.pinned
+                        .entries
+                        .get(&t)
+                        .is_some_and(|pin| pin.until > now)
+                }) {
+                    return Decision::Pass;
+                }
+                self.expire(now);
                 if self.flows.iter().any(|f| {
                     f.local == src
                         && f.remote == dst
@@ -372,24 +377,10 @@ impl Flows6 {
                 }) {
                     return Decision::Drop;
                 }
-                if let Some(t) = tuple
-                    && parent.spec.selective
-                    && owner::has_manual_apps()
-                    && crate::client_hello::public(dst.into())
-                    && !(t.protocol == 17 && t.local.port() == parent.spec.outer)
-                    && owner::identify(t)
-                        .and_then(owner::application)
-                        .is_some_and(owner::manual_selected)
-                {
-                    return Decision::Drop;
-                }
             }
             return Decision::Pass;
         };
-        if !parent.spec.selective
-            || (!synthetic && !crate::client_hello::public(p.dst.into()))
-            || (p.protocol == 17 && p.sport == parent.spec.outer)
-        {
+        if !parent.spec.selective || (!synthetic && !crate::client_hello::public(p.dst.into())) {
             return Decision::Pass;
         }
         let tuple = Tuple {
@@ -397,26 +388,59 @@ impl Flows6 {
             remote: (p.dst, p.dport).into(),
             protocol: p.protocol,
         };
+        let mut admission = Admission::new(tuple);
         let Some(tunnel) = parent.spec.tunnel6 else {
-            // There is no v6 peer. Never silently fall through to a direct v6
-            // connection for a positively identified, manually required app.
-            return unsupported_path(owner::has_manual_apps(), || {
-                owner::identify(tuple)
-                    .and_then(owner::application)
-                    .is_some_and(owner::manual_selected)
+            // A missing v6 peer is not permission to fall back. Only a verified
+            // exception or its existing socket can use the physical v6 route.
+            let result = unsupported_path(policy.has_manual, || {
+                admission.required = policy.required(&admission);
+                admission.required.is_some()
             });
+            if matches!(result, Decision::Pass) {
+                return result;
+            }
+            if !synthetic && parent.spec.automatic {
+                if self
+                    .pinned
+                    .refresh(&mut admission, now, &bytes[40..], &parent.scope, policy)
+                {
+                    return Decision::Pass;
+                }
+                if self.direct.mode(p.dst.into(), now) == Some(DirectMode::Exception)
+                    && let Some(opener) = exception_opener(&parent.scope, tuple, &bytes[40..], now)
+                    && let Some(who) = admission.owner(identify)
+                {
+                    admission.exception = Some((who, opener));
+                    return self.pinned.pass(&admission, now);
+                }
+            }
+            parent.delivery.ipv6_unsupported = parent.delivery.ipv6_unsupported.saturating_add(1);
+            return result;
         };
         let opening = p.protocol == 6 && p.flags & 0x17 == 2;
-        let control = if parent.spec.automatic && !synthetic && opening && p.dport == 443 {
-            controller_probe(&self.probes, p.dst, tuple, now, trial, &identify)
-        } else { None };
-        if !synthetic && control.is_none() && self.pinned.refresh(tuple, now) {
+        if parent.spec.automatic && !synthetic && opening && p.dport == 443 {
+            admission.probe =
+                controller_probe(&self.probes, p.dst, &admission, now, trial, identify);
+        }
+        if !synthetic
+            && admission.probe.is_none()
+            && self
+                .pinned
+                .refresh(&mut admission, now, &bytes[40..], &parent.scope, policy)
+        {
             return Decision::Pass;
         }
         self.expire(now);
         let key = (p.protocol, p.dst, p.dport, p.sport);
-        let index = self.reverse.get(&key).copied().filter(|&i| self.flows[i].key() == key);
-        if index.is_some_and(|i| self.flows[i].local != p.src || self.flows[i].iface != iface) {
+        // A different local address may belong to an unrelated direct socket.
+        // Only a second tunnel admission would make its wire return ambiguous.
+        let indexed = self.reverse.get(&key).copied();
+        let index = indexed.filter(|&i| {
+            let f = &self.flows[i];
+            f.key() == key && f.local == p.src
+        });
+        let collision = indexed.is_some() && index.is_none();
+        if index.is_some_and(|i| self.flows[i].iface != iface) {
             return Decision::Drop;
         }
         let seq = if opening {
@@ -434,19 +458,25 @@ impl Flows6 {
             let Some(ids) = parent.scope.initial(&bytes[48..]) else { return Decision::Drop };
             Some(ids)
         } else { opening.then_some(Opener::Syn(seq)) };
-        // A non-Initial QUIC datagram may belong to a connection established
-        // directly before this worker observed it.
+        // A learned rule must never move a connection already in progress.
+        // A required owner is not allowed to fall back under table pressure.
         if index.is_none()
-            && p.protocol == 17
-            && p.dport == 443
-            && !initial
+            && !synthetic
+            && admission.probe.is_none()
+            && (now < self.pinned.overflow
+                || (p.protocol == 17 && p.dport == 443 && !initial)
+                || (p.protocol == 6 && !opening))
         {
-            if synthetic { return Decision::Drop; }
-            self.pinned.insert(tuple, now);
-            return Decision::Pass;
+            admission.required = admission.required.or_else(|| policy.required(&admission));
+            if admission.required.is_none() {
+                return self.pinned.pass(&admission, now);
+            }
+            if p.protocol == 6 && !opening {
+                return Decision::Drop;
+            }
         }
         if p.protocol != 6 || opening {
-            let who = control.map(|(_, owner)| owner).or_else(|| identify(tuple));
+            let who = admission.owner(identify);
             if synthetic && let Some(opener) = opener && let Some(i) = index && let Some(id) = who
                 && (id != self.flows[i].owner
                     || !self.flows[i].translation.as_ref().is_some_and(|t| t.matches(opener))
@@ -472,16 +502,21 @@ impl Flows6 {
                     self.remove(i);
                     return Decision::Drop;
                 }
-            } else if synthetic || control.is_some() || (who.is_some() && now >= self.pinned.overflow) {
+            } else if synthetic || who.is_some() {
                 let controller = who.is_some_and(|o| (o.0, o.1) == (trial.pid, trial.controller_start));
                 if synthetic {
-                    let Some(opener) = opener else { return Decision::Drop };
-                    if p.dport != 443 || self.flows.len() >= CAPACITY || bytes.len() > usize::from(parent.spec.mtu) {
+                    let Some(opener) = opener else {
+                        return Decision::Drop;
+                    };
+                    if bytes.len() > usize::from(parent.spec.mtu) {
+                        return parent.oversize(p.protocol);
+                    }
+                    if p.dport != 443 || self.flows.len() >= CAPACITY || collision {
                         return Decision::Drop;
                     }
                     let identity = who.filter(|_| !controller)
                         .and_then(|o| application(o).map(|id| { app = id; o }));
-                    match parent.scope.admit(now, iface, tuple, bytes, opener, identity,
+                    match parent.scope.admit(frame, tuple, opener, identity,
                         |ip| if let IpAddr::V6(ip) = ip { Some(ip) } else { None },
                         |ip, port| self.reverse.contains_key(&(p.protocol, ip, p.dport, port))) {
                         Ok((id, path)) => { slot = Some(id); translation = Some(path); }
@@ -489,29 +524,42 @@ impl Flows6 {
                     }
                 }
                 let Some(who) = who else { return Decision::Drop };
-                if let Some((index, _)) = control {
-                    probe = Some(index);
-                } else if parent.spec.automatic
-                    && !synthetic && !controller
-                    && !self.ambiguous(p.dst, now)
-                    && let Some(id) = application(who)
-                {
-                    app = id;
-                    let manual = owner::manual_selected(app);
-                    let wide = manual
-                        || (p.dport != 443
-                            && parent
-                                .app_slots(app)
-                                .is_some_and(|bits| bits.count_ones() >= 2));
-                    if slot.is_none() && !wide {
-                        app = 0;
+                if admission.probe.is_some() {
+                    probe = admission.probe;
+                } else if parent.spec.automatic && !synthetic && !controller {
+                    if let Some(mode) = self.direct.mode(p.dst.into(), now) {
+                        if admission.required.is_some() || policy.required(&admission).is_some() {
+                            if mode != DirectMode::Exception {
+                                return Decision::Drop;
+                            }
+                            let Some(opener) =
+                                exception_opener(&parent.scope, tuple, &bytes[40..], now)
+                            else {
+                                return Decision::Drop;
+                            };
+                            admission.exception = Some((who, opener));
+                        }
+                    } else if let Some(id) = admission.required.or_else(|| application(who))
+                        && (admission.required.is_some()
+                            || policy.saved(id).is_some()
+                            || (p.dport != 443
+                                && parent
+                                    .app_slots(id)
+                                    .is_some_and(|bits| bits.count_ones() >= 2)))
+                    {
+                        app = id;
                     }
                 }
                 if probe.is_some() || app != 0 || slot.is_some() {
-                    if self.flows.len() >= CAPACITY || self.reverse.contains_key(&key) {
+                    if self.flows.len() >= CAPACITY || collision {
                         return Decision::Drop;
                     }
-                    if probe.is_some() { self.pinned.entries.remove(&tuple); }
+                    if bytes.len() > usize::from(parent.spec.mtu) {
+                        return parent.oversize(p.protocol);
+                    }
+                    if probe.is_some() || admission.required.is_some() {
+                        self.pinned.entries.remove(&tuple);
+                    }
                     self.insert(Flow6 {
                         local: p.src,
                         remote: p.dst,
@@ -528,17 +576,17 @@ impl Flows6 {
                         probe,
                         translation,
                     });
+                    parent.admitted(self.flows.len(), app != 0 && slot.is_none(), p.protocol);
                     accepted = Some(self.flows.len() - 1);
                 }
             }
         }
         let Some(i) = accepted else {
             if synthetic { return Decision::Drop; }
-            self.pinned.insert(tuple, now);
-            return Decision::Pass;
+            return self.pinned.pass(&admission, now);
         };
-        if bytes.len() > usize::from(parent.spec.mtu) || bytes.len() > out.len() {
-            return Decision::Drop;
+        if bytes.len() > usize::from(parent.spec.mtu) {
+            return parent.oversize(p.protocol);
         }
         let f = &mut self.flows[i];
         f.seen = now;
@@ -553,7 +601,12 @@ impl Flows6 {
                 t.reuse(&mut parent.scope);
             }
         }
-        clamp(&mut out[..bytes.len()], p, parent.spec.mtu);
+        if clamp(&mut out[..bytes.len()], p, parent.spec.mtu) {
+            parent.stats[5] = parent.stats[5].saturating_add(1);
+        }
+        if p.protocol == 17 && f.app != 0 && f.slot.is_none() {
+            parent.app_datagrams[0] = parent.app_datagrams[0].saturating_add(1);
+        }
         Decision::Forward(bytes.len())
     }
     pub(super) fn inbound(
@@ -576,7 +629,10 @@ impl Flows6 {
             return None;
         };
         let f = &mut self.flows[index];
-        if f.wire() != key { return None; }
+        if f.wire() != key {
+            parent.delivery.no_match(p.protocol);
+            return None;
+        }
         if p.protocol == 17 {
             let tuple = Tuple {
                 local: (f.local, f.sport).into(),
@@ -613,7 +669,12 @@ impl Flows6 {
                 t.response(&mut parent.scope, p.flags & 4 != 0, &bytes[40..]);
             }
         }
-        clamp(bytes, p, parent.spec.mtu);
+        if clamp(bytes, p, parent.spec.mtu) {
+            parent.stats[6] = parent.stats[6].saturating_add(1);
+        }
+        if p.protocol == 17 && f.app != 0 && f.slot.is_none() {
+            parent.app_datagrams[1] = parent.app_datagrams[1].saturating_add(1);
+        }
         Some(f.iface)
     }
 }

@@ -18,7 +18,19 @@ pub use live::{Desktop, cleanup_ready, desktop_ready, reconcile, run_desktop};
 /// The controller chooses the next generation only after the previous one has drained.
 #[cfg(all(windows, feature = "dev-live"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DesktopIssue { Port, Network, Cleanup, Access, Uncertain, RollbackUnconfirmed, HttpsAccess }
+pub enum DesktopIssue {
+    Port,
+    Network,
+    Cleanup,
+    Access,
+    Uncertain,
+    RollbackUnconfirmed,
+    HttpsAccess,
+    DnsReadiness,
+    DnsActivation,
+    PhysicalDns,
+    Ipv4Required,
+}
 
 #[cfg(all(windows, feature = "dev-live"))]
 impl std::fmt::Display for DesktopIssue {
@@ -29,6 +41,21 @@ impl std::fmt::Display for DesktopIssue {
 #[cfg(all(windows, feature = "dev-live"))]
 impl std::error::Error for DesktopIssue {}
 
+// Preserve the first operation error. Cleanup is a separate admission gate;
+// it must neither erase the cause nor be mistaken for a successful rollback.
+#[cfg(all(windows, feature = "dev-live"))]
+#[derive(Debug)]
+pub struct IncompleteCleanup(pub io::Error);
+
+#[cfg(all(windows, feature = "dev-live"))]
+impl std::fmt::Display for IncompleteCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session cleanup unconfirmed")
+    }
+}
+#[cfg(all(windows, feature = "dev-live"))]
+impl std::error::Error for IncompleteCleanup {}
+
 /// Readiness of the current Discord-relevant routing policy, not reachability.
 #[cfg(all(windows, feature = "dev-live"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,6 +63,7 @@ pub enum DiscordPolicy {
     #[default]
     Pending,
     Applied,
+    TargetUntil(std::time::Instant),
     Exception,
     Unavailable,
 }
@@ -47,8 +75,9 @@ pub enum DiscordPolicy {
 pub struct SessionStats {
     pub health: crate::routing::Connectivity,
     pub dns_ready: bool,
+    dns_generation: u64,
     pub discord_policy: DiscordPolicy,
-    policy_revision: (u64, u64),
+    policy_revision: (u64, u64, u64),
     pub rules: usize,
     pub tx: u64,
     pub rx: u64,
@@ -65,15 +94,37 @@ pub struct SessionStats {
 
 #[cfg(all(windows, feature = "dev-live"))]
 impl SessionStats {
-    /// Reject a heartbeat captured before the current routing preferences or reset.
+    /// A copied heartbeat cannot outlive the guardian's effective policy.
+    pub fn dns_current(&self) -> bool {
+        self.dns_ready && live::dns_current(self.dns_generation)
+    }
+
+    /// Reject a heartbeat captured before a preference, network or alias change.
     pub fn discord_policy_current(self) -> DiscordPolicy {
-        if self.policy_revision == crate::routing::revisions() {
-            self.discord_policy
-        } else {
-            DiscordPolicy::Pending
+        self.dispatch_policy(
+            crate::routing::discord_revisions(),
+            self.dns_current(),
+            std::time::Instant::now(),
+        )
+    }
+
+    fn dispatch_policy(
+        &self,
+        revision: (u64, u64, u64),
+        effective: bool,
+        now: std::time::Instant,
+    ) -> DiscordPolicy {
+        if self.policy_revision != revision || !effective {
+            return DiscordPolicy::Pending;
+        }
+        match self.discord_policy {
+            DiscordPolicy::TargetUntil(end) if now >= end => DiscordPolicy::Pending,
+            DiscordPolicy::TargetUntil(_) => DiscordPolicy::Applied,
+            policy => policy,
         }
     }
 }
+
 
 #[derive(Clone, Copy)]
 pub(super) struct Trial {

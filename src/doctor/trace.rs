@@ -30,6 +30,13 @@ struct Attempt {
     manual: Option<Round>,
     preparation: Option<Duration>,
     physical: Option<bool>,
+    ipv6_enabled: Option<bool>,
+    ipv6_route: Option<bool>,
+    dns_v6: bool,
+    tunnel_v6: Option<bool>,
+    counts: Option<[u32; 7]>,
+    previous: [u32; 2],
+    packet_too_big: u64,
     local: Option<bool>,
     effective: Option<bool>,
     exited: Option<bool>,
@@ -111,6 +118,38 @@ pub(crate) fn active(round: Round, repeat: bool) {
     set(|a| if repeat { a.repeat = Some(round); } else { a.active = Some(round); });
 }
 pub(crate) fn physical(ok: bool) { set(|a| a.physical = Some(ok)); }
+pub(crate) fn network(enabled: Option<bool>, route: bool) {
+    set(|a| {
+        a.ipv6_enabled = enabled;
+        a.ipv6_route = Some(route);
+        a.dns_v6 = false;
+        if let Some(c) = a.counts {
+            a.previous = [c[0], c[1]];
+        }
+        a.scope = None;
+        a.baseline = None;
+        a.active = None;
+        a.repeat = None;
+        a.manual = None;
+        a.physical = None;
+    });
+}
+pub(crate) fn prepared_dns(v6: bool, supported: bool) {
+    set(|a| {
+        a.dns_v6 = v6;
+        a.tunnel_v6 = Some(supported);
+    });
+}
+pub(crate) fn traffic(counts: [u32; 7], ptb: u64, v6_dns: bool) {
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = last.as_mut() else { return };
+    if a.counts != Some(counts) || a.packet_too_big != ptb || (v6_dns && !a.dns_v6) {
+        a.counts = Some(counts);
+        a.packet_too_big = ptb;
+        a.dns_v6 |= v6_dns;
+        changed();
+    }
+}
 pub(crate) fn issue() { set(|a| a.mark(3)); }
 pub fn manual_stop(id: u64) { set(|a| if a.id == id { a.mark(4); }); }
 pub(crate) fn policy(clean: bool) {
@@ -142,7 +181,7 @@ fn recheck(id: u64, source: Recheck) -> bool {
         };
         let round = Batch::filtered(scope, false, cancelled).ok().flatten();
         if set(|a| a.complete(id, round)) && let Some(round) = round {
-            diagnostics::publish(generation, round);
+            diagnostics::publish(generation, round, None);
         }
     });
     if job.is_err() { set(|a| a.complete(id, None)); }
@@ -167,7 +206,7 @@ pub fn finish_connection_attempt(id: u64, reconciliation: Option<bool>, manual: 
     }
     if a.recheck == Recheck::Ready && let Some(round) = a.restored && a.id == id && !scheduled
         && let (Some(before), Some(now)) = (a.scope, Scope::capture(false)) && before.same_network(now) {
-        diagnostics::publish(super::network_checks().generation, round);
+        diagnostics::publish(super::network_checks().generation, round, None);
     }
     if manual && !scheduled && a.recheck == Recheck::Ready { recheck(id, Recheck::Ready); }
 }
@@ -217,8 +256,49 @@ fn describe(a: &Attempt, en: bool) -> String {
         (tr("Oturum filtreleri bırakıldı", "Session filters released"), a.released),
         (tr("Ek uzlaştırma başarılı", "Reconciliation succeeded"), a.retried_cleanup),
         (tr("Yeniden deneme planlandı", "Retry scheduled"), a.reconnect),
-        (tr("Fiziksel DNS + TLS", "Adapter DNS + TLS"), a.physical),
-    ] { let _ = write!(s, "\r\n{label}: {}", yn(value, en)); }
+        (tr("Fiziksel DNS + HTTPS", "Adapter DNS + HTTPS"), a.physical),
+        (tr("Windows IPv6 etkin (bağdaştırıcı)", "Windows IPv6 enabled (adapter)"), a.ipv6_enabled),
+        (tr("IPv6 rotası var", "IPv6 route available"), a.ipv6_route),
+        (
+            tr(
+                "DNS sunucusuna IPv6 üzerinden erişildi",
+                "DNS server reached over IPv6",
+            ),
+            a.dns_v6.then_some(true),
+        ),
+        (
+            tr(
+                "Tünel IPv6 destekliyor (profil)",
+                "IPv6 tunnel support (profile)",
+            ),
+            a.tunnel_v6,
+        ),
+        (
+            tr(
+                "Çift yönlü IPv6 tünel paketleri gözlendi",
+                "Two-way IPv6 tunnel packets observed",
+            ),
+            a.counts
+                .and_then(|c| (c[0] > a.previous[0] && c[1] > a.previous[1]).then_some(true)),
+        ),
+    ] {
+        let _ = write!(s, "\r\n{label}: {}", yn(value, en));
+    }
+    if let Some([out, incoming, denied, syn, ack, tcp, udp]) = a.counts {
+        let _ = write!(
+            s,
+            "\r\n{}: {out}/{incoming}/{denied} · MSS SYN/ACK {syn}/{ack} · {} TCP/UDP {tcp}/{udp} · ICMPv6 PTB {}",
+            tr(
+                "IPv6 oturumu gidiş/dönüş/desteksiz",
+                "Session IPv6 out/in/unsupported"
+            ),
+            tr("boyut aşımı", "oversize"),
+            a.packet_too_big
+        );
+    }
+    if a.at[3].is_some() && (a.physical != Some(true) || a.restored.is_none()) {
+        s.push_str(tr("\r\nNeden doğrulanamadı.", "\r\nCause not confirmed."));
+    }
     let _ = write!(s, "\r\n{}: {}", tr("Bu denemede son tünel TLS", "Last tunnel TLS in attempt"),
         a.verified.map_or_else(|| "?".into(), |t| format!("{} {}", t.elapsed().as_secs(), tr("sn önce", "s ago"))));
     if let Some(delay) = a.preparation { let _ = write!(s, "\r\n{}: {} ms", tr("Hazırlığa ek bekleme", "Additional preparation wait"), delay.as_millis()); }
@@ -252,7 +332,7 @@ fn describe(a: &Attempt, en: bool) -> String {
             None if a.recheck == Recheck::Unavailable =>
                 tr("Temizlik tamam · dönüş kontrolünde ölçüm alınamadı", "Cleanup complete · no return measurement available"),
             None => tr("Temizlik tamam · internet ölçülmedi", "Cleanup complete · Internet not measured"),
-            Some(r) if (0..2).any(|f| r.pair(f).iter().all(|s| s.verified())) =>
+            Some(r) if !r.mixed() && (0..2).any(|f| r.pair(f).iter().all(|s| s.verified())) =>
                 tr("Temizlik tamam · iki Windows DNS ve HTTPS kontrolü başarılı", "Cleanup complete · both Windows DNS and HTTPS controls passed"),
             Some(r) if r.rows.iter().all(|s| !s.resolved()) =>
                 tr("Temizlik tamam · Windows DNS hâlâ doğrulanamadı", "Cleanup complete · Windows DNS still unverified"),

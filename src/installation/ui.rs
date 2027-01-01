@@ -84,6 +84,10 @@ fn status(state: files::State) -> &'static str {
 
 fn details(view: View) -> String {
     let p = view.probe;
+    if p.state == files::State::Untrusted {
+        return tr("Kurulum doğrulanamadı. Dosyalara dokunulmaz.\r\nAğ kurtarma yalnız RouteLeap’in geçici kurallarını denetler.\r\nOnarım için doğrulanmış çevrimdışı kurucuyu kullanın.",
+            "Installation unverified. Files will be preserved.\r\nRecovery checks only RouteLeap temporary rules.\r\nFor repair, use the verified offline installer.").into();
+    }
     let present = |yes| if yes { tr("var", "present") } else { tr("yok", "absent") };
     let service = if p.state == files::State::ServiceConflict {
         tr("çakışma", "conflict")
@@ -181,8 +185,10 @@ fn confirmation(parent: HWND, action: Action, managed_discord: bool,
         tr("Panel kapatılır. Uygulama, hizmet, geçici kurallar, doğrulanan kısayollar ve bu hesabın başlangıç kaydı kaldırılır.\n\nTamamen kaldır seçeneği bu hesabın kayıtlı profillerini, ayarlarını, yollarını ve doğrulanan kurulum yedeklerini de kalıcı olarak siler. Özgün dosyalarınıza, diğer hesaplara ve yabancı öğelere dokunulmaz.",
             "Setup closes the panel and removes the app, service, temporary rules, verified shortcuts and this account’s sign-in entry.\n\nRemove completely also permanently deletes this account’s saved profiles, settings, routes and verified installation backups. Original imports, other accounts and unrelated items are not changed.")
     } else {
-        tr("Panel kapatılır, Durdur kararı kaydedilir ve yalnız RouteLeap’in geçici kuralları temizlenir. Genel ağ sıfırlanmaz. İnternet erişimi sınanmaz.",
-            "Close the panel, save Stop and clear only RouteLeap temporary rules. No network reset or internet access test.")
+        tr(
+            "Yalnız doğrulanan panel kapatılır. Durdur kararı kaydedilir ve yalnız RouteLeap’in geçici kuralları temizlenir. Yönetici izni gerekir. Ağ sıfırlanmaz. İnternet erişimi sınanmaz.",
+            "Close only a verified panel, save Stop and clear only RouteLeap temporary rules. Administrator permission is required. No network reset or internet access test.",
+        )
     });
     let discord = managed_discord.then(|| text(tr(
         "Discord’un kendi açılışını geri almak için Discord → Kullanıcı Ayarları → Windows Ayarları → Discord’u Aç seçeneğini aç.",
@@ -276,6 +282,30 @@ pub(super) fn cancelled(e: &io::Error) -> bool {
 
 pub(super) fn reason(e: &io::Error) -> &'static str {
     use io::ErrorKind::*;
+    if let Some(issue) = files::RecoveryIssue::from_error(e) {
+        return match issue {
+            files::RecoveryIssue::OfflineSetup => tr(
+                "0.4.2 bakım dosyası eksik. Özgün RouteLeap-0.4.2-Setup.exe dosyasını doğrulanmış güncel kurucunun yanına koyun. Eski dosyayı çalıştırmayın. Güncel kurucuyu açıp İşlemi kurtar’ı seçin.",
+                "The 0.4.2 maintenance image is missing. Place the original RouteLeap-0.4.2-Setup.exe beside the verified current installer. Do not run the old file. Open the current installer and select Recover transaction.",
+            ),
+            files::RecoveryIssue::MatchingSetup => tr(
+                "Kurulum tamamlandı ancak Windows bakım kaydı veya dosyası eksik. İşlemi yapan doğrulanmış çevrimdışı kurucunun aynısını açıp İşlemi kurtar’ı seçin.",
+                "Installation committed, but the Windows maintenance registration or image is missing. Open the exact verified offline installer used for this installation and select Recover transaction.",
+            ),
+            files::RecoveryIssue::RegistrationConflict => tr(
+                "Windows bakım kaydı işlemle eşleşmiyor. Mevcut kayıt ve kurtarma günlüğü korundu. Dosyaları silmeyin. Yöneticiniz doğru kurulumu ve kaydı doğruladıktan sonra İşlemi kurtar’ı yeniden seçin.",
+                "The Windows maintenance registration conflicts with this transaction. The registration and recovery record were kept. Do not delete files. Have an administrator verify the installation and registration before retrying Recover transaction.",
+            ),
+            files::RecoveryIssue::EmptyTransaction => tr(
+                "Boş Program Files\\RouteLeap.transaction klasörünün sahipliği doğrulanamadı. Klasör korundu. Kurucuyu kapatın; yöneticiniz klasörün boş olduğunu doğrulayıp başka bir ad verdikten sonra yeniden deneyin.",
+                "Ownership of the empty Program Files\\RouteLeap.transaction folder is unknown. It was kept. Close setup and ask an administrator to verify it is empty and rename it before retrying.",
+            ),
+            files::RecoveryIssue::MissingMaintenance => tr(
+                "Geri alma tamamlandı ancak önceki bakım kaydı veya dosyası eksik. Doğrulanmış çevrimdışı kurucuyu yeniden açıp Onar veya Güncelle’yi seçin.",
+                "Rollback completed, but the previous maintenance registration or image is missing. Reopen the verified offline installer and select Repair or Update.",
+            ),
+        };
+    }
     if cancelled(e) { return tr("İşlem iptal edildi.", "Operation cancelled."); }
     match (e.raw_os_error(), e.kind()) {
         (Some(1062), _) => tr("Hizmet durdurulmuş. Güncellemeden önce hizmet durumunu denetleyin.", "Service stopped. Check the service before updating."),
@@ -306,6 +336,8 @@ pub(super) fn failure(e: &io::Error, action: Action, report: &Report) -> Failure
             format!("{}\n{}", tr("Paket işçisi veya geçici DNS kurallarının temizliği doğrulanamadı. İnternetimi geri getir’i seçin.",
                 "Could not verify packet worker or temporary DNS cleanup. Select Restore my internet."), reason(e))
         }
+    } else if files::RecoveryIssue::from_error(e).is_some() {
+        reason(e).to_owned()
     } else if files::recovery_completed() {
         tr("Yarım işlem kurtarıldı. Yeni istek uygulanmadı. Kurucuyu yeniden açıp işlemi tekrar seçin.",
             "Interrupted transaction recovered. The new request was not performed. Reopen setup and select it again.").to_owned()
@@ -490,7 +522,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let Some(action) = (match id {
                         INSTALL => view.primary(),
                         REMOVE if view.removable() => Some(Action::Remove),
-                        RESTORE if view.safe() => Some(Action::Restore),
+                        RESTORE => Some(Action::Restore),
                         _ => None,
                     }) else { return 0 };
                     (*state).working = true;
@@ -734,14 +766,13 @@ unsafe fn controls(hwnd: HWND, view: View, maintenance: bool, dpi: i32, fonts: [
             )).as_ptr(), 0, HINT, (40, 254, 540, 54), fonts[0])?;
             let restore = control(w!("BUTTON"), text(action_label(Action::Restore)).as_ptr(),
                 WS_TABSTOP, RESTORE, (40, 314, 245, 38), fonts[0])?;
-            EnableWindow(restore, i32::from(view.safe()));
             if view.removable() {
                 control(w!("BUTTON"), text(tr("Kaldır…", "Uninstall…")).as_ptr(),
                     WS_TABSTOP, REMOVE, (40, 374, 135, 42), fonts[0])?;
             }
-            let cancel = control(w!("BUTTON"), text(tr("İptal", "Cancel")).as_ptr(),
+            control(w!("BUTTON"), text(tr("İptal", "Cancel")).as_ptr(),
                 WS_TABSTOP, CANCEL, (244, 374, 112, 42), fonts[0])?;
-            let mut focus = if can_desktop { desk } else if view.safe() { restore } else { cancel };
+            let mut focus = if can_desktop { desk } else { restore };
             if let Some(action) = primary {
                 let main = control(w!("BUTTON"), text(action_label(action)).as_ptr(),
                     BS_OWNERDRAW as u32 | WS_TABSTOP, INSTALL, (374, 374, 206, 42), fonts[0])?;

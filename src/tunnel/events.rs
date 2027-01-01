@@ -46,10 +46,17 @@ impl Journal {
     fn push(&mut self, row: Row) {
         // A burst of browser connections must not erase the lifecycle evidence.
         if self.rows.len() == LIMIT {
-            let oldest = if row.kind >= FLOW {
-                self.rows.iter().position(|r| r.kind >= FLOW).unwrap_or(0)
-            } else { 0 };
-            self.rows.remove(oldest);
+            if row.kind >= FLOW {
+                let replace = self.rows.iter().position(|r| r.kind >= FLOW).or_else(|| {
+                    self.rows.iter().position(|r| {
+                        r.kind == Event::Retry as u8 || r.kind == Event::Verified as u8
+                    })
+                });
+                let Some(index) = replace else { return };
+                self.rows.remove(index);
+            } else {
+                self.rows.pop_front();
+            }
         }
         self.rows.push_back(row);
     }
@@ -70,10 +77,20 @@ impl Journal {
         let rows = bytes.strip_prefix(HEADER)?;
         if !rows.len().is_multiple_of(ROW) || bytes.len() > MAX { return None; }
         let mut log = Self::default();
-        for data in rows.chunks_exact(ROW) {
-            let mut words = data[1..].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
-            log.push(Row { kind: data[0], time: words.next()?, generation: words.next()?,
-                token: words.next()?, detail: words.next()? });
+        for data in rows.as_chunks::<ROW>().0 {
+            let mut words = data[1..]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes);
+            log.push(Row {
+                kind: data[0],
+                time: words.next()?,
+                generation: words.next()?,
+                token: words.next()?,
+                detail: words.next()?,
+            });
         }
         Some(log)
     }
@@ -125,7 +142,11 @@ pub fn record(event: Event, generation: u64, detail: u64) {
 }
 
 pub(crate) fn current(event: Event, detail: u64) {
-    append(event as u8, None, 0, detail);
+    // Only the desktop controller opens an attempt journal. An isolated
+    // resolver, test or command-line listener must not create account files.
+    if LazyLock::get(&LOG).is_some() {
+        append(event as u8, None, 0, detail);
+    }
 }
 
 pub(crate) fn flow(code: u8, token: u64, detail: u64) {
@@ -162,10 +183,33 @@ fn format_timeline(journal: &Journal, english: bool) -> String {
         ("Doğrudan yanıt", "Direct response"), ("Mevcut doğrudan akış", "Reused direct flow"),
         ("Doğrudan sıfırlandı", "Direct reset"),
         ("Siteye özel adres kullanılmadı", "No site-specific address"),
-        ("Doğrudan TLS başlangıcında TCP sıfırlandı", "Direct TCP reset during TLS startup")];
-    const FAILURES: [&str; 16] = ["other", "WireSock", "NRPT", "busy", "service", "protocol", "driver",
-        "cleanup", "profile", "service-stopped", "storage", "access-regression", "baseline-unknown",
-        "rollback-unconfirmed", "https-access-regression", "wfp-filter-inventory"];
+        (
+            "Doğrudan TLS başlangıcında TCP sıfırlandı",
+            "Direct TCP reset during TLS startup",
+        ),
+    ];
+    const FAILURES: [&str; 20] = [
+        "other",
+        "WireSock",
+        "NRPT",
+        "busy",
+        "service",
+        "protocol",
+        "driver",
+        "cleanup",
+        "profile",
+        "service-stopped",
+        "storage",
+        "access-regression",
+        "baseline-unknown",
+        "rollback-unconfirmed",
+        "https-access-regression",
+        "wfp-filter-inventory",
+        "dns-readiness",
+        "dns-activation",
+        "physical-dns",
+        "ipv4-required",
+    ];
     let label = |pair: &(&'static str, &'static str)| if english { pair.1 } else { pair.0 };
     let mut text = String::from(if english { "Local events (UTC, newest first)\r\n" } else { "Yerel olaylar (UTC, son olay önce)\r\n" });
     if journal.failed { text.push_str(if english { "History not saved.\r\n" } else { "Geçmiş kaydedilemedi.\r\n" }); }

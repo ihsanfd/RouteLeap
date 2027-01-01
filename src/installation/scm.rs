@@ -404,6 +404,25 @@ impl Previous {
         Ok(())
     }
 
+    fn restore_required(&self, current: u32, phase: &str) -> io::Result<bool> {
+        // A disabled mode alone is not proof that setup changed it. Until
+        // the successful SCM write is recorded, leave operator choices alone.
+        if phase == "prepared" {
+            return Ok(false);
+        }
+        if current == self.start_type {
+            // With the original policy already in place only a previously
+            // active service can still have an outstanding restart.
+            return Ok(phase == "restoring" && self.require_active().is_ok());
+        }
+        if current == SERVICE_DISABLED {
+            return Ok(true);
+        }
+        Err(invalid(
+            "Hizmet ayarı değişti / Service configuration changed",
+        ))
+    }
+
     fn encode(&self) -> [u8; 6] {
         let mut bytes = [0; 6];
         bytes[0] = if self.remove_recovery { 2 } else { 1 };
@@ -499,7 +518,41 @@ impl Registration {
         Ok(previous.encode())
     }
 
+    // A failed panel close or a crash immediately after the prepare record
+    // can precede *any* SCM write. The first write would disable the service;
+    // do not stop or restart an unchanged service just to undo a preparation.
+    pub(super) fn paused_before_swap(&self, snapshot: [u8; 6], phase: &str) -> io::Result<bool> {
+        match (&self.service, Previous::decode(snapshot)) {
+            (None, None) => Ok(false),
+            (Some(service), Some(previous)) => {
+                previous.restore_required(service.validate(&self.quoted)?, phase)
+            }
+            _ => Err(invalid(
+                "Hizmet kaydı değişti / Service registration changed",
+            )),
+        }
+    }
+
+    // Files were already restored and authenticated. Do not pause the service
+    // again: it may already be running, or only the start type may be back.
+    pub(super) fn resume_restore(&mut self, snapshot: [u8; 6]) -> io::Result<()> {
+        self.previous = Previous::decode(snapshot);
+        let old = self.previous.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        let service = self.service.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let required = old.restore_required(service.validate(&self.quoted)?, "restoring")?;
+        if !old.running && service.status()?.dwCurrentState != SERVICE_STOPPED {
+            return Err(invalid("Hizmet durumu değişti / Service state changed"));
+        }
+        if required {
+            self.restore(true, true)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn recover(&mut self, dir: &Path, snapshot: [u8; 6]) -> io::Result<()> {
+        if snapshot[0] != 0 && self.service.is_none() {
+            return Err(invalid("Önceki hizmet eksik / Previous service missing"));
+        }
         close_panel(dir, true)?;
         // The interrupted transaction can already have disabled the service.
         // Still validate any running image before touching its registration.
@@ -508,9 +561,14 @@ impl Registration {
         Ok(())
     }
 
-    pub(super) fn pause_install(&mut self, dir: &Path, state: [u8; 6]) -> io::Result<bool> {
+    pub(super) fn pause_install(
+        &mut self,
+        dir: &Path,
+        state: [u8; 6],
+        journal: &mut super::journal::Journal,
+    ) -> io::Result<bool> {
         let resume = close_panel(dir, true)?;
-        self.pause_service(Some(state))?;
+        self.pause_service(Some((state, journal)))?;
         Ok(resume)
     }
 
@@ -519,29 +577,43 @@ impl Registration {
         self.pause_service(None)
     }
 
-    fn pause_service(&mut self, snapshot: Option<[u8; 6]>) -> io::Result<()> {
+    fn pause_service(
+        &mut self,
+        install: Option<([u8; 6], &mut super::journal::Journal)>,
+    ) -> io::Result<()> {
         let Some(service) = &self.service else {
             return Ok(());
         };
-        let updating = snapshot.is_some_and(|state| state[5] != 0);
+        let updating = install.as_ref().is_some_and(|(state, _)| state[5] != 0);
         let previous = Previous::capture(service, &self.quoted, &self.image, updating)?;
-        if snapshot.is_some_and(|state| state != previous.encode()) {
+        if install
+            .as_ref()
+            .is_some_and(|(state, _)| *state != previous.encode())
+        {
             return Err(invalid("Hizmet durumu değişti / Service state changed"));
         }
         // Prevent an interactive StartService call from racing the file swap.
         service.start_type(SERVICE_DISABLED)?;
+        if let Some((_, journal)) = install
+            && let Err(error) = journal.advance("paused")
+        {
+            // No stop request was sent. Undo only our configuration write.
+            if service.validate(&self.quoted)? == SERVICE_DISABLED {
+                service.start_type(previous.start_type)?;
+            }
+            return Err(error);
+        }
         self.previous = Some(previous);
         service.stop(&self.image)
     }
 
     pub(super) fn activate(&mut self) -> io::Result<()> {
-        // Last fallible step is replacing the DACL. Until then an upgrade can
-        // restore the original registration without reconstructing its ACL.
+        // An existing registration keeps its DACL, including on rollback.
         // IU: query config/status, start and stop only (CC, LC, RP, WP).
-        let acl = Security::new(w!(
-            "D:P(A;;0xF01FF;;;SY)(A;;0xF01FF;;;BA)(A;;CCLCRPWP;;;IU)"
-        ))?;
         if self.service.is_none() {
+            let acl = Security::new(w!(
+                "D:P(A;;0xF01FF;;;SY)(A;;0xF01FF;;;BA)(A;;CCLCRPWP;;;IU)"
+            ))?;
             let raw = unsafe {
                 CreateServiceW(
                     self.manager.0,
@@ -563,6 +635,9 @@ impl Registration {
                 return Err(io::Error::last_os_error());
             }
             self.service = Some(Handle(raw));
+            check(unsafe {
+                SetServiceObjectSecurity(raw, DACL_SECURITY_INFORMATION, acl.0.lpSecurityDescriptor)
+            })?;
         }
         let service = self.service.as_ref().unwrap();
         service.validate(&self.quoted)?;
@@ -571,23 +646,7 @@ impl Registration {
             service.set_recovery(true)?;
         }
         service.start_type(mode)?;
-        service.start(&self.image)?;
-        check(unsafe {
-            SetServiceObjectSecurity(
-                service.0,
-                DACL_SECURITY_INFORMATION,
-                acl.0.lpSecurityDescriptor,
-            )
-        })
-    }
-
-    pub(super) fn undo_activation(&mut self) -> io::Result<()> {
-        if let Some(service) = &self.service {
-            service.validate(&self.quoted)?;
-            service.start_type(SERVICE_DISABLED)?;
-            service.stop(&self.image)?;
-        }
-        Ok(())
+        service.start(&self.image)
     }
 
     pub(super) fn restore(&mut self, promoted: bool, trusted_previous: bool) -> io::Result<()> {

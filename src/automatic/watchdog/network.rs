@@ -93,14 +93,55 @@ fn lookup(v6: bool) -> Option<Route> {
     })
 }
 
+// Optional family changes need not restart the outer socket, but evidence
+// collected on the previous path cannot decide the fate of the new one.
 #[cfg(feature = "desktop")]
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::automatic) enum Evidence<T> {
+    Restart,
+    Reset,
+    Current(T),
+}
+
 impl Routes {
-    pub(crate) fn available(self, v6: bool) -> bool {
-        if v6 { self.v6.is_some() } else { self.v4.is_some() }
+    #[cfg(feature = "desktop")]
+    pub(in crate::automatic) fn evidence<T>(
+        self,
+        current: Self,
+        adapter_changed: bool,
+        read: impl FnOnce() -> T,
+    ) -> Evidence<T> {
+        if self.requires_restart(current) {
+            Evidence::Restart
+        } else if self != current || adapter_changed {
+            Evidence::Reset
+        } else {
+            Evidence::Current(read())
+        }
     }
 
-    pub(crate) fn primary_interface(self) -> Option<u32> {
-        self.v4.map(|r| r.interface)
+    #[cfg(feature = "desktop")]
+    pub(crate) fn available(self, v6: bool) -> bool {
+        self.interface(v6).is_some()
+    }
+
+    #[cfg(feature = "dev-live")]
+    pub(crate) fn interface(self, v6: bool) -> Option<u32> {
+        (if v6 { self.v6 } else { self.v4 }).map(|route| route.interface)
+    }
+
+    // The authenticated outer socket is IPv4. A new or withdrawn optional
+    // IPv6 default on that link is not a change of its owner. Adapter DNS
+    // and the two-family comparison have stricter, independent snapshots.
+    pub fn requires_restart(self, current: Self) -> bool {
+        self.v4 != current.v4
+            || match (self.v6, current.v6) {
+                (Some(a), Some(b)) => a != b,
+                (Some(v6), None) | (None, Some(v6)) => {
+                    self.v4.is_none_or(|v4| v4.interface != v6.interface)
+                }
+                (None, None) => false,
+            }
     }
 }
 
@@ -164,6 +205,10 @@ impl Watch {
         // This also runs on the packet loop. Don't take an exclusive cache
         // line for every packet while the route is stable.
         let dirty = DIRTY.load(Ordering::Acquire) && DIRTY.swap(false, Ordering::AcqRel);
+        self.observe(now, dirty, snapshot)
+    }
+
+    fn observe(&mut self, now: u64, dirty: bool, read: impl FnOnce() -> Routes) -> bool {
         if !dirty
             && self
                 .missing_since
@@ -171,13 +216,18 @@ impl Watch {
         {
             return false;
         }
-        assess(self.baseline, snapshot(), &mut self.missing_since, now)
+        let current = read();
+        let restart = assess(self.baseline, current, &mut self.missing_since, now);
+        if !restart && !self.pending() {
+            self.baseline = current;
+        }
+        restart
     }
 }
 
 // Pure policy: synthetic route snapshots and timestamps can be checked offline.
 fn assess(baseline: Routes, current: Routes, missing_since: &mut Option<u64>, now: u64) -> bool {
-    if current == baseline {
+    if !baseline.requires_restart(current) {
         *missing_since = None;
         return false;
     }

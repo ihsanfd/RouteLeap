@@ -1,20 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Stage the running setup, never a path supplied by the caller. Each image is
-//! immutable and addressed by its full hash, including same-version rebuilds.
+//! Stage the running setup or, for explicit legacy recovery only, its pinned
+//! published sibling. Never take a path or command from the caller.
 use super::files;
 use crate::{
     maintenance::{self, digest, directory, image, pin, registration::{Change, Record}, validate_acl, verified},
-    paths::{invalid, lock_dir, lock_tree, wide},
+    paths::{invalid, lock_dir, lock_tree},
 };
 use std::{
-    fs::{self, File, OpenOptions}, io::{self, Seek},
-    os::windows::{fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
+    fs::{self, File},
+    io::{self, Seek},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf}, ptr::null,
+};
+#[cfg(not(routeleap_install_fixture))]
+use {
+    crate::paths::wide,
+    std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt},
+    windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+        MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW},
 };
 use windows_sys::{
     Win32::{
-        Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-            MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW},
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile},
@@ -44,6 +50,7 @@ fn running_image(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(routeleap_install_fixture))]
 pub(super) fn verify_entry() -> io::Result<()> {
     let (expected, locks) = maintenance::registered()?;
     if !std::env::current_exe()?.as_os_str().eq_ignore_ascii_case(expected.as_os_str()) {
@@ -54,6 +61,7 @@ pub(super) fn verify_entry() -> io::Result<()> {
 
 // Serialize the ARP/cache portion as well as the payload transaction. Recheck
 // an open maintenance window after taking this lock: it may now be obsolete.
+#[cfg(not(routeleap_install_fixture))]
 pub(super) fn exclusive(registered: bool) -> io::Result<File> {
     let dir = directory()?;
     let root = dir.parent().unwrap();
@@ -65,6 +73,7 @@ pub(super) fn exclusive(registered: bool) -> io::Result<File> {
     Ok(lock)
 }
 
+#[cfg(not(routeleap_install_fixture))]
 fn nonce() -> io::Result<u128> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 16];
@@ -72,121 +81,383 @@ fn nonce() -> io::Result<u128> {
     Ok(u128::from_le_bytes(bytes))
 }
 
-fn copy_new(source: &mut File, dir: &Path, path: &Path, hash: &[u8; 32]) -> io::Result<()> {
-    let tmp = dir.join(format!("stage-{:032x}.tmp", nonce()?));
-    let mut file = File::create_new(&tmp)?;
-    let result = (|| {
-        source.rewind()?;
-        io::copy(source, &mut file)?;
-        file.sync_all()?;
-        drop(file);
-        verified(&tmp, hash)?;
-        // std::fs::rename may replace a destination. Never replace an image,
-        // even when two installers have the same product version.
-        if unsafe { MoveFileExW(wide(tmp.as_os_str()).as_ptr(), wide(path.as_os_str()).as_ptr(), 0) } == 0 {
-            return Err(io::Error::last_os_error());
+// The registry owns the full version string as well as the image hash. Pin
+// both without interpreting any registry string as a file name on recovery.
+fn receipt(record: Option<&Record>) -> io::Result<[u8; 64]> {
+    let mut bytes = [0; 64];
+    if let Some(record) = record {
+        bytes[..32].copy_from_slice(&record.digest);
+        bytes[32..].copy_from_slice(&files::hash(record.version.as_bytes())?);
+    }
+    Ok(bytes)
+}
+
+fn available(dir: &Path, hash: &[u8; 32]) -> io::Result<bool> {
+    match verified(&image(dir, hash), hash) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn protected(dir: &Path) -> io::Result<Option<File>> {
+    match lock_dir(dir) {
+        Ok(guard) => {
+            validate_acl(dir)?;
+            Ok(Some(guard))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// The old journal never recorded the incoming Setup hash. It cannot
+// authorize an arbitrary cache scan, executable launch, or retirement. For
+// the published 0.4.2 payload the independently verified Setup digest gives
+// us one exact image with which to finish a missing or stale receipt.
+const SETUP_042: [u8; 32] = [
+    0xae, 0xee, 0x95, 0xf0, 0x88, 0xb8, 0xee, 0x69, 0xb2, 0xfc, 0x04, 0x8a, 0xd9, 0x7e, 0x7e, 0x3d,
+    0x6e, 0x19, 0x78, 0x76, 0x21, 0x45, 0xe0, 0x0e, 0xaa, 0x30, 0xc2, 0xbc, 0x16, 0xd6, 0xd0, 0x6b,
+];
+
+fn import_042(dir: &Path, guard: &mut Option<File>) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let _tree = lock_tree(exe.parent().unwrap())?;
+    let current = pin(&exe)?;
+    running_image(&current)?;
+    let mut source = pin(&exe.with_file_name("RouteLeap-0.4.2-Setup.exe"))
+        .map_err(|_| files::RecoveryIssue::OfflineSetup.error())?;
+    if source.metadata()?.len() != 7_554_560 || digest(&mut source)? != SETUP_042 {
+        return Err(files::RecoveryIssue::OfflineSetup.error());
+    }
+    if guard.is_none() {
+        files::create_stage(dir)?;
+        *guard = Some(protected(dir)?.ok_or(io::ErrorKind::NotFound)?);
+    }
+    // Never overwrite a cache entry, including a substitute at the temporary
+    // name. A crash after flushing the exact copy can resume at the rename.
+    let tmp = dir.join("RouteLeap-0.4.2-Setup.tmp");
+    match verified(&tmp, &SETUP_042) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            source.rewind()?;
+            files::write_new(&tmp, |file| io::copy(&mut source, file).map(drop))?;
+            verified(&tmp, &SETUP_042)?;
+        }
+        result => drop(result?),
+    }
+    #[cfg(routeleap_install_fixture)]
+    files::fixture_failure(31)?;
+    files::move_new(&tmp, &image(dir, &SETUP_042))
+}
+
+pub(super) fn legacy_committed(
+    version: &str,
+    historical: bool,
+    predecessor: Option<&str>,
+    explicit: bool,
+) -> io::Result<()> {
+    let dir = directory()?;
+    let mut guard = protected(&dir)?;
+    let old = maintenance::registration::read(&dir)?;
+    let published_042 = historical && version == "0.4.2";
+    if let Some(record) = old.as_ref() {
+        // An older receipt is related only if the authenticated rollback
+        // inventory identifies that ten-member release. A legacy commit
+        // alone never authorizes replacing a different installation's key.
+        if record.version != version {
+            if !published_042
+                || predecessor != Some(record.version.as_str())
+                || !matches!(record.version.as_str(), "0.3.8" | "0.4.0" | "0.4.1")
+            {
+                return Err(files::RecoveryIssue::RegistrationConflict.error());
+            }
+            available(&dir, &record.digest)?;
+        } else {
+            if published_042 && record.digest != SETUP_042 {
+                return Err(files::RecoveryIssue::RegistrationConflict.error());
+            }
+            if available(&dir, &record.digest)? {
+                return Ok(());
+            }
+        }
+    }
+    if !published_042 {
+        return Err(invalid(
+            "Previous maintenance registration or image missing",
+        ));
+    }
+    let path = image(&dir, &SETUP_042);
+    let _pin = match verified(&path, &SETUP_042) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !explicit {
+                return Err(files::RecoveryIssue::OfflineSetup.error());
+            }
+            import_042(&dir, &mut guard)?;
+            verified(&path, &SETUP_042)?
+        }
+        result => result?,
+    };
+    let next = Record {
+        digest: SETUP_042,
+        version: version.into(),
+    };
+    let change = Change::prepare(&dir, Some(&next))?;
+    if receipt(change.previous.as_ref())? != receipt(old.as_ref())? {
+        return Err(invalid("Previous maintenance registration changed"));
+    }
+    change.commit()?;
+    if receipt(maintenance::registration::read(&dir)?.as_ref())? != receipt(Some(&next))? {
+        return Err(invalid("Maintenance registration could not be verified"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Images {
+    pub old: [u8; 64],
+    pub next: [u8; 64],
+    pub had_old: bool,
+    pub create_image: bool,
+    pub create_dir: bool,
+}
+
+impl Images {
+    fn next_hash(&self) -> &[u8; 32] {
+        self.next[..32].try_into().unwrap()
+    }
+
+    // Publication is atomic in HKLM. If it changes the receipt it is the
+    // decision, even if setup dies before writing the filesystem checkpoint.
+    // A same-image repair instead decides at the checkpoint itself.
+    pub fn published(&self, publishing: bool) -> io::Result<bool> {
+        let current = maintenance::registration::read(&directory()?)?;
+        let actual = receipt(current.as_ref())?;
+        if publishing && self.old != self.next && actual == self.next {
+            return Ok(true);
+        }
+        if current.is_some() && actual != self.old {
+            return Err(files::RecoveryIssue::RegistrationConflict.error());
+        }
+        Ok(false)
+    }
+
+    // Called only after the committed inventory and service have been
+    // verified. Never recreate a missing receipt from a pathname, version
+    // alone, or even an existing cache entry without the exact running Setup.
+    pub fn require_publication(&self, explicit: bool) -> io::Result<()> {
+        let dir = directory()?;
+        let current = maintenance::registration::read(&dir)?;
+        if current.is_some() && receipt(current.as_ref())? != self.next {
+            return Err(files::RecoveryIssue::RegistrationConflict.error());
+        }
+        let mut guard = protected(&dir)?;
+        let hash = self.next_hash();
+        let path = image(&dir, hash);
+        let existing = match verified(&path, hash) {
+            Ok(pin) => Some(pin),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if current.is_some() && existing.is_some() {
+            return Ok(());
+        }
+        if !explicit {
+            return Err(files::RecoveryIssue::MatchingSetup.error());
+        }
+        let (mut source, next, _locks) = setup_source()?;
+        if receipt(Some(&next))? != self.next {
+            return Err(files::RecoveryIssue::MatchingSetup.error());
+        }
+        let change = if current.is_none() {
+            let change = Change::prepare(&dir, Some(&next))?;
+            if change.previous.is_some() {
+                return Err(files::RecoveryIssue::RegistrationConflict.error());
+            }
+            Some(change)
+        } else {
+            None
+        };
+        if guard.is_none() {
+            files::create_stage(&dir)?;
+            guard = Some(protected(&dir)?.ok_or(io::ErrorKind::NotFound)?);
+        }
+        let _guard = guard;
+        let _pin = match existing {
+            Some(pin) => pin,
+            None => {
+                source.rewind()?;
+                files::write_new(&path, |out| {
+                    io::copy(&mut source, out)?;
+                    #[cfg(routeleap_install_fixture)]
+                    files::fixture_failure(34)?;
+                    Ok(())
+                })?;
+                verified(&path, hash)?
+            }
+        };
+        if let Some(change) = change {
+            change.commit()?;
+        }
+        if receipt(maintenance::registration::read(&dir)?.as_ref())? != self.next {
+            return Err(invalid("Maintenance registration could not be verified"));
         }
         Ok(())
-    })();
-    if result.is_err() { let _ = fs::remove_file(tmp); }
-    result
+    }
+
+    // Report a missing predecessor only after restoring the payload and SCM.
+    // Leave the old receipt intact so ordinary offline repair remains possible.
+    pub fn finish(&self, committed: bool) -> io::Result<bool> {
+        let dir = directory()?;
+        let check_old = !committed && self.old != [0; 64];
+        let missing_receipt = if committed {
+            self.require_publication(false)?;
+            false
+        } else {
+            let current = maintenance::registration::read(&dir)?;
+            if current.is_some() && receipt(current.as_ref())? != self.old {
+                return Err(files::RecoveryIssue::RegistrationConflict.error());
+            }
+            current.is_none() && check_old
+        };
+        let Some(guard) = protected(&dir)? else {
+            return Ok(check_old);
+        };
+        let missing =
+            (check_old && !available(&dir, self.old[..32].try_into().unwrap())?) || missing_receipt;
+        if self.old[..32] != self.next[..32] {
+            let obsolete = if committed && self.had_old {
+                Some(self.old[..32].try_into().unwrap())
+            } else if !committed && self.create_image {
+                Some(self.next_hash())
+            } else {
+                None
+            };
+            if let Some(hash) = obsolete
+                && available(&dir, hash)?
+            {
+                // Do not abandon a busy predecessor or schedule deletion of
+                // a reusable path. The journal is retained for a safe retry.
+                fs::remove_file(image(&dir, hash))?;
+            }
+        }
+        if !committed && self.create_dir && fs::read_dir(&dir)?.next().is_none() {
+            drop(guard);
+            fs::remove_dir(dir)?;
+        }
+        Ok(missing)
+    }
+}
+
+fn setup_source() -> io::Result<(File, Record, Vec<File>)> {
+    let exe = std::env::current_exe()?;
+    let locks = lock_tree(exe.parent().unwrap())?;
+    let mut source = pin(&exe)?;
+    running_image(&source)?;
+    let next = Record {
+        digest: digest(&mut source)?,
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    Ok((source, next, locks))
 }
 
 pub(super) struct Pending {
-    dir: PathBuf,
-    _locks: Vec<File>,
-    next: Option<Record>,
+    source: File,
     change: Change,
-    created: bool,
+    pub images: Images,
+    _locks: Vec<File>,
 }
 
 impl Pending {
-    pub fn prepare(install: bool) -> io::Result<Self> {
+    pub fn prepare() -> io::Result<Self> {
         let dir = directory()?;
-        let mut locks = lock_tree(dir.parent().unwrap())?;
-        if install && let Err(error) = files::create_stage(&dir)
-            && error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(error);
-        }
-        match lock_dir(&dir) {
-            Ok(guard) => {
-                locks.push(guard);
-                validate_acl(&dir)?;
-            }
-            Err(e) if !install && e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let mut created = false;
-        let (next, change) = if install {
-            let exe = std::env::current_exe()?;
-            let _source_dirs = lock_tree(exe.parent().unwrap())?;
-            let mut source = pin(&exe)?;
-            running_image(&source)?;
-            let hash = digest(&mut source)?;
-            let next = Record { digest: hash, version: env!("CARGO_PKG_VERSION").into() };
-            let change = Change::prepare(&dir, Some(&next))?;
-            let path = image(&dir, &hash);
-            let file = match verified(&path, &hash) {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    copy_new(&mut source, &dir, &path, &hash)?;
-                    created = true;
-                    verified(&path, &hash)?
-                }
-                Err(e) => return Err(e),
-            };
-            locks.push(file);
-            (Some(next), change)
-        } else {
-            let change = Change::prepare(&dir, None)?;
-            if let Some(old) = &change.previous {
-                // Preserve the registration if its image was substituted.
-                // A missing image is repairable from a trusted external setup.
-                match verified(&image(&dir, &old.digest), &old.digest) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            (None, change)
+        let (source, next, mut locks) = setup_source()?;
+        let change = Change::prepare(&dir, Some(&next))?;
+        let guard = protected(&dir)?;
+        let had_old = match &change.previous {
+            Some(old) => available(&dir, &old.digest)?,
+            None => false,
         };
-        Ok(Self { dir, _locks: locks, next, change, created })
+        let images = Images {
+            old: receipt(change.previous.as_ref())?,
+            next: receipt(Some(&next))?,
+            had_old,
+            create_image: !available(&dir, &next.digest)?,
+            create_dir: guard.is_none(),
+        };
+        locks.extend(guard);
+        Ok(Self {
+            source,
+            change,
+            images,
+            _locks: locks,
+        })
     }
 
-    // No receipt has been published, so discard only our new unreferenced
-    // copy. A repair may have restored the currently registered image.
-    pub fn abort(mut self) -> io::Result<()> {
-        if self.created && let Some(next) = self.next
-            && self.change.previous.as_ref().is_none_or(|old| old.digest != next.digest)
-        {
-            self._locks.pop();
-            let path = image(&self.dir, &next.digest);
-            verified(&path, &next.digest)?;
-            fs::remove_file(path)?;
+    pub fn stage(&mut self, transaction: &Path) -> io::Result<()> {
+        let dir = directory()?;
+        if self.images.create_dir {
+            files::create_stage(&dir)?;
+            self._locks
+                .push(protected(&dir)?.ok_or(io::ErrorKind::NotFound)?);
         }
+        let hash = self.images.next_hash();
+        let path = image(&dir, hash);
+        if self.images.create_image {
+            let tmp = transaction.join("cache.tmp");
+            self.source.rewind()?;
+            files::write_new(&tmp, |file| io::copy(&mut self.source, file).map(drop))?;
+            verified(&tmp, hash)?;
+            #[cfg(routeleap_install_fixture)]
+            files::fixture_failure(22)?;
+            files::move_new(&tmp, &path)?;
+        }
+        self._locks.push(verified(&path, hash)?);
         Ok(())
     }
 
+    pub fn publish(self) -> io::Result<()> {
+        self.change.commit().map(drop)
+    }
+}
+
+pub(super) struct Removal {
+    dir: PathBuf,
+    _locks: Vec<File>,
+    change: Change,
+}
+
+impl Removal {
+    pub fn prepare() -> io::Result<Self> {
+        let dir = directory()?;
+        let mut locks = lock_tree(dir.parent().unwrap())?;
+        locks.extend(protected(&dir)?);
+        let change = Change::prepare(&dir, None)?;
+        if let Some(old) = &change.previous {
+            // A missing image is repairable; a substitution is not ours.
+            available(&dir, &old.digest)?;
+        }
+        Ok(Self {
+            dir,
+            _locks: locks,
+            change,
+        })
+    }
+
     pub fn commit(self) -> io::Result<Cleanup> {
-        let old = self.change.commit()?;
-        let obsolete = old.filter(|old| self.next.as_ref().is_none_or(|new| new.digest != old.digest));
-        // The receipt has already changed. A failure to retire its predecessor
-        // cannot be reported as a rollback or a reason to repeat uninstall.
+        let obsolete = self.change.commit()?;
         let mut result = obsolete.as_ref().map_or(Cleanup::Done, |old| {
             retire(&self.dir, &old.digest).unwrap_or(Cleanup::Retained)
         });
-        if self.next.is_none() {
-            drop(self._locks);
-            if obsolete.is_some() {
-                // Nonrecursive: an unrelated file always preserves the directory.
-                let _ = fs::remove_dir(&self.dir);
-            }
-            if !matches!(fs::symlink_metadata(&self.dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-                match &mut result {
-                    Cleanup::Pending(last) => last.other_files = true,
-                    _ => result = Cleanup::Retained,
-                }
+        drop(self._locks);
+        if obsolete.is_some() {
+            // Nonrecursive: an unrelated file always preserves the directory.
+            let _ = fs::remove_dir(&self.dir);
+        }
+        if !matches!(fs::symlink_metadata(&self.dir), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            match &mut result {
+                Cleanup::Pending(last) => last.other_files = true,
+                _ => result = Cleanup::Retained,
             }
         }
         Ok(result)
@@ -211,6 +482,7 @@ pub(super) struct LastFile {
     pub other_files: bool,
 }
 
+#[cfg(not(routeleap_install_fixture))]
 impl LastFile {
     fn path(self, dir: &Path) -> PathBuf {
         dir.with_file_name(format!("RouteLeap.retired-{:032x}.exe", self.id))
@@ -242,6 +514,7 @@ impl LastFile {
 // Use only the system host, with no user modules, profile, script file or
 // interpolated command. It pins the verified image before signalling readiness.
 // The final message is selected only after checking the last file's absence.
+#[cfg(not(routeleap_install_fixture))]
 fn after_exit(path: &Path, expected: [u8; 32], owner: u32, messages: Option<(&str, &str)>)
     -> io::Result<std::process::Child>
 {
@@ -320,16 +593,36 @@ fn retire(dir: &Path, hash: &[u8; 32]) -> io::Result<Cleanup> {
         result => drop(result?),
     }
     if let Err(error) = fs::remove_file(&path) {
-        if !matches!(error.raw_os_error(), Some(5 | 32 | 1224)) { return Err(error); }
-        let last = LastFile { id: nonce()?, hash: *hash, other_files: false };
-        let retired = last.path(dir);
-        verified(&path, hash)?;
-        if unsafe { MoveFileExW(wide(path.as_os_str()).as_ptr(), wide(retired.as_os_str()).as_ptr(), 0) } == 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(routeleap_install_fixture)]
+        return Err(error);
+        #[cfg(not(routeleap_install_fixture))]
+        {
+            if !matches!(error.raw_os_error(), Some(5 | 32 | 1224)) {
+                return Err(error);
+            }
+            let last = LastFile {
+                id: nonce()?,
+                hash: *hash,
+                other_files: false,
+            };
+            let retired = last.path(dir);
+            verified(&path, hash)?;
+            if unsafe {
+                MoveFileExW(
+                    wide(path.as_os_str()).as_ptr(),
+                    wide(retired.as_os_str()).as_ptr(),
+                    0,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let pin = verified(&retired, hash)?;
+            if running_image(&pin).is_ok() {
+                return Ok(Cleanup::Pending(last));
+            }
+            return Ok(last.defer());
         }
-        let pin = verified(&retired, hash)?;
-        if running_image(&pin).is_ok() { return Ok(Cleanup::Pending(last)); }
-        return Ok(last.defer());
     }
     Ok(Cleanup::Done)
 }

@@ -3,6 +3,7 @@
 use super::{profiles::Locked, secrets::Sensitive};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::BuildHasher,
     io,
     sync::{LazyLock, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -12,7 +13,7 @@ use std::{
 mod apps;
 #[path = "routing/context.rs"]
 mod context;
-pub(crate) use context::{Scope, external_allowed};
+pub(crate) use context::{Scope, external_allowed, observable, route_allowed};
 use apps::{Binding, Kind};
 pub use apps::{Digest, Install, Key, add_app, all_matches, app_identity, app_installation, change_row, exclude_all, needs_original, rebind};
 pub(crate) use apps::remember_app;
@@ -28,10 +29,11 @@ const CRITICAL: &[&str] = &[
     "akbank.com", "yapikredi.com.tr", "halkbank.com.tr", "vakifbank.com.tr", "teb.com.tr",
     "denizbank.com", "qnb.com.tr", "ing.com.tr", "kuveytturk.com.tr", "albaraka.com.tr",
     "ziraatkatilim.com.tr", "vakifkatilim.com.tr", "turkiyefinans.com.tr", "enpara.com",
-    "example.com",
+    ADAPTER_CONTROL,
 ];
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static RESET: AtomicU64 = AtomicU64::new(0);
+static DISCORD_ALIASES: AtomicU64 = AtomicU64::new(0);
 static ACKNOWLEDGED: AtomicU64 = AtomicU64::new(0);
 static DATA_ID: AtomicU64 = AtomicU64::new(0);
 static VIEW_ID: AtomicU64 = AtomicU64::new(0);
@@ -136,21 +138,161 @@ static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
         .unwrap_or_else(|e| State { error: Some(e.kind()), ..State::default() });
     RwLock::new(state)
 });
+// The controller consumes a global watermark. DNS, probes and leases instead
+// compare the last relevant edit, including tombstones for remove + re-add.
+// Store only session-local keyed tags, not a log of deleted names or queries.
+const EDIT_LIMIT: usize = 8192;
+#[derive(Default)]
+struct Edits {
+    salt: std::hash::RandomState,
+    exact: BTreeMap<u64, u64>,
+    trees: BTreeMap<u64, u64>,
+    labels: BTreeMap<u64, u64>,
+    installs: BTreeMap<Digest, u64>,
+    loaded: u64,
+    automatic: u64,
+    pinned: BTreeSet<u64>,
+    pinned_trees: BTreeSet<u64>,
+}
+
+impl Edits {
+    fn site(&self, mut name: &str) -> u64 {
+        if self.automatic == 0 && self.exact.is_empty() && self.trees.is_empty() {
+            return self.loaded;
+        }
+        let tag = self.salt.hash_one(name);
+        let mut last = self.exact.get(&tag).copied().unwrap_or(self.loaded);
+        let mut pinned = self.pinned.contains(&tag);
+        if !self.trees.is_empty() || !self.pinned_trees.is_empty() {
+            let mut part = tag;
+            loop {
+                last = last.max(self.trees.get(&part).copied().unwrap_or(0));
+                pinned |= self.pinned_trees.contains(&part);
+                let Some((_, rest)) = name.split_once('.') else {
+                    break;
+                };
+                name = rest;
+                part = self.salt.hash_one(name);
+            }
+        }
+        if pinned {
+            last
+        } else {
+            last.max(self.automatic)
+        }
+    }
+
+    fn app(&self, label: &str, id: &Digest) -> u64 {
+        self.automatic
+            .max(self.installs.get(id).copied().unwrap_or(self.loaded))
+            .max(
+                self.labels
+                    .get(&self.salt.hash_one(label))
+                    .copied()
+                    .unwrap_or(0),
+            )
+    }
+
+    fn record(&mut self, old: &State, new: &State, retire: Option<&Key>, rev: u64) {
+        if old.learning != new.learning {
+            // A learned name can become required between toggles without a
+            // preference edit. Freeze its existing stamp, never roll it back.
+            for name in &new.sites {
+                let last = self.site(name);
+                if last == self.automatic && last != 0 {
+                    self.exact.insert(self.salt.hash_one(name), last);
+                }
+            }
+            self.pinned = new
+                .sites
+                .iter()
+                .chain(&new.manual_sites)
+                .map(|n| self.salt.hash_one(n))
+                .collect();
+            self.pinned_trees = new
+                .scopes
+                .iter()
+                .chain(&new.direct_sites)
+                .map(|n| self.salt.hash_one(n))
+                .collect();
+            self.automatic = rev;
+        }
+        for name in old.manual_sites.symmetric_difference(&new.manual_sites) {
+            self.exact.insert(self.salt.hash_one(name), rev);
+        }
+        for name in old
+            .scopes
+            .symmetric_difference(&new.scopes)
+            .chain(old.direct_sites.symmetric_difference(&new.direct_sites))
+        {
+            self.trees.insert(self.salt.hash_one(name), rev);
+        }
+        for label in old.direct_apps.symmetric_difference(&new.direct_apps) {
+            self.labels.insert(self.salt.hash_one(label), rev);
+        }
+        for (id, app) in &old.apps {
+            if new.apps.get(id) != Some(app) {
+                self.installs.insert(*id, rev);
+            }
+        }
+        for id in new.apps.keys() {
+            if !old.apps.contains_key(id) {
+                self.installs.insert(*id, rev);
+            }
+        }
+        if let Some(key) = retire {
+            if let Some(id) = key.hash {
+                self.installs.insert(id, rev);
+            } else if key.app {
+                self.labels.insert(self.salt.hash_one(&key.name), rev);
+            } else {
+                self.exact.insert(self.salt.hash_one(&key.name), rev);
+            }
+        }
+        if self.exact.len() + self.trees.len() + self.labels.len() + self.installs.len()
+            >= EDIT_LIMIT
+        {
+            // Forgetting individual tombstones would let a pre-edit result
+            // match again. Start every target at this edit's newer fence.
+            *self = Self {
+                loaded: rev,
+                ..Default::default()
+            };
+        }
+    }
+}
+
 // Coalesce edits until the split controller consumes them. A removed live
 // lease need not have a corresponding row in the encrypted store.
 #[derive(Default)]
 pub(crate) struct Retirements {
     sites: BTreeSet<String>,
     scopes: BTreeSet<String>,
+    excluded: BTreeSet<String>,
+    pub labels: BTreeSet<String>,
     pub apps: BTreeSet<Digest>,
 }
 
 impl Retirements {
     fn allows(&self, state: &State, name: &str) -> bool {
-        if self.sites.contains(name) || is_direct(state, name, false) { return false; }
-        if state.learning && self.scopes.is_empty() { return true; }
-        state.sites.contains(name) || forced_in(state, name)
-            || (state.learning && !in_scope(&self.scopes, name))
+        if self.removed_site(name) || is_direct(state, name, false) {
+            return false;
+        }
+        if !self.scopes.is_empty() && in_scope(&self.scopes, name) {
+            // A recreated scope is not continuous consent. An independent
+            // child rule, however, did not disappear with the parent.
+            return state.sites.contains(name)
+                || state.manual_sites.contains(name)
+                || state.scopes.difference(&self.scopes).any(|root| {
+                    name.strip_suffix(root.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+                });
+        }
+        state.learning || state.sites.contains(name) || forced_in(state, name)
+    }
+
+    pub(crate) fn removed_site(&self, name: &str) -> bool {
+        self.sites.contains(name) || (!self.excluded.is_empty() && in_scope(&self.excluded, name))
     }
 
     pub(crate) fn allows_site(&self, name: &str) -> bool {
@@ -163,11 +305,35 @@ struct Live {
     proof: Option<Instant>,
     rows: Vec<Route>,
     retired: Retirements,
+    edits: Edits,
+    discord: Option<(Digest, Digest)>,
 }
 
 impl Live {
     fn contains(&self, key: &Key) -> bool {
         self.rows.iter().any(|r| r.active && r.app == key.app && r.hash == key.hash && r.name == key.name)
+    }
+
+    fn retire_exclusions(&mut self, old: &State, new: &State) {
+        self.retired
+            .excluded
+            .extend(new.direct_sites.difference(&old.direct_sites).cloned());
+        self.retired
+            .labels
+            .extend(new.direct_apps.difference(&old.direct_apps).cloned());
+        self.retired
+            .apps
+            .extend(new.apps.iter().filter_map(|(&id, app)| {
+                (app.kind == Kind::Direct && old.apps.get(&id) != Some(app)).then_some(id)
+            }));
+        self.rows.retain(|row| {
+            if row.app {
+                !self.retired.labels.contains(&row.name)
+                    && !row.hash.is_some_and(|id| self.retired.apps.contains(&id))
+            } else {
+                !self.retired.removed_site(&row.name)
+            }
+        });
     }
 
     fn retire(&mut self, key: Key, scoped: bool, state: &State) {
@@ -186,6 +352,72 @@ impl Live {
 
 static VIEW: LazyLock<RwLock<Live>> = LazyLock::new(Default::default);
 
+// A worker can replace or retire a DNS alias between desktop heartbeats,
+// without changing either the user's preferences or the network epoch.
+pub(crate) fn invalidate_discord_alias() {
+    DISCORD_ALIASES.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn discord_revisions() -> (u64, u64, u64) {
+    let (preferences, network) = revisions();
+    (
+        preferences,
+        network,
+        DISCORD_ALIASES.load(Ordering::Acquire),
+    )
+}
+
+pub(crate) fn discord_installation() -> Option<(Digest, Digest)> {
+    VIEW.read().unwrap_or_else(|e| e.into_inner()).discord
+}
+
+#[cfg(feature = "desktop")]
+pub fn set_discord_installation(identity: Option<(Digest, Digest)>) {
+    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
+    if view.discord != identity {
+        view.discord = identity;
+        invalidate_discord_alias();
+    }
+}
+
+pub(crate) fn target_revisions(name: &str) -> (u64, u64) {
+    let view = VIEW.read().unwrap_or_else(|e| e.into_inner());
+    (view.edits.site(name), RESET.load(Ordering::Acquire))
+}
+
+fn continuing_route(name: &str, watermark: (u64, u64)) -> bool {
+    let state = STATE.read().unwrap_or_else(|e| e.into_inner());
+    let view = VIEW.read().unwrap_or_else(|e| e.into_inner());
+    let epoch = (view.edits.site(name), RESET.load(Ordering::Acquire));
+    view.continuing(&state, name, watermark, epoch)
+}
+
+impl Live {
+    fn continuing(
+        &self,
+        state: &State,
+        name: &str,
+        watermark: (u64, u64),
+        epoch: (u64, u64),
+    ) -> bool {
+        epoch.1 == watermark.1
+            && epoch.0 <= watermark.0
+            && !is_direct(state, name, false)
+            && (state.sites.contains(name)
+                || state.manual_sites.contains(name)
+                || in_scope(&state.scopes, name)
+                || self
+                    .rows
+                    .iter()
+                    .any(|row| !row.app && row.active && row.name == name))
+    }
+}
+
+pub(crate) fn app_current(watermark: (u64, u64), label: &str, id: &Digest) -> bool {
+    let view = VIEW.read().unwrap_or_else(|e| e.into_inner());
+    watermark.1 == RESET.load(Ordering::Acquire) && view.edits.app(label, id) <= watermark.0
+}
+
 pub(crate) fn take_retirements() -> ((u64, u64), Retirements) {
     let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
     (revisions(), std::mem::take(&mut view.retired))
@@ -201,16 +433,16 @@ struct FlowView {
 static FLOWS: LazyLock<RwLock<FlowView>> = LazyLock::new(Default::default);
 
 pub fn flow_status(name: &str) -> Option<&'static str> {
-    use std::hash::BuildHasher;
     let flows = FLOWS.read().unwrap_or_else(|e| e.into_inner());
     let &(epoch, status) = flows.rows.get(&flows.salt.hash_one(name))?;
-    (epoch == revisions()).then_some(status)
+    (epoch == target_revisions(name)).then_some(status)
 }
 
 pub(crate) fn observe_flow(epoch: (u64, u64), name: &str, status: &'static str) {
-    use std::hash::BuildHasher;
     let mut flows = FLOWS.write().unwrap_or_else(|e| e.into_inner());
-    if epoch != revisions() { return; }
+    if epoch != target_revisions(name) {
+        return;
+    }
     let id = flows.salt.hash_one(name);
     if flows.rows.len() >= 2048 && !flows.rows.contains_key(&id) {
         flows.rows.pop_first();
@@ -262,17 +494,23 @@ pub fn snapshot() -> Snapshot {
 }
 
 impl Route {
+    pub fn is_saved(&self) -> bool {
+        let state = STATE.read().unwrap_or_else(|e| e.into_inner());
+        if !self.app {
+            state.manual_sites.contains(&self.name) || state.sites.contains(&self.name)
+        } else if let Some(id) = self.hash {
+            state
+                .apps
+                .get(&id)
+                .is_some_and(|a| a.kind != Kind::Direct && a.name == self.name)
+        } else {
+            state.learned.contains_key(&(true, self.name.clone()))
+        }
+    }
+
     pub fn key(&self) -> Key {
         Key { name: self.name.clone(), app: self.app, hash: self.hash }
     }
-}
-
-pub(crate) fn publish(proof: Option<Instant>, routes: Vec<Route>) {
-    if proof.is_none() && routes.is_empty() {
-        FLOWS.write().unwrap_or_else(|e| e.into_inner()).rows.clear();
-    }
-    *VIEW.write().unwrap_or_else(|e| e.into_inner()) = Live { proof, rows: routes, ..Live::default() };
-    VIEW_ID.fetch_add(1, Ordering::Release);
 }
 
 pub(crate) fn publish_current(generation: (u64, u64), proof: Option<Instant>, routes: Vec<Route>) {
@@ -518,22 +756,28 @@ fn transaction(preferences: bool, retire: Option<Key>,
     let live = retire.as_ref().is_some_and(|key| VIEW.read().unwrap_or_else(|e| e.into_inner()).contains(key));
     let scoped = retire.as_ref().is_some_and(|key| !key.app && state.scopes.contains(&key.name));
     let mut next = state.clone();
-    if f(&mut next, live)? {
+    let changed = f(&mut next, live)?;
+    if changed {
         next.reindex();
         save(&Locked::open()?, &next)?;
-        *state = next;
         DATA_ID.fetch_add(1, Ordering::Release);
     } else if !live {
         return Ok(());
     }
-    if let Some(key) = retire {
-        // Serialize the revision fence with publish_current, including the
-        // live-only case where no durable bytes needed replacement.
+    if preferences {
+        // Serialize the fence and retirements with publication. Never advance
+        // an edit stamp on failed persistence or ordinary learned evidence.
         let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
-        view.retire(key, scoped, &state);
-        REVISION.fetch_add(1, Ordering::Release);
-    } else if preferences {
-        REVISION.fetch_add(1, Ordering::Release);
+        let revision = REVISION.load(Ordering::Relaxed) + 1;
+        view.edits.record(&state, &next, retire.as_ref(), revision);
+        view.retire_exclusions(&state, &next);
+        if let Some(key) = retire {
+            view.retire(key, scoped, &next);
+        }
+        REVISION.store(revision, Ordering::Release);
+    }
+    if changed {
+        *state = next;
     }
     VIEW_ID.fetch_add(1, Ordering::Release);
     Ok(())
@@ -544,7 +788,11 @@ pub(crate) fn reload() -> io::Result<()> {
     let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     *state = load(&Locked::open()?)?;
     DATA_ID.fetch_add(1, Ordering::Release);
-    REVISION.fetch_add(1, Ordering::Release);
+    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
+    view.edits = Edits {
+        loaded: REVISION.fetch_add(1, Ordering::Release) + 1,
+        ..Default::default()
+    };
     VIEW_ID.fetch_add(1, Ordering::Release);
     Ok(())
 }
@@ -607,10 +855,36 @@ pub fn manual_sites() -> Vec<String> {
     STATE.read().unwrap_or_else(|e| e.into_inner()).manual_sites.iter().cloned().collect()
 }
 
-pub(crate) fn selected_apps() -> Vec<(String, Digest)> {
-    let state = STATE.read().unwrap_or_else(|e| e.into_inner());
-    state.apps.iter().filter(|(_, a)| a.kind != Kind::Direct && !is_direct(&state, &a.name, true))
-        .map(|(&id, a)| (a.name.clone(), id)).collect()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppRule {
+    Manual,
+    Learned,
+}
+
+impl State {
+    fn selected_apps(&self) -> BTreeMap<Digest, AppRule> {
+        self.apps
+            .iter()
+            .filter_map(|(&id, app)| {
+                if is_direct(self, &app.name, true) {
+                    return None;
+                }
+                let rule = match app.kind {
+                    Kind::Manual => AppRule::Manual,
+                    Kind::Learned => AppRule::Learned,
+                    Kind::Direct => return None,
+                };
+                Some((id, rule))
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn selected_apps() -> BTreeMap<Digest, AppRule> {
+    STATE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .selected_apps()
 }
 
 pub(crate) fn exact_exclusions() -> BTreeSet<Digest> {
@@ -723,10 +997,12 @@ pub fn reset(preview: ResetPreview) -> io::Result<u64> {
     let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     check(&state)?;
     state.reset_learned(&Locked::open()?, preview)?;
+    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
     let epoch = RESET.fetch_add(1, Ordering::AcqRel) + 1;
     DATA_ID.fetch_add(1, Ordering::Release);
     REVISION.fetch_add(1, Ordering::Release);
-    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
+    view.edits = Edits::default();
+    view.proof = None;
     view.rows.clear();
     view.retired = Retirements::default();
     VIEW_ID.fetch_add(1, Ordering::Release);
@@ -780,7 +1056,7 @@ pub(crate) fn remember_verified(name: &str, reason: &'static str, generation: (u
     {
         let state = STATE.read().unwrap_or_else(|e| e.into_inner());
         check(&state)?;
-        if generation != revisions() { return Ok(()); }
+        if generation != target_revisions(&name) { return Ok(()); }
         if is_direct(&state, &name, app) { return Err(io::ErrorKind::PermissionDenied.into()); }
         if state.manual_sites.contains(&name) { return Ok(()); }
         if state.learned.get(&(app, name.clone())).is_some_and(|r|
@@ -789,7 +1065,10 @@ pub(crate) fn remember_verified(name: &str, reason: &'static str, generation: (u
         }
     }
     mutate(false, |state| {
-        if generation != revisions() || !state.learning || state.manual_sites.contains(&name) {
+        if generation != target_revisions(&name)
+            || !state.learning
+            || state.manual_sites.contains(&name)
+        {
             return Ok(false);
         }
         if is_direct(state, &name, app) { return Err(io::ErrorKind::PermissionDenied.into()); }
@@ -803,9 +1082,20 @@ pub(crate) fn remember_verified(name: &str, reason: &'static str, generation: (u
 }
 
 pub(crate) fn network_changed() {
+    let _state = STATE.write().unwrap_or_else(|e| e.into_inner());
+    FLOWS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .rows
+        .clear();
+    let mut view = VIEW.write().unwrap_or_else(|e| e.into_inner());
     RESET.fetch_add(1, Ordering::AcqRel);
     REVISION.fetch_add(1, Ordering::Release);
-    publish(None, Vec::new());
+    *view = Live {
+        discord: view.discord,
+        ..Live::default()
+    };
+    VIEW_ID.fetch_add(1, Ordering::Release);
 }
 
 pub(crate) fn revisions() -> (u64, u64) {
@@ -820,6 +1110,23 @@ fn is_direct(state: &State, name: &str, app: bool) -> bool {
         let Some((_, rest)) = part.split_once('.') else { return false };
         part = rest;
     }
+}
+
+// The fixed adapter control is intentionally protected against tunneling.
+// That is not a user veto on a separately authorized direct measurement.
+pub(crate) const ADAPTER_CONTROL: &str = "example.com";
+
+impl State {
+    fn control_eligible(&self) -> bool {
+        !in_scope(&self.direct_sites, ADAPTER_CONTROL)
+            && !self.sites.contains(ADAPTER_CONTROL)
+            && !self.manual_sites.contains(ADAPTER_CONTROL)
+            && !in_scope(&self.scopes, ADAPTER_CONTROL)
+    }
+}
+
+pub(crate) fn control_eligible() -> bool {
+    STATE.read().is_ok_and(|s| s.control_eligible())
 }
 
 pub(crate) fn direct(name: &str) -> bool {

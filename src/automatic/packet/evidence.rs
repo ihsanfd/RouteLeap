@@ -24,6 +24,8 @@ struct Answer {
     ip: Ipv4Addr,
     interface: u64,
     until: u64,
+    // Invalidated answers remain shared-address vetoes until original TTL.
+    issuer: Option<u64>,
 }
 // Modern TLS key shares often put SNI in the second TCP segment. Retain
 // only contiguous, strictly bounded prefixes of an initial handshake.
@@ -121,6 +123,27 @@ impl Evidence {
         self.prefixes.clear();
         self.seen.clear();
         self.signals.clear();
+    }
+
+    pub(in crate::automatic) fn apps_changed(&mut self, ids: &[u64]) {
+        self.retain_apps(|app| !ids.contains(&app) && owner::evidence_member(app));
+    }
+
+    fn retain_apps(&mut self, current: impl Fn(u64) -> bool) {
+        // Zero covers site-only and unattributed observations. Prefixes have
+        // no verified owner yet. Neither can safely cross an app policy edit.
+        let keep = |app| app != 0 && current(app);
+        self.queries.retain(|q| keep(q.app));
+        for answer in &mut self.answers {
+            if !answer.issuer.is_some_and(keep) {
+                answer.issuer = None;
+            }
+        }
+        self.attempts.retain(|a| keep(a.app));
+        self.transports.retain(|a| keep(a.app));
+        self.prefixes.clear();
+        self.seen.retain(|s| keep(s.app));
+        self.signals.retain(|s| keep(s.app));
     }
 
     pub(in crate::automatic) fn set_rule(&mut self, slot: u16, name: Option<&str>) {
@@ -415,17 +438,25 @@ impl Evidence {
             if !q.controller && known_block_page(IpAddr::V4(addr)) {
                 self.emit(now, &q.name, q.app, addr, 1);
             }
-            if ttl != 0 && !self
+            if ttl == 0 {
+                continue;
+            }
+            if let Some(answer) = self
                 .answers
-                .iter()
-                .any(|a| a.name == q.name && a.ip == addr && a.interface == interface)
-                && self.answers.len() < LIMIT
+                .iter_mut()
+                .find(|a| a.name == q.name && a.ip == addr && a.interface == interface)
             {
+                if answer.issuer.is_none() || now >= answer.until {
+                    answer.issuer = Some(q.app);
+                    answer.until = now.saturating_add(ttl);
+                }
+            } else if self.answers.len() < LIMIT {
                 self.answers.push(Answer {
                     name: q.name.clone(),
                     ip: addr,
                     interface,
                     until: now.saturating_add(ttl),
+                    issuer: Some(q.app),
                 });
             }
         }
@@ -619,11 +650,11 @@ impl Evidence {
                 let collision = self
                     .answers
                     .iter()
-                    .any(|v| v.interface == interface && v.ip == addr && v.name == a.name)
+                    .any(|v| v.issuer.is_some() && v.interface == interface && v.ip == addr && v.name == a.name)
                     && self
                         .answers
                         .iter()
-                        .any(|v| v.interface == interface && v.ip == addr && v.name != a.name);
+                        .any(|v| v.issuer.is_some() && v.interface == interface && v.ip == addr && v.name != a.name);
                 if collision {
                     self.emit(now, &a.name, a.app, addr, 1);
                 }
@@ -667,7 +698,7 @@ impl Evidence {
             a.interface == interface && a.ip == ip && now < a.until
         });
         let Some(answer) = answers.next() else { return };
-        if answers.any(|a| a.name != answer.name) {
+        if answer.issuer.is_none() || answers.any(|a| a.name != answer.name) {
             return;
         }
         let Some(who) = owner::identify(tuple) else { return };
@@ -693,7 +724,9 @@ impl Evidence {
                     let mut names = answers.iter().filter(|answer| {
                         answer.ip == ip && answer.interface == a.interface && now < answer.until
                     });
-                    if names.next().is_some_and(|answer| answer.name == a.name)
+                    if names
+                        .next()
+                        .is_some_and(|answer| answer.issuer.is_some() && answer.name == a.name)
                         && names.all(|answer| answer.name == a.name)
                     {
                         stalled.push((a.name.clone(), a.app, ip, 3));

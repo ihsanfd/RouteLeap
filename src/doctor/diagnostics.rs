@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Measurements are process-local and scoped to one network and session. The
 //! local path has no ordinary name lookup and does not enqueue a tunnel probe.
-use super::{Duration, Instant, Status, changed, comparison::{self, Batch, Path, Round, Scope}, io, state, trace};
+use super::{
+    Duration, Instant, Status, changed,
+    comparison::{self, Batch, Round, Scope},
+    io, state, trace,
+};
 use crate::automatic::{self, nrpt};
 use std::fmt::Write;
 use windows_sys::Win32::Foundation::{
@@ -29,7 +33,14 @@ impl<T> Timed<T> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowsDns { Resolved, Denied, NoReply, Failed, Unsafe }
+pub enum WindowsDns {
+    Resolved,
+    Denied,
+    NoReply,
+    Failed,
+    Unsafe,
+    Negative,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Https { Verified, Denied, NoReply, Tcp, Tls, Redirect, HttpError, Invalid, Challenge }
 impl Https {
@@ -74,6 +85,12 @@ fn line<T>(
 }
 
 impl WindowsDns {
+    pub(super) fn lookup_failed(self) -> bool {
+        matches!(self, Self::NoReply | Self::Failed)
+    }
+    fn is_error(self) -> bool {
+        !matches!(self, Self::Resolved | Self::Negative)
+    }
     pub(super) fn label(self, en: bool) -> &'static str {
         match self {
             Self::Resolved => tr(en, "çözüldü", "resolved"),
@@ -81,6 +98,7 @@ impl WindowsDns {
             Self::NoReply => tr(en, "yanıt yok", "no reply"),
             Self::Failed => tr(en, "çözülemedi", "lookup failed"),
             Self::Unsafe => tr(en, "uygun genel adres yok", "no safe public answer"),
+            Self::Negative => tr(en, "ad veya kayıt yok", "no such name or record"),
         }
     }
 }
@@ -104,7 +122,7 @@ impl NetworkChecks {
     fn record_dns(&mut self, dns: Timed<WindowsDns>) {
         self.windows_dns = Some(dns);
         self.internet = None;
-        if dns.outcome != WindowsDns::Resolved {
+        if dns.outcome.is_error() {
             self.last_failure = Some(dns.with(NetworkFailure::Dns(dns.outcome)));
         }
     }
@@ -116,28 +134,50 @@ impl NetworkChecks {
         }
     }
 
-    fn apply(&mut self, round: Round) {
+    fn apply(&mut self, round: &Round) {
         let rows = &round.rows;
-        let best = rows.iter().filter(|s| s.dns.is_some()).max_by_key(|s| {
-            (s.verified(), s.resolved(), s.path == Path::Direct, s.dns.unwrap().at)
-        });
-        let Some(best) = best else { return };
-        self.record_dns(best.dns.unwrap());
+        let best = rows
+            .iter()
+            .filter_map(|s| Some((s, s.dns?)))
+            .max_by_key(|(s, d)| {
+                (
+                    s.verified(),
+                    s.resolved(),
+                    d.outcome.lookup_failed(),
+                    d.outcome.is_error(),
+                    s.path == comparison::Path::Direct,
+                    d.at,
+                )
+            });
+        let Some((best, dns)) = best else { return };
+        self.record_dns(dns);
         if let Some(h) = best.https { self.record_https(h); }
-        self.direct_pair = (0..2).any(|f| round.pair(f).iter().all(|s| s.path == Path::Direct && s.verified()));
-        self.mixed = rows.iter().any(|s| s.verified()) && rows.iter().any(|s| s.dns.is_some() && !s.verified());
-        self.transport_loss = !rows.iter().any(|s| s.verified()) && (0..2).any(|f| {
-            round.pair(f).iter().all(|s| s.resolved() && s.https.is_some_and(|h| matches!(h.outcome, Https::Tcp | Https::NoReply)))
-        });
+        self.direct_pair = (0..2).any(|f| round.direct(f));
+        self.mixed = round.mixed();
+        self.transport_loss = !best.verified() && (0..2).any(|f| round.transport_loss(f));
         for row in rows {
-            let failure = row.dns.filter(|d| d.outcome != WindowsDns::Resolved).map(|d| d.with(NetworkFailure::Dns(d.outcome)))
-                .or_else(|| row.https.filter(|h| !h.outcome.verified()).map(|h| h.with(NetworkFailure::Control(h.outcome))));
-            if let Some(f) = failure && self.last_failure.is_none_or(|old| f.at >= old.at) { self.last_failure = Some(f); }
+            let failure = row
+                .dns
+                .filter(|d| d.outcome.is_error())
+                .map(|d| d.with(NetworkFailure::Dns(d.outcome)))
+                .or_else(|| {
+                    row.https
+                        .filter(|h| !h.outcome.verified())
+                        .map(|h| h.with(NetworkFailure::Control(h.outcome)))
+                });
+            if let Some(f) = failure
+                && self.last_failure.is_none_or(|old| f.at >= old.at)
+            {
+                self.last_failure = Some(f);
+            }
         }
     }
 
     pub fn problem(&self) -> bool {
-        self.transport_loss || self.windows_dns.is_some_and(|dns| dns.outcome != WindowsDns::Resolved)
+        self.transport_loss
+            || self
+                .windows_dns
+                .is_some_and(|dns| dns.outcome.lookup_failed())
     }
 
     pub fn detail(&self, en: bool) -> &'static str {
@@ -149,6 +189,11 @@ impl NetworkChecks {
             Some(WindowsDns::NoReply) => tr(en, "DNS yanıt vermiyor", "DNS not responding"),
             Some(WindowsDns::Failed) => tr(en, "DNS çözülemedi", "DNS lookup failed"),
             Some(WindowsDns::Unsafe) => tr(en, "DNS yanıtı uygun değil", "DNS answer unusable"),
+            Some(WindowsDns::Negative) => tr(
+                en,
+                "İstenen DNS kaydı yok",
+                "Requested DNS record not found",
+            ),
             _ => match self.internet.map(|h| h.outcome) {
                 Some(Https::Verified) => tr(en, "HTTPS başarılı · yol belirsiz", "HTTPS OK · path unknown"),
                 Some(_) => tr(en, "HTTPS doğrulanamadı", "HTTPS not verified"),
@@ -160,6 +205,13 @@ impl NetworkChecks {
     pub fn description(&self, en: bool) -> String {
         let mut report = format!("{} {} · {} {}", tr(en, "Ağ", "Network"), self.network,
             tr(en, "ölçüm dönemi", "generation"), self.generation);
+        if self.mixed {
+            report.push_str(tr(
+                en,
+                "\r\nBazı kontroller başarısız; genel kesinti doğrulanmadı.",
+                "\r\nSome checks failed; a general outage is not confirmed.",
+            ));
+        }
         line(&mut report, en, "Windows DNS", self.windows_dns, WindowsDns::label);
         line(&mut report, en, tr(en, "HTTPS (yol belirsiz)", "HTTPS (path unknown)"),
             self.internet, Https::label);
@@ -305,6 +357,54 @@ impl Local {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode { Local, Network }
+// The displayed best answer and historical last failure cannot establish
+// whether both controls agreed on the same address family in this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Control {
+    Opposed,
+    Corroborated,
+    Unknown,
+}
+
+impl Control {
+    pub(crate) fn from_round(
+        round: &Round,
+        failed: usize,
+        fresh: &dyn Fn(Instant) -> bool,
+    ) -> Self {
+        let recent = |s: &comparison::Sample| {
+            s.dns.is_some_and(|d| fresh(d.at)) && s.https.is_none_or(|h| fresh(h.at))
+        };
+        let other = 1 - failed;
+        if round.direct(other) && round.pair(other).iter().all(recent) {
+            Self::Opposed
+        } else if (round.dns_loss(failed) || round.transport_loss(failed))
+            && round.pair(failed).iter().all(recent)
+            && !round.pair(other).iter().any(|s| s.verified() && recent(s))
+        {
+            Self::Corroborated
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn admitted(self, measured: u64, generation: u64, current: impl FnOnce() -> bool) -> Self {
+        if self != Self::Unknown && measured == generation && current() {
+            self
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub(crate) fn outage(self, strong: bool, offline: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Opposed => false,
+            Self::Corroborated => true,
+            Self::Unknown => strong || offline(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Overview {
     pub(super) visible: bool,
@@ -312,12 +412,14 @@ pub(super) struct Overview {
     local: Option<Local>,
     checks: NetworkChecks,
     previous: Option<NetworkChecks>,
+    active: Option<(Scope, Round)>,
 }
 impl Overview {
     pub(super) fn invalidate(&mut self, network: u64) {
         self.running = None;
         self.local = None;
         self.previous = None;
+        self.active = None;
         self.checks = NetworkChecks {
             network, generation: self.checks.generation.wrapping_add(1), ..Default::default()
         };
@@ -345,22 +447,31 @@ impl Overview {
         self.checks.generation == generation && self.running == Some(mode)
     }
 
-    fn measured(&mut self, round: Round) {
+    fn measured(&mut self, round: Round, scope: Option<Scope>) {
         self.previous = None;
-        self.checks.apply(round);
+        self.checks.apply(&round);
+        self.active = scope.map(|s| (s, round));
     }
 
-    fn finish_network(&mut self, generation: u64, result: io::Result<Option<Round>>) -> io::Result<Round> {
-        if !self.current(generation, Mode::Network) { return Err(io::ErrorKind::Interrupted.into()); }
+    fn finish_network(
+        &mut self,
+        generation: u64,
+        scope: Option<Scope>,
+        result: io::Result<Option<Round>>,
+    ) -> io::Result<Round> {
+        if !self.current(generation, Mode::Network) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.running = None;
         match result {
             Ok(Some(round)) if round.measured() => {
-                self.measured(round);
+                self.measured(round, scope);
                 Ok(round)
             }
             missing => {
                 // Keep the dated sample in the report, never as the answer
                 // to this request or as fresh evidence on the home screen.
+                self.active = None;
                 if self.previous.is_none() {
                     let prior = self.checks;
                     self.previous = Some(NetworkChecks { last_failure: None, ..prior });
@@ -415,9 +526,15 @@ impl Overview {
         } else if self.checks.windows_dns.is_none() && self.running.is_none() {
             report.push_str(tr(en, "\r\nİnternet erişimini sınamak için izinli ağ testini seçin.",
                 "\r\nSelect the optional network test to check Internet access."));
-        } else if self.checks.problem() {
+        } else if self.checks.windows_dns.is_some_and(|d| d.outcome.lookup_failed()) {
             report.push_str(tr(en, "\r\nWindows DNS ayarlarını ve yerel yanıtlayıcıyı denetleyin.",
                 "\r\nCheck Windows DNS settings and the local responder."));
+        } else if self.checks.transport_loss {
+            report.push_str(tr(
+                en,
+                "\r\nİki HTTPS hedefi yanıt vermiyor.",
+                "\r\nBoth HTTPS controls unresponsive.",
+            ));
         } else if self.checks.internet.is_some_and(|h| !h.outcome.verified()) {
             report.push_str(tr(en, "\r\nTek hedef hatası kesinti kanıtı değildir. Başka bir hedefle karşılaştırın.",
                 "\r\nOne host failure does not prove an outage. Compare another destination."));
@@ -432,10 +549,33 @@ pub fn network_checks() -> NetworkChecks {
     checks
 }
 
-pub(crate) fn publish(generation: u64, round: Round) {
+pub(crate) fn passive(generation: u64, failed: usize, fresh: &dyn Fn(Instant) -> bool) -> Control {
+    let (scope, measured, result) = {
+        let s = state();
+        let Some((scope, round)) = &s.overview.active else {
+            return Control::Unknown;
+        };
+        (
+            *scope,
+            s.overview.generation(),
+            Control::from_round(round, failed, fresh),
+        )
+    };
+    // Never hold the Doctor lock while reading adapter policy. Recheck the
+    // grant and generation afterwards in case Stop or revocation raced it.
+    result.admitted(measured, generation, || {
+        if !scope.current() {
+            return false;
+        }
+        let s = state();
+        s.connected && s.overview.generation() == generation && scope.live()
+    })
+}
+
+pub(crate) fn publish(generation: u64, round: Round, scope: Option<Scope>) {
     let mut s = state();
     if s.overview.checks.generation == generation && round.measured() {
-        s.overview.measured(round);
+        s.overview.measured(round, scope);
         changed();
     }
 }
@@ -488,11 +628,21 @@ pub fn inspect_local() -> io::Result<()> {
 /// neither probe writes tunnel evidence or changes any route.
 pub fn inspect_network(consent: u64) -> io::Result<()> {
     let (generation, connected) = start(Mode::Network, Some(consent))?;
-    let result = Scope::capture(false).ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))
-        .and_then(|scope| Batch::filtered(scope, connected, || !state().overview.current(generation, Mode::Network)));
+    let scope = Scope::capture(false);
+    let result = scope
+        .ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))
+        .and_then(|scope| {
+            Batch::filtered(scope, connected, || {
+                !state().overview.current(generation, Mode::Network)
+            })
+        });
     let mut s = state();
-    let outcome = s.overview.finish_network(generation, result);
-    if let Ok(round) = &outcome { trace::manual(*round); }
+    let outcome = s
+        .overview
+        .finish_network(generation, scope.filter(|_| connected), result);
+    if let Ok(round) = &outcome {
+        trace::manual(*round);
+    }
     changed();
     outcome.map(|_| ())
 }

@@ -23,9 +23,12 @@ impl Inventory {
         Self::read(dir, None)?.unmodified()
     }
 
-    pub fn verify_disposal(dir: &Path, previous: [u8; 32]) -> io::Result<()> {
-        Self::read(dir, Some(previous))?.unmodified()?;
-        Ok(())
+    pub fn verify_disposal(dir: &Path, previous: [u8; 32]) -> io::Result<Self> {
+        Self::read(dir, Some(previous))?.unmodified()
+    }
+
+    pub fn maintenance_version(self) -> Option<&'static str> {
+        (self.expected == FILES.len()).then_some(self.version)
     }
 
     fn unmodified(self) -> io::Result<Self> {

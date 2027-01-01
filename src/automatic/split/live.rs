@@ -118,13 +118,28 @@ fn cleanup_error(_: io::Error) -> io::Error {
     io::Error::other(super::DesktopIssue::Cleanup)
 }
 
+fn cleanup_failed<T>(result: io::Result<T>) -> io::Error {
+    match result {
+        Ok(_) => io::Error::other(super::DesktopIssue::Cleanup),
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|cause| cause.is::<super::IncompleteCleanup>()) =>
+        {
+            e
+        }
+        Err(e) => io::Error::other(super::IncompleteCleanup(e)),
+    }
+}
+
 fn session(trial: Trial, cancel: &dyn Fn() -> bool, work: impl FnOnce(&mut Worker) -> io::Result<()>) -> io::Result<Stats> {
     guard(trial.deadline)?;
     let mut worker = match Worker::start(Some(trial), cancel) {
         Ok(worker) => worker,
         Err(error) => {
             eprintln!("worker_start_failed={error}");
-            restored(trial.temporary, Instant::now()).map_err(cleanup_error)?;
+            if restored(trial.temporary, Instant::now()).is_err() {
+                return Err(cleanup_failed::<()>(Err(error)));
+            }
             return Err(error);
         }
     };
@@ -146,11 +161,10 @@ fn session(trial: Trial, cancel: &dyn Fn() -> bool, work: impl FnOnce(&mut Worke
         crate::doctor::trace::worker(exited, drained);
     }
     println!("worker_exited={exited} drained_and_wfp_released={drained}");
-    restored(trial.temporary, stop).map_err(cleanup_error)?;
-    let report = terminal.map_err(cleanup_error)?;
-    if !exited || !report.finished {
-        return Err(io::Error::other(super::DesktopIssue::Cleanup));
+    if restored(trial.temporary, stop).is_err() || !exited || !drained {
+        return Err(cleanup_failed(result));
     }
+    let report = terminal.map_err(cleanup_error)?;
     if let Some(counts) = report.stats.bridge {
         tunnel::report(counts);
         println!("WinDivert_WFP_remaining=0");
@@ -160,6 +174,7 @@ fn session(trial: Trial, cancel: &dyn Fn() -> bool, work: impl FnOnce(&mut Worke
     match result {
         Err(e)
             if emergency
+                && e.get_ref().is_none()
                 && matches!(
                     e.kind(),
                     io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe
@@ -298,6 +313,7 @@ fn target(
 
 #[path = "tunnel.rs"]
 mod tunnel;
+pub(super) use tunnel::dns_current;
 pub use tunnel::tunnel_test;
 #[cfg(feature = "desktop")]
 pub use tunnel::{Desktop, cleanup_ready, desktop_ready, reconcile, run_desktop};

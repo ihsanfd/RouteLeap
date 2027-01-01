@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Fixed-size messages carried only by the authenticated supervisor pipes.
+use crate::routing::AppRule;
 use std::{io, net::{IpAddr, Ipv4Addr, Ipv6Addr}};
 
 pub(crate) const SLOTS: usize = 2048;
@@ -358,12 +359,15 @@ pub(crate) enum Change {
     // Absolute GetTickCount64 deadline: IPC stalls cannot add to the proof TTL.
     Answer(u16, IpAddr, u64, u64, u8),
     Remove(u16),
-    Direct(Ipv4Addr, u32, u64),
-    Direct6(Ipv6Addr, u32, u64),
+    // Ordinary observations veto tunneling. Only an explicit rule supplies
+    // an absolute, non-renewable-in-transit GetTickCount64 deadline.
+    Direct(Ipv4Addr, u32, u64, Option<u64>),
+    Direct6(Ipv6Addr, u32, u64, Option<u64>),
+    RevokeDirect(u64),
     Reset,
     Exclude(u16),
     AppException(String, bool),
-    ManualApp([u8; 32], bool),
+    Application([u8; 32], Option<AppRule>),
     ExactException([u8; 32], bool),
     Observe(u64, Option<([u8; 32], u64)>),
     Repair(Option<u16>),
@@ -375,9 +379,14 @@ impl Change {
         b[0] = COMMAND;
         let (op, slot, value) = match self {
             Self::Poll => (0, 0, 0),
-            Self::ManualApp(hash, enabled) => {
+            Self::Application(hash, rule) => {
                 b[12..44].copy_from_slice(hash);
-                (11, u16::from(*enabled), 0)
+                let mode = match rule {
+                    None => 0,
+                    Some(AppRule::Manual) => 1,
+                    Some(AppRule::Learned) => 2,
+                };
+                (11, mode, 0)
             }
             Self::ExactException(hash, enabled) => {
                 b[12..44].copy_from_slice(hash);
@@ -464,18 +473,33 @@ impl Change {
                 b[37] = *source;
                 (19, *slot, *until)
             }
-            Self::Direct6(ip, ttl, tag) => {
-                if !crate::client_hello::public((*ip).into()) || super::known_block_page((*ip).into())
-                    || !(1..=86_400).contains(ttl) { return Err(io::ErrorKind::InvalidInput.into()); }
-                b[12..28].copy_from_slice(&ip.octets());
-                b[28..36].copy_from_slice(&tag.to_le_bytes());
-                (17, 0, u64::from(*ttl))
+            Self::Direct(_, ttl, tag, exception) | Self::Direct6(_, ttl, tag, exception) => {
+                let ip = match self {
+                    Self::Direct(ip, ..) => IpAddr::V4(*ip),
+                    Self::Direct6(ip, ..) => IpAddr::V6(*ip),
+                    _ => unreachable!(),
+                };
+                if !crate::client_hello::public(ip)
+                    || super::known_block_page(ip)
+                    || !(1..=86_400).contains(ttl)
+                    || exception.is_some_and(|end| end == 0 || *tag == 0)
+                {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                b[12..20].copy_from_slice(&tag.to_le_bytes());
+                put_ip(&mut b[20..37], ip);
+                if let Some(end) = exception {
+                    b[37..45].copy_from_slice(&end.to_le_bytes());
+                }
+                (6, u16::from(exception.is_some()), u64::from(*ttl))
+            }
+            Self::RevokeDirect(tag) => {
+                if *tag == 0 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                (21, 0, *tag)
             }
             Self::Remove(slot) => (5, *slot, 0),
-            Self::Direct(ip, ttl, tag) => {
-                b[12..20].copy_from_slice(&tag.to_le_bytes());
-                (6, 0, u64::from(ip.to_bits()) | (u64::from(*ttl) << 32))
-            }
             Self::AppException(name, blocked) => {
                 if !valid_application(name) {
                     return Err(io::ErrorKind::InvalidInput.into());
@@ -510,19 +534,25 @@ impl Change {
         let public = crate::client_hello::public(ip.into()) && !super::known_block_page(ip.into());
         let ip6 = Ipv6Addr::from(<[u8; 16]>::try_from(&b[12..28]).unwrap());
         let public6 = crate::client_hello::public(ip6.into()) && !super::known_block_page(ip6.into());
-        let tag6 = u64::from_le_bytes(b[28..36].try_into().unwrap());
         match b[1] {
             20 if slot < 4 && value == 0 && b[12..29].iter().all(|&v| v == 0) =>
                 Ok(Self::Audit(slot as u8, None)),
             20 if slot < 4 && (1..=65535).contains(&value) =>
                 Ok(Self::Audit(slot as u8, Some((get_ip(&b[12..29])?, value as u16)))),
-            17 if slot == 0 && public6 && (1..=86_400).contains(&value) => Ok(Self::Direct6(ip6, value as u32, tag6)),
+            21 if slot == 0 && value != 0 => Ok(Self::RevokeDirect(value)),
             18 if slot < 4 && value == 0 && ip6.is_unspecified() => Ok(Self::Probe6(slot as u8, None)),
             18 if slot < 4 && public6 && (1..=65535).contains(&value) =>
                 Ok(Self::Probe6(slot as u8, Some((ip6, value as u16)))),
             0 => Ok(Self::Poll),
-            11 if slot <= 1 && value == 0 && b[44..].iter().all(|&v| v == 0) =>
-                Ok(Self::ManualApp(b[12..44].try_into().unwrap(), slot == 1)),
+            11 if value == 0 && b[44..].iter().all(|&v| v == 0) => {
+                let rule = match slot {
+                    0 => None,
+                    1 => Some(AppRule::Manual),
+                    2 => Some(AppRule::Learned),
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                };
+                Ok(Self::Application(b[12..44].try_into().unwrap(), rule))
+            }
             14 if slot <= 1 && value == 0 && b[44..].iter().all(|&v| v == 0) =>
                 Ok(Self::ExactException(b[12..44].try_into().unwrap(), slot == 1)),
             15 if value != 0 && slot <= 1 && b[52..].iter().all(|&v| v == 0)
@@ -560,8 +590,13 @@ impl Change {
                 Ok(Self::Map(slot, ip, (value >> 32) as u32, tag))
             }
             5 => Ok(Self::Remove(slot)),
-            6 if slot == 0 && public && (1..=86_400).contains(&(value >> 32)) => {
-                Ok(Self::Direct(ip, (value >> 32) as u32, tag))
+            6 if slot <= 1 && (1..=86_400).contains(&value) => {
+                let exception =
+                    (slot == 1).then(|| u64::from_le_bytes(b[37..45].try_into().unwrap()));
+                match get_ip(&b[20..37])? {
+                    IpAddr::V4(ip) => Ok(Self::Direct(ip, value as u32, tag, exception)),
+                    IpAddr::V6(ip) => Ok(Self::Direct6(ip, value as u32, tag, exception)),
+                }
             }
             10 if slot <= 1 && value > 0 && value <= MAX_NAME as u64 => {
                 let (name, tail) = b[12..].split_at(value as usize);

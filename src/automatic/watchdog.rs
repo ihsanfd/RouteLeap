@@ -65,11 +65,18 @@ unsafe extern "system" {
 }
 
 #[cfg(feature = "dev-live")]
-fn stop_job(job: HANDLE) -> io::Result<()> {
+pub(super) fn stop_job(job: HANDLE) -> io::Result<()> {
     if unsafe { TerminateJobObject(job, 1) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    wait_job(
+        job,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+}
+
+#[cfg(feature = "dev-live")]
+pub(super) fn wait_job(job: HANDLE, deadline: std::time::Instant) -> io::Result<()> {
     loop {
         let mut info = JobAccounting::default();
         if unsafe {
@@ -96,6 +103,8 @@ fn stop_job(job: HANDLE) -> io::Result<()> {
 
 const READY: u8 = 1;
 #[cfg(feature = "dev-live")]
+pub(super) const NRPT_ACTIVE: *const u16 = windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive");
+#[cfg(feature = "dev-live")]
 pub(super) const NRPT_EFFECTIVE: *const u16 = windows_sys::w!(r"Global\RouteLeap.Packet.NrptEffective");
 #[cfg(feature = "dev-live")]
 pub(super) const NRPT_FAILED: *const u16 = windows_sys::w!(r"Global\RouteLeap.Packet.NrptFailed");
@@ -111,7 +120,7 @@ fn can_arm(automatic: bool, armed: bool, stopping: bool, sent: u64, now: u64) ->
 }
 
 #[cfg(feature = "dev-live")]
-fn marker(name: *const u16) -> io::Result<OwnedHandle> {
+pub(super) fn marker(name: *const u16) -> io::Result<OwnedHandle> {
     let security = super::service::Security::marker()?;
     unsafe {
         windows_sys::Win32::Foundation::SetLastError(0);
@@ -126,6 +135,18 @@ fn marker(name: *const u16) -> io::Result<OwnedHandle> {
         Ok(event)
     }
 }
+#[cfg(feature = "dev-live")]
+fn withdraw(marker: &OwnedHandle, published: &mut bool) -> io::Result<()> {
+    if *published {
+        if unsafe { windows_sys::Win32::System::Threading::ResetEvent(marker.as_raw_handle()) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        *published = false;
+    }
+    Ok(())
+}
+
 pub(super) const STOP_EVENT: *const u16 = windows_sys::w!(r"Global\RouteLeap.Packet.EmergencyStop");
 
 // Called only inside the packet worker, before loading WinDivert or opening
@@ -255,6 +276,12 @@ pub(super) fn require_network(live: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn stop_on_hint(live: bool, level: i32) -> bool {
+    // Still require Internet at admission. Once admitted, desktop uses
+    // actual route and resolver health, not NCSI's independent probe.
+    !(live && cfg!(feature = "desktop")) && !connectivity(live, level)
+}
+
 fn watch_connectivity(live: bool) -> io::Result<()> {
     static LIVE: AtomicBool = AtomicBool::new(false);
     LIVE.store(live, Ordering::Release);
@@ -268,7 +295,7 @@ fn watch_connectivity(live: bool) -> io::Result<()> {
         _: *const std::ffi::c_void,
         hint: NL_NETWORK_CONNECTIVITY_HINT,
     ) {
-        if !connectivity(LIVE.load(Ordering::Acquire), hint.ConnectivityLevel) {
+        if stop_on_hint(LIVE.load(Ordering::Acquire), hint.ConnectivityLevel) {
             STOP.store(true, Ordering::Release);
         }
     }
@@ -326,15 +353,36 @@ pub(crate) fn watchdog() -> io::Result<()> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-     let mut lease =
-         Lease::for_mode(sent, now(), cutoff, selective, automatic).ok_or(io::ErrorKind::TimedOut)?;
-     watch_connectivity(start[0] != 0)?;
-     let mut network = if selective {
-         Some(network::Watch::start()?)
-     } else {
-         None
-     };
-     let mut stamp = [0; 8];
+    let mut lease = Lease::for_mode(sent, now(), cutoff, selective, automatic)
+        .ok_or(io::ErrorKind::TimedOut)?;
+    #[cfg(feature = "desktop")]
+    let mut service = automatic
+        .then(|| super::service::Guardian::bind(now()))
+        .transpose()?;
+    // Extend the worker's existing exclusion through rollback, even on a
+    // worker crash. The watchdog never creates or takes over this mutex.
+    let _exclusion = if selective {
+        let raw = unsafe {
+            windows_sys::Win32::System::Threading::OpenMutexW(
+                0x0010_0000,
+                0,
+                windows_sys::w!(r"Global\RouteLeap.Automatic"),
+            )
+        };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    } else {
+        None
+    };
+    watch_connectivity(start[0] != 0)?;
+    let mut network = if selective {
+        Some(network::Watch::start()?)
+    } else {
+        None
+    };
+    let mut stamp = [0; 8];
     let stop_event = unsafe {
         // The guardian can request a cooperative drain before closing the job.
         let raw = OpenEventW(0x0010_0002, 0, STOP_EVENT); // SYNCHRONIZE | EVENT_MODIFY_STATE
@@ -387,16 +435,37 @@ pub(crate) fn watchdog() -> io::Result<()> {
     })?;
     #[cfg(feature = "dev-live")]
     let mut _nrpt_event: Option<OwnedHandle> = None;
-    #[cfg(feature = "dev-live")]
+    #[cfg(all(feature = "dev-live", not(feature = "desktop")))]
     let mut rollback_failed = None;
     #[cfg(feature = "dev-live")]
     let mut effective = None;
+    #[cfg(feature = "dev-live")]
+    let mut published = false;
     let mut driver_guard = None;
     #[cfg(feature = "dev-live")]
     let acquisition = acquisition.and_then(|driver| {
         driver_guard = driver;
         let rules = if selective {
-            _nrpt_event = Some(marker(windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive"))?);
+            #[cfg(feature = "desktop")]
+            {
+                // SCM created this object before launching the worker and
+                // retains its original handle until orphan recovery finishes.
+                let raw = unsafe {
+                    OpenEventW(
+                        windows_sys::Win32::System::Threading::EVENT_MODIFY_STATE,
+                        0,
+                        NRPT_ACTIVE,
+                    )
+                };
+                if raw.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                _nrpt_event = Some(unsafe { OwnedHandle::from_raw_handle(raw) });
+            }
+            #[cfg(not(feature = "desktop"))]
+            {
+                _nrpt_event = Some(marker(NRPT_ACTIVE)?);
+            }
             let remaining = lease.expires.saturating_sub(now()).min(3_000);
             if remaining == 0 || STOP.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -405,7 +474,10 @@ pub(crate) fn watchdog() -> io::Result<()> {
                 // READY admits the packet loop, not DNS. The panel can now
                 // launch the real resolver, which itself needs that loop.
                 effective = Some(marker(NRPT_EFFECTIVE)?);
-                rollback_failed = Some(marker(NRPT_FAILED)?);
+                #[cfg(not(feature = "desktop"))]
+                {
+                    rollback_failed = Some(marker(NRPT_FAILED)?);
+                }
                 None
             } else {
                 Some(super::nrpt::Rules::install(std::time::Duration::from_millis(remaining))?)
@@ -452,20 +524,31 @@ pub(crate) fn watchdog() -> io::Result<()> {
         if network.as_mut().is_some_and(|watch| watch.changed(now())) {
             break;
         }
+        #[cfg(feature = "desktop")]
+        if service.as_mut().is_some_and(|owner| !owner.alive(now())) {
+            break;
+        }
         #[cfg(feature = "dev-live")]
         if let (Some(marker), Some(rules)) = (&effective, &mut _nrpt) {
-            match rules.installed() {
+            match rules.installed(|| withdraw(marker, &mut published)) {
                 Ok(false) => (),
+                Ok(true) if published => (),
                 Ok(true) => {
                     if stopped(&lease)
-                        || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(
-                            stop_event.as_raw_handle(), 0,
-                        ) } != WAIT_TIMEOUT
+                        || network
+                            .as_mut()
+                            .is_some_and(|watch| watch.changed(now()) || watch.pending())
+                        || unsafe {
+                            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                                stop_event.as_raw_handle(),
+                                0,
+                            )
+                        } != WAIT_TIMEOUT
                         || unsafe { SetEvent(marker.as_raw_handle()) } == 0
                     {
                         break;
                     }
-                    effective = None;
+                    published = true;
                 }
                 Err(_) => break,
             }
@@ -480,10 +563,22 @@ pub(crate) fn watchdog() -> io::Result<()> {
                     || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(
                         stop_event.as_raw_handle(), 0,
                     ) } != WAIT_TIMEOUT;
-                if !can_arm(automatic, _nrpt.is_some(), stopping, sent, now()) {
+                if !can_arm(automatic, _nrpt.is_some(), stopping, sent, now())
+                    || !lease.current(sent)
+                    || network
+                        .as_mut()
+                        .is_some_and(|watch| watch.changed(now()) || watch.pending())
+                {
                     break;
                 }
-                match super::nrpt::Rules::begin_auto() {
+                #[cfg(feature = "desktop")]
+                let id = service
+                    .as_ref()
+                    .ok_or(io::ErrorKind::PermissionDenied)?
+                    .begin();
+                #[cfg(not(feature = "desktop"))]
+                let id = super::nrpt::nonce();
+                match id.and_then(super::nrpt::Rules::begin_auto) {
                     Ok(rules) => _nrpt = Some(rules),
                     Err(_) => break,
                 }
@@ -515,14 +610,12 @@ pub(crate) fn watchdog() -> io::Result<()> {
         }
     }
     #[cfg(feature = "dev-live")]
-    if effective.is_some() {
-        // A pending installer checks this same event immediately before Add.
-        // Also cancel on pipe EOF, lease expiry or network change, not only
-        // when the panel itself requested a stop.
+    if let Some(event) = &effective {
+        let _ = withdraw(event, &mut published);
+        // Stop packet admission and any pending installer immediately, not
+        // after a potentially slow removal. The panel's listener is independent.
         unsafe { SetEvent(stop_event.as_raw_handle()); }
     }
-    // The listener is still running here. Remove automatic DNS interception
-    // before requesting worker shutdown, even when cleanup reports an error.
     #[cfg(feature = "dev-live")]
     let dns_cleanup = if automatic {
         if let Some(rules) = &mut _nrpt {
@@ -547,12 +640,14 @@ pub(crate) fn watchdog() -> io::Result<()> {
     };
     drop(_temporary);
     #[cfg(feature = "dev-live")]
-    if !automatic {
-        if let Some(rules) = &mut _nrpt {
-            rules.cleanup()?;
-        }
+    if !automatic && let Some(rules) = &mut _nrpt {
+        rules.cleanup()?;
     }
-    #[cfg(feature = "dev-live")]
+    // On desktop the dirty nonce remains with SCM on any failure.
+    // Only its final takeover result may then release the waiting panel.
+    #[cfg(feature = "desktop")]
+    dns_cleanup?;
+    #[cfg(all(feature = "dev-live", not(feature = "desktop")))]
     if let Err(error) = dns_cleanup {
         if let Some(marker) = rollback_failed {
             unsafe { SetEvent(marker.as_raw_handle()); }
@@ -562,10 +657,15 @@ pub(crate) fn watchdog() -> io::Result<()> {
     #[cfg(feature = "dev-live")]
     if let Some(marker) = &_nrpt_event {
         // Disappearance alone is not proof: a crashed guardian also loses its handle.
-        // Only the owning guardian can acknowledge its exact tagged DNS rollback.
+        // The guardian can certify its own verified rollback directly.
         if unsafe { SetEvent(marker.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
+    }
+    // Never disarm takeover before the panel's acknowledgement exists.
+    #[cfg(feature = "desktop")]
+    if let Some(owner) = &service {
+        owner.released()?;
     }
     #[cfg(feature = "dev-live")]
     drop(_nrpt_event);

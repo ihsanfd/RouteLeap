@@ -96,25 +96,55 @@ const V041_DESKTOP: [&str; 10] = {
     hashes
 };
 
+const V042_DESKTOP: [&str; 10] = {
+    let mut hashes = V041_DESKTOP;
+    hashes[0] = "808c57eded101c519ef9c3162c6201b26770f1eb9970941259df2fa2f5a3954b";
+    hashes[1] = "414343e4b1a6011ae0a5945474a17cb0134988e34379977b3b4415bc1d49f24b";
+    hashes[9] = "8e3a1aa6f211436f1ec366dc592d71341610f72a8932142cfc8b096318d9a394";
+    hashes
+};
+
+// A signed 0.4.3 candidate was installed before the panel revision.
+// Its exact receipt permits an in-place update, not arbitrary same-version builds.
+const V043_DESKTOP_FIRST: [&str; 10] = {
+    let mut hashes = V042_DESKTOP;
+    hashes[0] = "a6a9e3cfee8eb72667ecf12e50d831d1f0c03ac32be3f5e5111facedf89d18d1";
+    hashes[1] = "209c49f47ce375b138dbc06ee3438e775d4ede023ebad0bcce0c52ab4c9bb41b";
+    hashes[9] = "2f2d81801ac32bc0aab76e64c8356681fa93eeb7f513ce8099ae5f8e936c9707";
+    hashes
+};
+
 pub(super) const LEGACY_FILES: usize = V038.len();
 
+const PRIOR: &[(&str, &[&str])] = &[
+    ("0.4.3", &V043_DESKTOP_FIRST),
+    ("0.4.2", &V042_DESKTOP),
+    ("0.4.1", &V041_DESKTOP),
+    ("0.4.0", &V040_DESKTOP),
+    ("0.3.8", &V038_DESKTOP),
+    ("0.3.8", &V038),
+    ("0.3.7", &V037),
+    ("0.3.6", &V036),
+    ("0.3.5", &V035),
+    ("0.3.4", &V034),
+    ("0.3.3", &V033),
+    ("0.3.2", &V032),
+    ("0.3.0", &V030),
+    ("0.3.0-beta.2", &BETA2),
+];
+
 pub(super) fn previous(record: &[u8]) -> Option<&'static str> {
-    if matches(record, &V041_DESKTOP) { return Some("0.4.1"); }
-    if matches(record, &V040_DESKTOP) { return Some("0.4.0"); }
-    if matches(record, &V038_DESKTOP) { return Some("0.3.8"); }
-    [
-        ("0.3.0-beta.2", &BETA2),
-        ("0.3.0", &V030),
-        ("0.3.2", &V032),
-        ("0.3.3", &V033),
-        ("0.3.4", &V034),
-        ("0.3.5", &V035),
-        ("0.3.6", &V036),
-        ("0.3.7", &V037),
-        ("0.3.8", &V038),
-    ]
-    .into_iter()
-    .find_map(|(version, hashes)| matches(record, hashes).then_some(version))
+    PRIOR
+        .iter()
+        .find_map(|&(version, hashes)| matches(record, hashes).then_some(version))
+}
+
+// Authorizes a close request to a pinned, same-user panel only. It is not
+// installation, deletion, launch, service or policy ownership evidence.
+pub(super) fn previous_panel(digest: &[u8; 32]) -> bool {
+    PRIOR
+        .iter()
+        .any(|(_, hashes)| matches(digest, &hashes[..1]))
 }
 
 fn matches(record: &[u8], hashes: &[&str]) -> bool {

@@ -13,7 +13,20 @@ use windows_sys::Win32::{
     System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW},
 };
 
-static PERMISSION: RwLock<Option<Scope>> = RwLock::new(None);
+static PERMISSION: RwLock<Option<Admission>> = RwLock::new(None);
+
+struct Admission {
+    scope: Scope,
+    prior_routes: Option<(u64, u64)>,
+}
+
+impl Admission {
+    fn route(&self, name: &str, current: impl FnOnce((u64, u64)) -> bool) -> bool {
+        !self.scope.proxy
+            && self.scope.public_name(name)
+            && (self.scope.unrestricted || self.prior_routes.is_some_and(current))
+    }
+}
 
 #[derive(PartialEq, Eq, Clone)]
 pub(crate) struct Scope {
@@ -118,17 +131,44 @@ impl Scope {
         Err(io::ErrorKind::WouldBlock.into())
     }
     #[cfg(feature = "desktop")]
+    pub(crate) fn comparison_key(&self, servers: &crate::tunnel::dns::physical::Servers) -> u64 {
+        use std::hash::{BuildHasher, RandomState};
+        static SALT: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+        // NCSI can change as a consequence of a failure, not a policy edit.
+        SALT.hash_one((&self.suffixes, self.proxy, self.profile, servers))
+    }
+
     pub(crate) fn same_policy(&self, other: &Self) -> bool {
         self.proxy == other.proxy && self.suffixes == other.suffixes && self.profile == other.profile
     }
     pub(crate) fn install(&self) {
-        *PERMISSION.write().unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
+        *PERMISSION.write().unwrap_or_else(|e| e.into_inner()) = Some(Admission {
+            scope: self.clone(),
+            prior_routes: None,
+        });
+    }
+    fn continued(&self, previous: &Self, epoch: (u64, u64)) -> Admission {
+        Admission {
+            scope: self.clone(),
+            prior_routes: (self.same_policy(previous)
+                && previous.unrestricted
+                && !previous.proxy
+                && !self.unrestricted)
+                .then_some(epoch),
+        }
+    }
+    // Called only after the controller has rechecked the link and both
+    // resolver lists. New learning and external probes still require NCSI.
+    pub(crate) fn update_hint(&self, previous: &Self) {
+        *PERMISSION.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(self.continued(previous, super::revisions()));
     }
     pub(crate) fn permits(&self, name: &str) -> bool {
-        if !self.unrestricted
-            || !name.contains('.')
-            || !crate::client_hello::valid_name(name.as_bytes())
-        {
+        self.unrestricted && self.public_name(name)
+    }
+
+    fn public_name(&self, name: &str) -> bool {
+        if !name.contains('.') || !crate::client_hello::valid_name(name.as_bytes()) {
             return false;
         }
         let local = |suffix: &str| {
@@ -159,8 +199,24 @@ impl Scope {
     }
 }
 
+// Existing physical DNS traffic remains observable during an NCSI outage.
+// This classification never grants permission to start external probes.
+pub(crate) fn observable(name: &str) -> bool {
+    PERMISSION
+        .read()
+        .is_ok_and(|scope| scope.as_ref().is_some_and(|s| s.scope.public_name(name)))
+}
+
 pub(crate) fn external_allowed(name: &str) -> bool {
     PERMISSION
         .read()
-        .is_ok_and(|scope| scope.as_ref().is_some_and(|s| s.permits(name)))
+        .is_ok_and(|scope| scope.as_ref().is_some_and(|s| s.scope.permits(name)))
+}
+
+pub(crate) fn route_allowed(name: &str) -> bool {
+    PERMISSION.read().is_ok_and(|scope| {
+        scope
+            .as_ref()
+            .is_some_and(|s| s.route(name, |epoch| super::continuing_route(name, epoch)))
+    })
 }

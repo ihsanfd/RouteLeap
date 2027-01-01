@@ -9,7 +9,7 @@ use std::{
     path::Path,
     ptr,
 };
-#[cfg(any(not(routeleap_setup), test))]
+#[cfg(not(routeleap_setup))]
 use std::io::Write;
 use windows_sys::Win32::{
     Foundation::LocalFree,
@@ -49,7 +49,7 @@ fn setup_name(name: &str) -> bool {
         .is_some_and(|v| !v.is_empty() && v.len() <= 96 && v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'b' | b'e' | b't' | b'a')))
 }
 
-#[cfg(any(routeleap_setup, test))]
+#[cfg(routeleap_setup)]
 pub(crate) fn download_id(path: &Path) -> Option<u128> {
     if !setup_name(path.file_name()?.to_str()?) { return None; }
     let dir = path.parent()?;
@@ -59,7 +59,7 @@ pub(crate) fn download_id(path: &Path) -> Option<u128> {
     u128::from_str_radix(name.strip_prefix("RouteLeap-")?, 16).ok()
 }
 
-#[cfg(any(not(routeleap_setup), test))]
+#[cfg(not(routeleap_setup))]
 fn receipt_data(dir: &str, name: &str, hash: &[u8; 32]) -> Vec<u8> {
     let mut data = format!("RouteLeap verified update v1\n{dir}\n{name}\n").into_bytes();
     data.extend_from_slice(hash);
@@ -68,7 +68,7 @@ fn receipt_data(dir: &str, name: &str, hash: &[u8; 32]) -> Vec<u8> {
 
 // The receipt is not permission to execute. Both launch and removal must
 // compare the pinned file to this signed-manifest digest independently.
-#[cfg(any(not(routeleap_setup), test))]
+#[cfg(not(routeleap_setup))]
 pub(crate) fn record(dir: &Path, name: &str, hash: &[u8; 32]) -> io::Result<()> {
     let component = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| invalid("Invalid update directory"))?;
     if !directory_name(component) || !setup_name(name) { return Err(invalid("Invalid update receipt")); }
@@ -143,7 +143,7 @@ fn visit_directory(dir: &Path, dir_name: &str, delete: bool) -> io::Result<bool>
     Ok(remove(&directory).is_ok())
 }
 
-#[cfg(any(routeleap_setup, test))]
+#[cfg(routeleap_setup)]
 fn visit(base: &Path, delete: bool) -> io::Result<bool> {
     let _base = lock_tree(base)?;
     let temp = base.join("Temp");
@@ -162,10 +162,10 @@ fn visit(base: &Path, delete: bool) -> io::Result<bool> {
     Ok(clear)
 }
 
-#[cfg(any(routeleap_setup, test))]
+#[cfg(routeleap_setup)]
 pub(crate) fn cleanup(base: &Path) -> io::Result<()> { visit(base, true).map(|_| ()) }
 
-#[cfg(any(not(routeleap_setup), test))]
+#[cfg(not(routeleap_setup))]
 pub(crate) fn cleanup_download(base: &Path, id: u128) -> io::Result<()> {
     let temp = base.join("Temp");
     let _locks = lock_tree(&temp)?;
@@ -201,7 +201,7 @@ pub(crate) fn after_setup(server: u32, id: u128) {
     });
 }
 
-#[cfg(any(not(routeleap_setup), test))]
+#[cfg(not(routeleap_setup))]
 fn release_download(base: &Path, id: u128, mut wait: impl FnMut(std::time::Duration)) -> io::Result<()> {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,

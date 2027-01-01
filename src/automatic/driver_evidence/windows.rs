@@ -156,19 +156,25 @@ pub(in crate::automatic) fn removal(install_dir: &Path) -> std::io::Result<()> {
         let mut buf = [0u64; 1024];
         let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
         let mut needed = 0;
-        if unsafe { QueryServiceConfigW(service.0, config, size_of_val(&buf) as u32, &mut needed) } == 0 {
-            return Err(io::Error::new(io::ErrorKind::Other, "WinDivert service identity is unavailable"));
+        if unsafe { QueryServiceConfigW(service.0, config, size_of_val(&buf) as u32, &mut needed) }
+            == 0
+        {
+            return Err(io::Error::other(
+                "WinDivert service identity is unavailable",
+            ));
         }
         let config = unsafe { &*config };
         let image = text(&buf, size_of_val(&buf), config.lpBinaryPathName)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "WinDivert service path is unknown"))?;
+            .ok_or_else(|| io::Error::other("WinDivert service path is unknown"))?;
         if service_path(&image, expected) {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "Installation WinDivert service is still present"));
         }
         let image = image.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&image);
         let image = image.strip_prefix(r"\??\").unwrap_or(image);
         if !Path::new(image).is_absolute() || image.contains('"') {
-            return Err(io::Error::new(io::ErrorKind::Other, "WinDivert service path cannot be compared"));
+            return Err(io::Error::other(
+                "WinDivert service path cannot be compared",
+            ));
         }
     }
 
@@ -185,10 +191,12 @@ pub(in crate::automatic) fn removal(install_dir: &Path) -> std::io::Result<()> {
     let mut device = vec![0u16; 32768];
     let n = unsafe { QueryDosDeviceW(drive_name.as_ptr(), device.as_mut_ptr(), device.len() as u32) } as usize;
     if n == 0 {
-        return Err(io::Error::new(io::ErrorKind::Other, "Installation volume identity is unavailable"));
+        return Err(io::Error::other(
+            "Installation volume identity is unavailable",
+        ));
     }
     let end = device[..n].iter().position(|&c| c == 0)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "Installation volume identity is invalid"))?;
+        .ok_or_else(|| io::Error::other("Installation volume identity is invalid"))?;
     let mut nt = OsString::from_wide(&device[..end]);
     nt.push(&expected[2..]);
     let nt = nt.to_string_lossy();
@@ -203,24 +211,24 @@ pub(in crate::automatic) fn removal(install_dir: &Path) -> std::io::Result<()> {
         || needed == 0 || needed > bytes
         || !(needed as usize).is_multiple_of(size_of::<*mut std::ffi::c_void>())
     {
-        return Err(io::Error::new(io::ErrorKind::Other, "Driver inventory is unavailable"));
+        return Err(io::Error::other("Driver inventory is unavailable"));
     }
     bases.truncate(needed as usize / size_of::<*mut std::ffi::c_void>());
     let mut name = vec![0u16; 32768];
     for base in bases {
         if base.is_null() {
-            return Err(io::Error::new(io::ErrorKind::Other, "Driver inventory is masked or incomplete"));
+            return Err(io::Error::other("Driver inventory is masked or incomplete"));
         }
         let n = unsafe { GetDeviceDriverBaseNameW(base, name.as_mut_ptr(), name.len() as u32) } as usize;
         if n == 0 || n >= name.len() - 1 {
-            return Err(io::Error::new(io::ErrorKind::Other, "Driver name is unavailable"));
+            return Err(io::Error::other("Driver name is unavailable"));
         }
         if !OsString::from_wide(&name[..n]).to_string_lossy().eq_ignore_ascii_case("WinDivert64.sys") {
             continue;
         }
         let n = unsafe { GetDeviceDriverFileNameW(base, name.as_mut_ptr(), name.len() as u32) } as usize;
         if n == 0 || n >= name.len() - 1 {
-            return Err(io::Error::new(io::ErrorKind::Other, "Loaded WinDivert path is unavailable"));
+            return Err(io::Error::other("Loaded WinDivert path is unavailable"));
         }
         let loaded = OsString::from_wide(&name[..n]);
         let loaded = loaded.to_string_lossy();
@@ -230,7 +238,7 @@ pub(in crate::automatic) fn removal(install_dir: &Path) -> std::io::Result<()> {
         if !loaded.starts_with(r"\Device\") && !loaded.starts_with(r"\??\")
             && !Path::new(loaded.as_ref()).is_absolute()
         {
-            return Err(io::Error::new(io::ErrorKind::Other, "Loaded WinDivert path cannot be compared"));
+            return Err(io::Error::other("Loaded WinDivert path cannot be compared"));
         }
     }
     Ok(())

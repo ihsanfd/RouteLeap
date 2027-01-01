@@ -4,7 +4,7 @@ use routeleap::automatic::split::DiscordPolicy;
 use std::{sync::mpsc::{Receiver, TryRecvError, sync_channel}, time::{Duration, Instant}};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 
-const WAIT: Duration = Duration::from_secs(300);
+pub(super) const WAIT: Duration = Duration::from_secs(300);
 const CHECK_LIMIT: Duration = Duration::from_secs(30);
 const DISPATCH_LIMIT: Duration = Duration::from_millis(250);
 pub(super) const CHECKED: u32 = WM_APP + 4;
@@ -20,15 +20,15 @@ impl Progress {
     fn text(self) -> &'static str {
         match self {
             Self::Idle => "",
-            Self::Waiting => tr("Discord bağlantıyı bekliyor", "Discord is waiting for the connection"),
+            Self::Waiting => tr("Discord bağlantıyı ve yolu bekliyor.", "Discord is waiting for the connection and route."),
             Self::Stopped => tr("Bağlantı durduruldu. Discord’u kendin açabilirsin.", "Connection stopped. Open Discord manually."),
             Self::MissingProfile => tr("Discord açılmadı. Bağlan’dan bir profil seç.", "Discord not opened. Select a profile with Connect."),
             Self::Changed => tr("Profil değişti. Discord’u gerekirse kendin aç.", "Profile changed. Open Discord manually if needed."),
             Self::Blocked => tr("Discord açılmadı. Bağlantı Doktoru’nu kontrol et.", "Discord not opened. Check Connection Doctor."),
             Self::Direct => tr("Discord için doğrudan yol seçili. Yollar → İstisnalar’ı kontrol et.", "Discord is excluded. Check Routes → Exclusions."),
             Self::Unavailable => tr("Discord yolu doğrulanamadı. Öğrenme ve oyun modu ayarlarını kontrol et.", "Discord route unavailable. Check learning and game mode."),
-            Self::Expired => tr("Discord bekleme süresi doldu. Ayarlar’dan yeniden planlayabilirsin.", "Discord wait expired. Reschedule in Settings."),
-            Self::Requested => tr("Discord’a açılma isteği gönderildi. Ağ ve ses sınanmadı.", "Discord launch requested. Network and voice not tested."),
+            Self::Expired => tr("Discord için 5 dakika doldu. Gerekirse kendin aç.", "Discord’s 5-minute wait expired. Open it manually if needed."),
+            Self::Requested => tr("Discord’a açılış isteği gönderildi. Ses ve ekran paylaşımı sınanmadı.", "Discord launch requested. Voice and screen sharing not tested."),
             Self::Failed => tr("Discord başlatılamadı. Kurulumu kontrol edip kendin aç.", "Discord could not be started. Check the installation and open it manually."),
             Self::Skipped(Availability::Running) => tr("Discord veya güncelleyicisi zaten açık. İkinci istek gönderilmedi.", "Discord or its updater is already running. No second request sent."),
             Self::Skipped(_) => tr("Discord açılmadı. Ayarlar’daki başlangıç durumunu kontrol et.", "Discord not opened. Check startup in Settings."),
@@ -49,6 +49,16 @@ struct Approval {
     since: Instant,
     generation: u64,
     network: u64,
+}
+
+impl Approval {
+    fn timely(self, checked: Instant, now: Instant) -> bool {
+        now.checked_duration_since(checked)
+            .is_some_and(|age| age < DISPATCH_LIMIT)
+            && now
+                .checked_duration_since(self.since)
+                .is_some_and(|age| age < WAIT)
+    }
 }
 
 struct Controller<T> {
@@ -88,8 +98,21 @@ impl<T: Copy + Eq> Controller<T> {
         // Bind the first target reported by the engine, never the selected UI
         // slot. A subsequent teardown cannot clear or replace that binding.
         if pending.profile.is_none() { pending.profile = sample.profile; }
-        let retrying_intent = pending.profile.is_none() && view.state == State::Blocked
-            && view.failure == Failure::Profile;
+        // A scheduled service recheck can keep the original request, not
+        // authorize a launch. Failed cleanup is never transient contention.
+        let retrying = view.state == State::Blocked
+            && match view.failure {
+                Failure::Profile => {
+                    pending.profile.is_none() || view.error == Some(io::ErrorKind::NotFound)
+                }
+                Failure::Busy => {
+                    view.error == Some(io::ErrorKind::AlreadyExists)
+                        && view.retry_secs.is_some()
+                        && view.reconciliation != Some(false)
+                }
+                Failure::DnsReadiness | Failure::DnsActivation => true,
+                _ => false,
+            };
         let reason = if !sample.enabled || view.manually_stopped {
             Progress::Stopped
         } else if !view.wanted {
@@ -103,23 +126,31 @@ impl<T: Copy + Eq> Controller<T> {
         } else if view.state == State::Stopping {
             // A disconnected worker can be draining while intent is still on.
             return None;
-        } else if matches!(view.state, State::Blocked | State::Failed) && !retrying_intent {
+        } else if matches!(view.state, State::Blocked | State::Failed) && !retrying {
             Progress::Blocked
         } else if sample.policy == DiscordPolicy::Exception {
             Progress::Direct
         } else if sample.policy == DiscordPolicy::Unavailable {
             Progress::Unavailable
         } else {
-            let health = view.session.health;
-            return (pending.profile.is_some() && sample.install == Some(Availability::Ready)
-                && view.state == State::Active && view.generation != 0
-                && view.last_success_generation == view.generation
-                && view.recent && health.network == view.checks.network
-                && health.proof.is_some_and(|at| at >= pending.since && at <= sample.now)
-                && view.session.dns_ready && sample.policy == DiscordPolicy::Applied)
-                .then_some(Approval { since: pending.since, generation: view.generation, network: health.network });
+            return sample.approval(pending.since);
         };
         self.finish(reason);
+        None
+    }
+
+    fn dispatch_target(&mut self, saved: Option<T>, hold: Option<profiles::Hold>) -> Option<T> {
+        let pending = self.pending.as_ref()?;
+        let veto = if hold.is_some() {
+            Progress::Blocked
+        } else if saved.is_none() {
+            Progress::MissingProfile
+        } else if pending.profile != saved {
+            Progress::Changed
+        } else {
+            return saved;
+        };
+        self.finish(veto);
         None
     }
 
@@ -140,6 +171,38 @@ struct Sample<T> {
     enabled: bool,
     policy: DiscordPolicy,
     install: Option<Availability>,
+}
+
+impl<T> Sample<T> {
+    fn approval(&self, since: Instant) -> Option<Approval> {
+        let view = self.view;
+        let health = view.session.health;
+        (self.enabled
+            && view.wanted
+            && !view.manually_stopped
+            && self.profile.is_some()
+            && self.install == Some(Availability::Ready)
+            && self.now.saturating_duration_since(since) < WAIT
+            && view.state == State::Active
+            && view.generation != 0
+            && view.last_success_generation == view.generation
+            && view.recent
+            && health.network == view.checks.network
+            && health.proof.is_some_and(|at| {
+                at >= since
+                    && at <= self.now
+                    && !health.last_check.is_some_and(|check| {
+                        check.at >= at && check.outcome != routeleap::routing::Outcome::Verified
+                    })
+            })
+            && view.session.dns_ready
+            && self.policy == DiscordPolicy::Applied)
+            .then_some(Approval {
+                since,
+                generation: view.generation,
+                network: health.network,
+            })
+    }
 }
 
 thread_local! { static OPENED: Cell<bool> = const { Cell::new(false) }; }
@@ -173,6 +236,7 @@ enum Work {
 
 enum Report {
     Inspected(Availability),
+    Verified(discord_install::Registration),
     Enable(Availability),
     Launch(Approval, Result<discord_install::Prepared, Availability>),
 }
@@ -180,10 +244,17 @@ enum Report {
 impl Work {
     fn run(self) -> Report {
         let result = discord_install::prepare();
-        if let Self::Launch(approval) = self { return Report::Launch(approval, result); }
-        // Preferences need only a status, not open handles to Discord.
-        let status = result.err().unwrap_or(Availability::Ready);
-        if self == Self::Enable { Report::Enable(status) } else { Report::Inspected(status) }
+        if let Self::Launch(approval) = self {
+            return Report::Launch(approval, result);
+        }
+        if self == Self::Enable {
+            return Report::Enable(result.err().unwrap_or(Availability::Ready));
+        }
+        // Never pin the application while waiting for connectivity.
+        match result {
+            Ok(prepared) => Report::Verified(prepared.registration),
+            Err(status) => Report::Inspected(status),
+        }
     }
 }
 
@@ -226,6 +297,7 @@ impl Check {
                 if cancelled || now.saturating_duration_since(at) >= DISPATCH_LIMIT {
                     let status = match report {
                         Report::Launch(_, result) => result.err().unwrap_or(Availability::Ready),
+                        Report::Verified(_) => Availability::Ready,
                         Report::Inspected(status) | Report::Enable(status) => status,
                     };
                     Some((at, Report::Inspected(status)))
@@ -246,24 +318,45 @@ pub(super) struct Coordinator {
     controller: RefCell<Controller<profiles::Target>>,
     logon: Cell<Option<Logon>>,
     watch: RefCell<Option<Watch>>,
+    registration: RefCell<Option<discord_install::Registration>>,
     disabled_here: Cell<bool>,
     save_failed: Cell<bool>,
 }
 
 impl Coordinator {
     pub(super) fn new(enabled: bool) -> Self {
-        Self { enabled: Cell::new(enabled), startup: Cell::new(false), install: Cell::default(),
-            checking: RefCell::default(), controller: RefCell::new(Controller::new()),
-            logon: Cell::default(), watch: RefCell::default(), disabled_here: Cell::default(),
-            save_failed: Cell::default() }
+        Self {
+            enabled: Cell::new(enabled),
+            startup: Cell::new(false),
+            install: Cell::default(),
+            checking: RefCell::default(),
+            controller: RefCell::new(Controller::new()),
+            logon: Cell::default(),
+            watch: RefCell::default(),
+            disabled_here: Cell::default(),
+            registration: RefCell::default(),
+            save_failed: Cell::default(),
+        }
     }
 
 
     pub(super) fn cancel(&self) {
         if let Some(check) = self.checking.borrow_mut().as_mut() { check.cancelled = true; }
         self.controller.borrow_mut().cancel();
+        self.release();
+    }
+
+    fn release(&self) {
         self.watch.take();
         self.logon.set(None);
+        if self.registration.take().is_some() {
+            routeleap::routing::set_discord_installation(None);
+        }
+    }
+
+    fn register(&self, verified: discord_install::Registration) {
+        routeleap::routing::set_discord_installation(Some(verified.ids));
+        self.registration.replace(Some(verified));
     }
 
     fn check(&self, hwnd: HWND, work: Work) {
@@ -321,22 +414,36 @@ impl Coordinator {
         let Some(login) = self.logon.get() else { return false };
         if !crate::daily::startup(None).unwrap_or(false) || !profiles::PanelPreferences::load().discord_startup
             || !login.is_current() { self.cancel(); return false; }
-        let Ok(intent) = profiles::intent(false) else { return false; };
-        let Some(target) = intent.target else {
-            self.controller.borrow_mut().finish(Progress::MissingProfile);
+        let Ok(intent) = profiles::saved() else { return false; };
+        let Some(target) = self.controller.borrow_mut().dispatch_target(intent.target, intent.hold) else {
             return false;
         };
         if let Err(error) = profiles::target_ready(target) {
-            if !matches!(error.raw_os_error(), Some(32 | 33)) && error.kind() != io::ErrorKind::WouldBlock {
-                self.controller.borrow_mut().finish(Progress::MissingProfile);
+            if !matches!(error.raw_os_error(), Some(32 | 33))
+                && !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+                )
+            {
+                self.controller
+                    .borrow_mut()
+                    .finish(Progress::MissingProfile);
             }
+            return false;
+        }
+        if let Err(status) = discord_install::still_closed() {
+            self.install.set(Some(status));
+            self.controller
+                .borrow_mut()
+                .finish(Progress::Skipped(status));
             return false;
         }
         // Signature checks can finish after the user clicked Stop. Let the
         // normal message loop process outstanding commands before spending.
+        let input = QS_HOTKEY | QS_MOUSEBUTTON | QS_KEY;
         unsafe {
             let mut msg = MSG::default();
-            if GetQueueStatus(QS_HOTKEY | QS_MOUSEBUTTON | QS_KEY) >> 16 != 0
+            if GetQueueStatus(input) >> 16 != 0
                 || PeekMessageW(&mut msg, hwnd, WM_COMMAND, WM_COMMAND, PM_NOREMOVE) != 0
                 || PeekMessageW(&mut msg, hwnd, EVENT, EVENT, PM_NOREMOVE) != 0
             {
@@ -348,10 +455,26 @@ impl Coordinator {
             self.controller.borrow_mut().finish(Progress::Changed);
             return false;
         }
-        if fresh.now.saturating_duration_since(checked) >= DISPATCH_LIMIT || !prepared.unchanged() {
+        if !expected.timely(checked, fresh.now) || !prepared.registration.unchanged() {
             return false;
         }
-        self.controller.borrow_mut().commit(expected, fresh, || login.spend())
+        self.controller.borrow_mut().commit(expected, fresh, || {
+            login.spend(
+                target,
+                || expected.timely(checked, Instant::now()),
+                || {
+                    if unsafe { GetQueueStatus(input) } >> 16 != 0 {
+                        return false;
+                    }
+                    // Spending the volatile ticket is an OS call. A lease may expire
+                    // or the worker may begin draining before that call returns.
+                    let last = self.sample(app);
+                    last.profile == Some(target)
+                        && last.approval(expected.since) == Some(expected)
+                        && prepared.registration.unchanged()
+                },
+            )
+        })
     }
 
     pub(super) unsafe fn tick(&self, hwnd: HWND, app: &App) {
@@ -362,6 +485,12 @@ impl Coordinator {
         if let Some((at, result)) = report {
             match result {
                 Report::Inspected(status) => self.install.set(Some(status)),
+                Report::Verified(verified) => {
+                    self.install.set(Some(Availability::Ready));
+                    if before == Progress::Waiting {
+                        self.register(verified);
+                    }
+                }
                 Report::Enable(status) => {
                     self.install.set(Some(status));
                     self.startup.set(crate::daily::startup(None).unwrap_or(false));
@@ -372,30 +501,60 @@ impl Coordinator {
                 }
                 Report::Launch(expected, result) => {
                     if let Err(issue) = &result { self.install.set(Some(*issue)); }
-                    launch = Some((expected, at, result));
+                    if before == Progress::Waiting {
+                        match result {
+                            Ok(prepared)
+                                if self
+                                    .registration
+                                    .borrow()
+                                    .as_ref()
+                                    .is_none_or(|r| r.ids != prepared.registration.ids) =>
+                            {
+                                // An update changed the exact image. The old worker
+                                // acknowledgment cannot authorize this installation.
+                                self.register(prepared.registration);
+                            }
+                            other => launch = Some((expected, at, other)),
+                        }
+                    }
                 }
             }
         }
         if before == Progress::Waiting {
+            if self.install.get() == Some(Availability::Ready)
+                && self
+                    .registration
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|r| !r.unchanged())
+            {
+                self.check(hwnd, Work::Inspect);
+            }
             let decision = self.controller.borrow_mut().decision(self.sample(app));
             if let Some(approval) = decision {
                 if let Some((expected, at, result)) = launch {
                     if approval == expected
-                        && discord_install::launch(result, |prepared| self.permit(hwnd, app, expected, at, prepared)).is_err()
-                        && self.controller.borrow().progress == Progress::Requested {
+                        && discord_install::launch(result, |verified| {
+                            self.permit(hwnd, app, expected, at, verified)
+                        })
+                        .is_err()
+                        && self.controller.borrow().progress == Progress::Requested
+                    {
                         self.controller.borrow_mut().finish(Progress::Failed);
                     }
                 } else {
                     self.check(hwnd, Work::Launch(approval));
                 }
             }
-            if self.controller.borrow().pending.is_none() { self.watch.take(); }
+            if self.controller.borrow().pending.is_none() {
+                self.release();
+            }
         }
         if complete || before != self.controller.borrow().progress { unsafe { self.render(hwnd, app); } }
     }
 
     fn save(&self, app: &App, enable: bool) {
-        let saved = preferences::persist(app, enable).is_ok();
+        let saved = preferences::persist(app, Some(enable)).is_ok();
         self.save_failed.set(!saved);
         if saved {
             self.enabled.set(enable);
@@ -406,12 +565,8 @@ impl Coordinator {
     pub(super) unsafe fn command(&self, hwnd: HWND, app: &App, id: usize) {
         let startup = crate::daily::startup(None).unwrap_or(false);
         if id == DISCORD_CHECK {
-            if self.controller.borrow().progress == Progress::Expired && self.enabled.get() && startup
-                && self.logon.get().is_some_and(Logon::is_current) {
-                *self.controller.borrow_mut() = Controller::new();
-                self.schedule(hwnd, app);
-            } else {
-                unsafe { self.recheck(hwnd, app, startup); }
+            unsafe {
+                self.recheck(hwnd, app, startup);
             }
         } else if self.enabled.get() {
             self.cancel();
@@ -465,9 +620,7 @@ impl Coordinator {
             SendMessageW(check, BM_SETCHECK, usize::from(saved && self.usable()), 0);
             EnableWindow(check, (saved || self.usable()).into());
             let retry = GetDlgItem(hwnd, DISCORD_CHECK as _);
-            text(retry, if progress == Progress::Expired && self.usable() {
-                tr("Yeniden planla", "Reschedule")
-            } else { tr("Tekrar kontrol et", "Check again") });
+            text(retry, tr("Tekrar kontrol et", "Check again"));
             EnableWindow(retry, self.checking.borrow().is_none().into());
             text(GetDlgItem(hwnd, DISCORD_NOTE as _), self.note());
         }

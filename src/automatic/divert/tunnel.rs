@@ -48,18 +48,18 @@ impl Automatic {
                 self.learning = enabled;
                 if !enabled { self.evidence.stop_learning(); }
             }
-            Change::ManualApp(hash, enabled) => {
-                let ids = crate::automatic::owner::manual_app(hash, enabled);
-                if !enabled {
-                    self.evidence.stop_learning();
+            Change::Application(hash, rule) => {
+                let ids = crate::automatic::owner::set_app_rule(hash, rule);
+                self.evidence.apps_changed(&ids);
+                if rule.is_none() {
                     flows.forget_hash(hash, &ids);
                 }
                 flows.policy_changed();
             }
             Change::ExactException(hash, blocked) => {
                 let ids = crate::automatic::owner::exact_exception(hash, blocked);
+                self.evidence.apps_changed(&ids);
                 if blocked {
-                    self.evidence.stop_learning();
                     flows.forget_hash(hash, &ids);
                 }
                 flows.policy_changed();
@@ -88,7 +88,7 @@ impl Automatic {
             Change::Reset => {
                 self.audit = Default::default();
                 flows.forget(None, now);
-                crate::automatic::owner::clear_manual();
+                crate::automatic::owner::clear_app_rules();
                 self.observation = None;
                 self.evidence = Evidence::default();
                 self.installed = SlotMask::default();
@@ -100,8 +100,8 @@ impl Automatic {
             }
             Change::AppException(name, blocked) => {
                 let ids = crate::automatic::owner::app_exception(name, blocked);
+                self.evidence.apps_changed(&ids);
                 if blocked {
-                    self.evidence.stop_learning();
                     flows.forget_global_exception(&ids);
                 }
                 flows.policy_changed();
@@ -130,8 +130,9 @@ impl Automatic {
             Change::Map(slot, ip, ttl, tag) => {
                 feedback.conflict = !flows.map(slot, ip, ttl, tag, now)?;
             }
-            Change::Direct(ip, ttl, tag) => flows.direct(ip, ttl, tag, now),
-            Change::Direct6(ip, ttl, tag) => flows.direct6(ip, ttl, tag, now),
+            Change::Direct(ip, ttl, tag, exception) => flows.direct(ip, ttl, tag, exception, now),
+            Change::Direct6(ip, ttl, tag, exception) => flows.direct6(ip, ttl, tag, exception, now),
+            Change::RevokeDirect(tag) => flows.revoke_direct(tag),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
         feedback.active = flows.active(now);
@@ -270,7 +271,9 @@ impl Bridge {
                     let frame = lane.complete()?;
                     let trial = commands.trial.ok_or(io::ErrorKind::InvalidData)?;
                     if !frame.outbound() || !current() || now() >= commands.cutoff {
-                        if !self.flows.synthetic(frame.bytes) { frame.pass()?; }
+                        if !frame.outbound() || !self.flows.withhold(frame.bytes) {
+                            frame.pass()?;
+                        }
                     } else {
                         let audit = policy.as_ref().is_some_and(|auto| auto.audit.matches(frame.bytes, now(), true));
                         match self.flows.outbound(
@@ -325,11 +328,13 @@ impl Bridge {
                                 frame.finalize_ip(&mut buffer[..n])?;
                                 if stopping() {
                                     self.aborted += 1;
-                                    if !self.flows.synthetic(frame.bytes) { frame.pass()?; }
+                                    // Already admitted for the tunnel. A racing stop
+                                    // must not send the original packet in clear.
                                     return Ok(());
                                 }
                                 match self.pipe.send(&buffer[..n]) {
                                     Ok(true) => {
+                                        self.flows.sent(&buffer[..n]);
                                         if audit && let Some(auto) = policy.as_mut() {
                                             auto.audit.record(frame.bytes, now(), (trial.pid, trial.controller_start), crate::automatic::owner::identify, 2);
                                         }
@@ -393,6 +398,7 @@ impl Bridge {
                         self.drops += 1;
                         self.ipc_errors += 1;
                     } else {
+                        self.flows.sent(&buffer[..n]);
                         if let Some(watch) = policy.as_mut().and_then(|auto| auto.observation.as_mut()) {
                             watch.packet(now(), u64::from(held.iface.0), &held.packet, true, true);
                         }
@@ -430,6 +436,7 @@ impl Bridge {
                         return Ok(());
                     }
                     lane.deliver(packet, indices)?;
+                    self.flows.delivered(packet);
                     if let Some(watch) = policy.as_mut().and_then(|auto| auto.observation.as_mut()) {
                         watch.packet(now(), u64::from(indices.0), packet, false, true);
                     }
@@ -512,7 +519,11 @@ pub(super) fn run(
     };
     // A v4-only profile still needs to enforce explicitly selected processes.
     let filter = if spec.selective {
-        format!("({filter}) or (outbound and ipv6 and !loopback and !impostor and (tcp or (udp and udp.SrcPort != {}) or ipv6.NextHdr == 0 or ipv6.NextHdr == 43 or ipv6.NextHdr == 44 or ipv6.NextHdr == 51 or ipv6.NextHdr == 60))", spec.outer)
+        // The outer peer is IPv4. Its UDP port number does not identify an
+        // IPv6 socket and must not exempt unrelated IPv6 traffic from policy.
+        format!(
+            "({filter}) or (outbound and ipv6 and !loopback and !impostor and (tcp or udp or ipv6.NextHdr == 0 or ipv6.NextHdr == 43 or ipv6.NextHdr == 44 or ipv6.NextHdr == 51 or ipv6.NextHdr == 60))"
+        )
     } else {
         filter
     };
@@ -548,7 +559,7 @@ pub(super) fn run(
         bridge.pump(&mut lane, commands, spec, observer.as_mut(), network)
     })();
     let stop = Instant::now();
-    let mut drain = lane.drain_except(|bytes| bridge.flows.synthetic(bytes));
+    let mut drain = lane.drain_except(|bytes| bridge.flows.withhold(bytes));
     if let Some(mut observer) = observer {
         drain = drain.and(observer.drain());
     }

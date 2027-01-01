@@ -17,9 +17,9 @@ mod owner;
 #[cfg(all(windows, feature = "desktop"))]
 pub(crate) use owner::shell_storage;
 #[cfg(all(windows, feature = "desktop"))]
-pub use watchdog::network::snapshot as route_state;
+pub use watchdog::network::{Routes, snapshot as route_state};
 #[cfg(all(windows, feature = "desktop"))]
-pub(crate) use watchdog::network::{Routes, internet_hint};
+pub(crate) use watchdog::network::internet_hint;
 mod packet;
 #[cfg(any(windows, test))]
 mod safety;

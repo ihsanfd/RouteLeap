@@ -163,9 +163,20 @@ impl Drop for Versions {
     fn drop(&mut self) { unsafe { FindCloseChangeNotification(self.0 as HANDLE); } }
 }
 
+pub(super) struct Registration {
+    pub(super) ids: (routeleap::routing::Digest, routeleap::routing::Digest),
+    versions: Versions,
+}
+
+impl Registration {
+    pub(super) fn unchanged(&self) -> bool {
+        self.versions.unchanged()
+    }
+}
+
 pub(super) struct Prepared {
     pins: Installation,
-    versions: Versions,
+    pub(super) registration: Registration,
     minimized: bool,
 }
 
@@ -184,7 +195,22 @@ pub(super) fn prepare() -> Result<Prepared, Availability> {
     if opened.map_err(|_| Availability::Unknown)? || running().map_err(|_| Availability::Unknown)? {
         return Err(Availability::Running);
     }
-    Ok(Prepared { pins: installation, versions, minimized })
+    // Use the same canonical file identities as ManualApp and ExactException.
+    // The signed, pinned installation is the only source of both paths.
+    let app = routeleap::routing::app_identity(&installation.app.join("Discord.exe"))
+        .map_err(|_| Availability::Unverified)?
+        .1;
+    let updater = routeleap::routing::app_identity(&installation.root.join("Update.exe"))
+        .map_err(|_| Availability::Unverified)?
+        .1;
+    Ok(Prepared {
+        pins: installation,
+        registration: Registration {
+            ids: (app, updater),
+            versions,
+        },
+        minimized,
+    })
 }
 
 fn gate<T>(preflight: Result<T, Availability>, permit: impl FnOnce(&T) -> bool) -> Result<T, Availability> {
@@ -193,8 +219,12 @@ fn gate<T>(preflight: Result<T, Availability>, permit: impl FnOnce(&T) -> bool) 
     Ok(installation)
 }
 
-impl Prepared {
-    pub(super) fn unchanged(&self) -> bool { self.versions.unchanged() }
+pub(super) fn still_closed() -> Result<(), Availability> {
+    if running().map_err(|_| Availability::Unknown)? {
+        Err(Availability::Running)
+    } else {
+        Ok(())
+    }
 }
 
 pub(super) fn launch(preflight: Result<Prepared, Availability>,

@@ -9,13 +9,19 @@ const SILENCE: u64 = 8_000;
 const SINGLE_RETRY: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Verdict { Continue, Offline, Tunnel }
+pub(super) enum Verdict {
+    Continue,
+    Offline,
+    Tunnel,
+    Unverified,
+}
 
 #[derive(Default)]
 pub(super) struct Monitor {
     next: u64,
     cursor: usize,
     active: Option<usize>,
+    epochs: [(u64, u64); CHECKS.len()],
     probe_proof: Option<Instant>,
     failed: u8,
     no_path: u8,
@@ -50,6 +56,11 @@ impl Monitor {
 
     pub fn due(&mut self, time: u64, excluded: impl Fn(&str) -> bool) -> Option<&'static str> {
         if self.active.is_some() || self.comparing || time < self.next { return None; }
+        // After admission the clock alone is not a reason to contact a
+        // control. Demand without a reply re-arms the finite comparison.
+        if self.proof.is_some() && self.silent_since.is_none() {
+            return None;
+        }
         let mut eligible = 0u8;
         for (index, name) in CHECKS.iter().enumerate() {
             if !excluded(name) { eligible |= 1 << index; }
@@ -61,6 +72,7 @@ impl Monitor {
             self.cursor = (index + 1) % CHECKS.len();
             if eligible & (1 << index) != 0 {
                 self.active = Some(index);
+                self.epochs[index] = crate::routing::target_revisions(CHECKS[index]);
                 self.probe_proof = self.proof;
                 return Some(CHECKS[index]);
             }
@@ -79,9 +91,25 @@ impl Monitor {
         self.silent_since = None;
     }
 
+    // Recheck all voters, not only the probe which just finished. An
+    // exclusion followed by a re-add also invalidates the old failure.
+    fn retain_votes(&mut self, epoch: impl Fn(&str) -> (u64, u64)) {
+        for (index, name) in CHECKS.iter().enumerate() {
+            let bit = 1 << index;
+            if self.failed & bit != 0 && epoch(name) != self.epochs[index] {
+                self.failed &= !bit;
+                self.no_path &= !bit;
+            }
+        }
+    }
+
     // Only an authenticated, worker-confirmed route resets the verification clock.
     pub fn result(&mut self, time: u64, status: Outcome, proof: Option<Instant>) -> bool {
         let Some(index) = self.active.take() else { return false };
+        self.retain_votes(crate::routing::target_revisions);
+        if self.epochs[index] != crate::routing::target_revisions(CHECKS[index]) {
+            return false;
+        }
         // sample() may have consumed the concurrent proof already. Compare
         // against admission, not against the last heartbeat.
         if status == Outcome::Verified || (proof.is_some() && proof != self.probe_proof) {
@@ -106,8 +134,14 @@ impl Monitor {
         self.comparing
     }
 
-    pub fn physical(&mut self, time: u64, healthy: bool, proof: Option<Instant>) -> Verdict {
+    pub fn physical(
+        &mut self,
+        time: u64,
+        healthy: Option<bool>,
+        proof: Option<Instant>,
+    ) -> Verdict {
         self.comparing = false;
+        self.retain_votes(crate::routing::target_revisions);
         if self.failed.count_ones() < 2 || (proof.is_some() && proof != self.proof)
             || (self.last_rx != 0 && time.saturating_sub(self.last_rx) < SILENCE) {
             return Verdict::Continue;
@@ -117,10 +151,24 @@ impl Monitor {
             // Independent DNS failures without a packet test cannot establish
             // tunnel loss. But a failed physical control plus unanswered demand
             // is an outage even when resolution failed before the TLS probe.
-            return if !healthy && self.silent_since.is_some_and(|t| time.saturating_sub(t) >= SILENCE) {
-                Verdict::Offline
-            } else { Verdict::Continue };
+            return if healthy != Some(true)
+                && self
+                    .silent_since
+                    .is_some_and(|t| time.saturating_sub(t) >= SILENCE)
+            {
+                if healthy.is_none() {
+                    Verdict::Unverified
+                } else {
+                    Verdict::Offline
+                }
+            } else {
+                Verdict::Continue
+            };
         }
-        if healthy { Verdict::Tunnel } else { Verdict::Offline }
+        match healthy {
+            Some(true) => Verdict::Tunnel,
+            Some(false) => Verdict::Offline,
+            None => Verdict::Unverified,
+        }
     }
 }

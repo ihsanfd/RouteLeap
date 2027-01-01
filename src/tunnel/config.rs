@@ -96,9 +96,15 @@ fn ipv6_source(addresses: &[(IpAddr, u8)], allowed: &[(IpAddr, u8)], mtu: u16) -
         return None;
     }
     addresses.iter().find_map(|&(ip, _)| match ip {
-        IpAddr::V6(addr) if !addr.is_unspecified() && !addr.is_loopback()
-            && !addr.is_multicast() && !addr.is_unicast_link_local()
-            && addr.to_ipv4_mapped().is_none() => Some(addr),
+        IpAddr::V6(addr)
+            if !addr.is_unspecified()
+                && !addr.is_loopback()
+                && !addr.is_multicast()
+                && !addr.is_unicast_link_local()
+                && addr.to_ipv4().is_none() =>
+        {
+            Some(addr)
+        }
         _ => None,
     })
 }
@@ -242,7 +248,7 @@ impl TunnelConfig {
     pub fn mtu(&self) -> u16 {
         self.mtu
     }
-    /// IPv6 is available only with a usable interface address and a default peer route.
+    /// Profile capability only. A usable source and default peer route do not prove delivery.
     pub fn tunnel_v6(&self) -> Option<Ipv6Addr> {
         ipv6_source(&self.addresses, &self.allowed, self.mtu)
     }

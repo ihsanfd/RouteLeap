@@ -4,7 +4,7 @@ use crate::routing;
 #[cfg(feature = "desktop")]
 pub(crate) mod diagnostics;
 #[cfg(feature = "desktop")]
-mod network;
+pub(crate) mod network;
 #[cfg(feature = "desktop")]
 pub(crate) mod comparison;
 #[cfg(feature = "desktop")]

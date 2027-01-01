@@ -6,13 +6,13 @@ mod wake;
 use crate::{automatic, doh, paths, recovery, startup as login};
 use automatic::split::{self, DesktopIssue, SessionStats as Stats};
 use plan::{Attempt, Fault, Gate, Plan};
-use routeleap::tunnel::{events::{self, Event, record}, profiles::{self, Target}};
+use routeleap::tunnel::{events::{self, Event, record}, profiles::{self, Hold, Intent, Target}};
 pub(crate) use events::timeline;
 use std::{
     hash::{BuildHasher, RandomState},
     io,
     net::{IpAddr, Ipv4Addr},
-    sync::{Arc, Condvar, Mutex, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, Condvar, Mutex, atomic::AtomicU64},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -22,7 +22,7 @@ fn now() -> u64 { unsafe { GetTickCount64() } }
 static RESUMES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn resumed() {
-    if wake::resume(now()) { RESUMES.fetch_add(1, Ordering::Release); }
+    wake::resume(now());
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,6 +43,7 @@ pub(crate) struct Snapshot {
     pub last_success: Option<SystemTime>,
     pub last_success_generation: u64,
     pub last_error: Option<(u64, u64, io::ErrorKind, Failure)>,
+    pub reconciliation: Option<bool>,
     pub checks: routeleap::doctor::NetworkChecks,
     pub recent: bool,
     pub outage_secs: u64,
@@ -53,8 +54,26 @@ pub(crate) struct Snapshot {
 #[repr(u8)]
 pub(crate) enum Failure {
     #[default]
-    Other, WireSock, Nrpt, Busy, Helper, Protocol, Driver, Cleanup, Profile, ServiceStopped, Storage,
-    Access, Uncertain, RollbackUnconfirmed, HttpsAccess, FilterInventory,
+    Other,
+    WireSock,
+    Nrpt,
+    Busy,
+    Helper,
+    Protocol,
+    Driver,
+    Cleanup,
+    Profile,
+    ServiceStopped,
+    Storage,
+    Access,
+    Uncertain,
+    RollbackUnconfirmed,
+    HttpsAccess,
+    FilterInventory,
+    DnsReadiness,
+    DnsActivation,
+    PhysicalDns,
+    Ipv4Required,
 }
 
 fn issue(error: &io::Error) -> Option<DesktopIssue> {
@@ -68,6 +87,10 @@ pub(crate) fn classify(error: &io::Error) -> Failure {
         Some(DesktopIssue::Access) => return Failure::Access,
         Some(DesktopIssue::HttpsAccess) => return Failure::HttpsAccess,
         Some(DesktopIssue::Uncertain) => return Failure::Uncertain,
+        Some(DesktopIssue::DnsReadiness) => return Failure::DnsReadiness,
+        Some(DesktopIssue::DnsActivation) => return Failure::DnsActivation,
+        Some(DesktopIssue::PhysicalDns) => return Failure::PhysicalDns,
+        Some(DesktopIssue::Ipv4Required) => return Failure::Ipv4Required,
         _ => (),
     }
     let message = error.to_string().to_ascii_lowercase();
@@ -96,24 +119,66 @@ pub(crate) fn classify(error: &io::Error) -> Failure {
 
 fn fault(error: io::Error) -> Fault {
     use io::ErrorKind::*;
-    let failure = classify(&error);
+    let unfinished = error
+        .get_ref()
+        .and_then(|s| s.downcast_ref::<split::IncompleteCleanup>());
+    let error = unfinished.map_or(&error, |cleanup| &cleanup.0);
+    let failure = classify(error);
     let kind = error.kind();
-    let state = if matches!(failure, Failure::ServiceStopped | Failure::Protocol | Failure::WireSock | Failure::Driver
-        | Failure::Nrpt | Failure::Cleanup | Failure::Access | Failure::HttpsAccess | Failure::Uncertain | Failure::RollbackUnconfirmed)
-        || matches!(kind, PermissionDenied | InvalidInput | InvalidData | Unsupported)
-        || error.raw_os_error() == Some(1060) {
+    let state = if matches!(failure, Failure::DnsReadiness | Failure::DnsActivation)
+        && kind != PermissionDenied
+    {
+        State::Retrying
+    } else if matches!(
+        failure,
+        Failure::ServiceStopped
+            | Failure::Protocol
+            | Failure::WireSock
+            | Failure::Driver
+            | Failure::Busy
+            | Failure::Nrpt
+            | Failure::Cleanup
+            | Failure::Access
+            | Failure::HttpsAccess
+            | Failure::Uncertain
+            | Failure::RollbackUnconfirmed
+    ) || matches!(
+        kind,
+        PermissionDenied | InvalidInput | InvalidData | Unsupported
+    ) || error.raw_os_error() == Some(1060)
+    {
         State::Blocked
     } else if matches!(kind, NotConnected | NetworkUnreachable | NetworkDown | HostUnreachable | AddrNotAvailable) {
         State::Waiting
-    } else { State::Retrying };
-    Fault { kind, failure, state, port: issue(&error) == Some(DesktopIssue::Port) }
+    } else {
+        State::Retrying
+    };
+    Fault {
+        kind,
+        failure,
+        state,
+        port: issue(error) == Some(DesktopIssue::Port),
+        cleanup: unfinished.is_some(),
+    }
 }
 
-fn profile_error(error: io::Error, elapsed: u64) -> Fault {
-    if matches!(error.raw_os_error(), Some(32 | 33)) || error.kind() == io::ErrorKind::WouldBlock
-        || (error.kind() == io::ErrorKind::NotFound && elapsed < 60) {
-        Fault { state: State::Retrying, failure: Failure::Profile, kind: error.kind(), port: false }
-    } else { Fault::blocked(error.kind(), Failure::Profile) }
+fn profile_error(error: io::Error) -> Fault {
+    if matches!(error.raw_os_error(), Some(32 | 33))
+        || matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+        )
+    {
+        Fault {
+            state: State::Retrying,
+            failure: Failure::Profile,
+            kind: error.kind(),
+            port: false,
+            cleanup: false,
+        }
+    } else {
+        Fault::blocked(error.kind(), Failure::Profile)
+    }
 }
 
 fn peer_addresses(host: &str) -> io::Result<Vec<IpAddr>> {
@@ -131,6 +196,13 @@ fn resolve(host: &str) -> io::Result<Ipv4Addr> {
     }).ok_or(io::ErrorKind::AddrNotAvailable.into())
 }
 
+fn verify_cleanup(repair: bool) -> io::Result<()> {
+    if repair {
+        split::reconcile()?;
+    }
+    split::cleanup_ready()
+}
+
 #[derive(Default)]
 struct Controller {
     plan: Mutex<Plan>,
@@ -145,7 +217,7 @@ impl Controller {
     fn next(&self) -> Option<Attempt> {
         let mut plan = self.lock();
         let mut offline = false;
-        let mut paused_route = None;
+        let mut candidate = None;
         while !plan.exit {
             let time = now();
             if let Some(attempt) = plan.begin(time) { return Some(attempt); }
@@ -153,8 +225,22 @@ impl Controller {
                 // Read only local state after rollback. An interface notification
                 // alone (including our own cleanup) must not reinstall the rule.
                 let current = automatic::route_state();
-                let changed = current != *paused_route.get_or_insert(current);
-                if plan.network_returned(time, changed, automatic::network_ready().is_ok()) {
+                let old = *plan.routes.get_or_insert(current);
+                let online = automatic::network_ready().is_ok();
+                // Never count an interface broadcast, a transient withdrawal
+                // or a v6 addition on the same link as a stable new path.
+                let changed = if online && old.requires_restart(current) {
+                    let (route, since) = candidate.get_or_insert((current, time));
+                    if *route != current {
+                        *route = current;
+                        *since = time;
+                    }
+                    time.saturating_sub(*since) >= 3_000
+                } else {
+                    candidate = None;
+                    false
+                };
+                if plan.network_returned(time, changed, online) {
                     routeleap::doctor::refresh_network();
                     record(Event::Network, plan.view.generation, 1);
                     continue;
@@ -184,36 +270,87 @@ impl Controller {
     }
 
     fn attempt(&self, a: &mut Attempt) -> Result<(), Fault> {
-        if a.preflight(|repair| {
+        let checked = a.preflight(|repair| {
             automatic::service_ready()?;
-            if repair { split::reconcile() } else { split::cleanup_ready() }
-        })? {
+            verify_cleanup(repair)
+        })?;
+        if checked {
+            let mut plan = self.lock();
+            if !plan.current(a) {
+                return Ok(());
+            }
+            plan.view.reconciliation = Some(true);
+            drop(plan);
             record(Event::Cleanup, a.id, 1);
         }
-        let profile_fault = |e| profile_error(e, self.lock().snapshot(now()).outage_secs);
-        let target = match a.target {
-            Some(target) => target,
-            None => {
-                let mode = status().map_err(fault)?;
-                if mode == login::Status::Off { return Ok(()); }
-                let intent = profiles::intent(mode == login::Status::Automatic).map_err(profile_fault)?;
-                let Some(target) = intent.target else { return Ok(()) };
-                target
-            }
-        };
         if a.cancelled() { return Ok(()); }
-        profiles::target_ready(target).map_err(profile_fault)?;
+        // Until the first admission, recheck the authority for a delayed
+        // launch. An update never inherits login's legacy migration rights.
+        let saved = match a.source {
+            Some(source) => {
+                let mode = source.mode().map_err(fault)?;
+                let Some(read) = source.decision(mode, a.target.is_some()) else {
+                    return Ok(());
+                };
+                read
+            }
+            None => profiles::saved(),
+        }
+        .map_err(profile_error)?;
+        let Some(target) = saved.target else {
+            let mut plan = self.lock();
+            if plan.current(a) {
+                plan.cancel(true);
+            }
+            return Ok(());
+        };
+        if a.target.is_some_and(|requested| requested != target) {
+            return Err(Fault::blocked(io::ErrorKind::InvalidData, Failure::Profile));
+        }
+        if !self.lock().bind(a, target) {
+            return Ok(());
+        }
+        let late = a.target.is_none();
+        a.target = Some(target);
+        if let Some(hold) = saved.hold
+            && a.release != Some(hold)
+        {
+            a.from_disk = true;
+            return Err(Fault::blocked(io::ErrorKind::Other, Failure::held(hold)));
+        }
+        if late && startup(None).unwrap_or(false) && recovery::arm_late(&a.stop).is_err() {
+            record(Event::GuardFailed, a.id, 1);
+        }
+        if a.cancelled() { return Ok(()); }
+        profiles::target_ready(target).map_err(profile_error)?;
         automatic::service_ready().map_err(fault)?;
         record(Event::ServiceReady, a.id, 1);
         if a.gate == Gate::Check { split::desktop_ready().map_err(fault)?; }
-        if !self.lock().admitted(a, target) { return Ok(()); }
-        if a.target.is_none() {
-            // Late profile availability: the initial UI command could not arm
-            // the watcher. Do not let a completed Stop race a delayed spawn.
-            if recovery::arm_late(&a.stop).is_err() { record(Event::GuardFailed, a.id, 1); }
-            if a.cancelled() { return Ok(()); }
-        }
         automatic::network_ready().map_err(fault)?;
+        if a.cancelled() {
+            return Ok(());
+        }
+        if let Some(hold) = saved.hold {
+            // Profile/service availability may have delayed this attempt
+            // past a previous successful preflight. Require current proof.
+            if !checked && matches!(hold, Hold::Rollback | Hold::Cleanup) {
+                a.gate = Gate::Reconcile;
+                a.repair = false;
+                a.preflight(verify_cleanup)?;
+            }
+            let released = profiles::safety(saved, None)
+                .map_err(|e| Fault::blocked(e.kind(), Failure::Storage))?;
+            if !released.permits(target) {
+                return Err(Fault::blocked(io::ErrorKind::Interrupted, Failure::Profile));
+            }
+        }
+        let routes = automatic::route_state();
+        if !self.lock().admitted(a, routes) {
+            return Ok(());
+        }
+        if a.cancelled() {
+            return Ok(());
+        }
         doh::prewarm();
         let result = split::run_desktop(split::Desktop {
             target, port: a.port, resolve, peer_addresses, fallback: doh::fallback, prewarm: doh::prewarm,
@@ -224,6 +361,9 @@ impl Controller {
                     plan.draining(a, now());
                     return;
                 };
+                if !plan.current(a) {
+                    return;
+                }
                 let health = stats.health;
                 let old = plan.view.session.health;
                 let changed = health.proof.is_some() && health.proof != old.proof;
@@ -267,24 +407,49 @@ impl Controller {
                 record(Event::Failure, id, (f.failure as u64) << 32 | f.kind as u64);
                 if f.port { record(Event::Port, id, attempt.port as u64); }
             }
-            let reconciliation = attempt.reconcile_failure(failure, || {
-                self.lock().draining(&attempt, now());
-                record(Event::Cleanup, id, 0);
-                split::reconcile().is_ok()
-            });
-            let failure = if let (Some(true), Some(f)) = (reconciliation, failure) {
-                record(Event::Cleanup, id, 1);
-                Some(if f.failure == Failure::RollbackUnconfirmed {
-                    Fault::blocked(f.kind, Failure::Uncertain)
-                } else {
-                    Fault { state: State::Retrying, failure: Failure::Other, ..f }
+            let reconciliation = attempt
+                .reconcile_failure(failure, || {
+                    self.lock().draining(&attempt, now());
+                    record(Event::Cleanup, id, 0);
+                    // A lost ARM reply must not trigger another mutation. Verify
+                    // effective policy and worker release before any retry.
+                    let repair = !failure.is_some_and(|f| f.failure == Failure::DnsActivation);
+                    verify_cleanup(repair).is_ok()
                 })
+                .or_else(|| (attempt.gate == Gate::Reconcile).then_some(false));
+            if reconciliation == Some(true) {
+                record(Event::Cleanup, id, 1);
+            }
+            attempt.reconciliation = reconciliation;
+            let hold = failure.and_then(|f| f.after_cleanup(reconciliation).failure.hold());
+            // Persist only a newly observed safety stop, never replay a
+            // recovered marker or turn a concurrent Stop back into Connect.
+            let storage = if let (Some(hold), Some(target)) = (hold, attempt.target)
+                && !attempt.from_disk
+                && attempt.gate != Gate::Reconcile
+                && self.lock().may_suspend(&attempt)
+            {
+                profiles::safety(
+                    Intent {
+                        target: Some(target),
+                        hold: None,
+                    },
+                    Some(hold),
+                )
+                .err()
             } else {
-                failure
+                None
             };
             let time = now();
             let mut plan = self.lock();
             plan.finish(&attempt, time, failure, random.hash_one(id));
+            if let Some(error) = storage
+                && plan.view.wanted
+            {
+                plan.view.failure = Failure::Storage;
+                plan.view.error = Some(error.kind());
+                record(Event::Storage, id, 0);
+            }
             let due = plan.due;
             let view = plan.view;
             drop(plan);
@@ -300,6 +465,25 @@ impl Controller {
 pub(crate) enum Resume { Login, Recovery, Update }
 
 impl Resume {
+    fn mode(self) -> io::Result<login::Status> {
+        if self == Self::Update {
+            // Same shell identity, installation and reparse checks as login.
+            login::automatic("status", &installed()?)
+        } else {
+            status()
+        }
+    }
+
+    fn decision(self, mode: login::Status, bound: bool) -> Option<io::Result<Intent>> {
+        self.read(mode, |legacy| {
+            if self == Self::Update || bound {
+                profiles::saved()
+            } else {
+                profiles::intent(legacy)
+            }
+        })
+    }
+
     // Only a live, committed replacement may continue with sign-in disabled.
     // Never migrate an old selected slot during that handoff.
     fn read<T>(self, mode: login::Status, load: impl FnOnce(bool) -> T) -> Option<T> {
@@ -325,7 +509,7 @@ impl Default for Engine {
 }
 
 impl Engine {
-    fn request(&mut self, target: Option<Target>, origin: Event) -> io::Result<()> {
+    fn request(&mut self, target: Option<Target>, source: Option<Resume>) -> io::Result<()> {
         if self.thread.is_none() {
             let controller = self.controller.clone();
             self.thread = Some(thread::Builder::new().name("routeleap-controller".into()).spawn(move || controller.run())?);
@@ -335,8 +519,17 @@ impl Engine {
             plan.view.generation = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default().as_millis() as u64;
         }
-        if !plan.request(now(), target, !matches!(origin, Event::Connect)) { return Ok(()); }
-        let id = plan.view.generation + 1;
+        if !plan.request(now(), target, source.is_some()) {
+            return Ok(());
+        }
+        plan.source = source;
+        let origin = match source {
+            None => Event::Connect,
+            Some(Resume::Login) => Event::Login,
+            Some(Resume::Recovery) => Event::Recover,
+            Some(Resume::Update) => Event::Update,
+        };
+        let id = plan.view.generation.wrapping_add(1);
         record(origin, id, 1);
         drop(plan);
         self.controller.changed.notify_one();
@@ -347,33 +540,43 @@ impl Engine {
     }
 
     pub(crate) fn start(&mut self) -> io::Result<()> {
-        if self.controller.lock().view.wanted { return Ok(()); }
+        {
+            let plan = self.controller.lock();
+            if plan.exit || plan.view.wanted {
+                return Ok(());
+            }
+        }
         let target = profiles::want_active()?;
         routeleap::doctor::refresh_network();
-        self.request(Some(target), Event::Connect)
+        self.request(Some(target), None)
     }
 
     pub(crate) fn update_wanted(&self) -> bool {
-        self.controller.lock().requested_profile().is_some()
+        // Never query Windows under the controller lock. A late profile binding
+        // is not admission; only an admitted session can outlive disabled login.
+        let pending = self.controller.lock().pending_login();
+        let enabled = pending && startup(None).unwrap_or(false);
+        self.controller.lock().handoff_profile(enabled).is_some()
     }
 
     pub(crate) fn ensure_connected(&mut self, source: Resume) -> io::Result<()> {
-        let view = self.controller.lock().view;
-        if view.wanted || view.manually_stopped { return Ok(()); }
-        let origin = match source {
-            Resume::Login => Event::Login, Resume::Recovery => Event::Recover, Resume::Update => Event::Update,
-        };
-        let mode = if source == Resume::Update {
-            // Same shell identity, installation and reparse checks as login.
-            login::automatic("status", &installed()?)?
-        } else {
-            match status() {
-                Ok(mode) => mode,
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => return self.request(None, origin),
-                Err(e) => return Err(e),
+        let view = {
+            let plan = self.controller.lock();
+            if plan.exit || plan.view.wanted || plan.view.manually_stopped {
+                return Ok(());
             }
+            plan.view
         };
-        let Some(intent) = source.read(mode, profiles::intent) else { return Ok(()) };
+        let mode = match source.mode() {
+            Ok(mode) => mode,
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => {
+                return self.request(None, Some(source));
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(intent) = source.decision(mode, false) else {
+            return Ok(());
+        };
         let target = match intent {
             Ok(intent) if intent.target.is_none() => {
                 self.controller.lock().view.manually_stopped = true;
@@ -381,10 +584,9 @@ impl Engine {
                 return Ok(());
             }
             Ok(intent) => intent.target,
-            Err(error) if source == Resume::Update => return Err(error),
             Err(_) => None, // Profile store may not be mounted yet. The controller rechecks it.
         };
-        self.request(target, origin)
+        self.request(target, Some(source))
     }
 
     pub(crate) fn stop(&mut self) -> io::Result<()> {
@@ -419,7 +621,10 @@ impl Engine {
         let id = plan.view.generation;
         drop(plan);
         self.controller.changed.notify_one();
-        if self.thread.is_some() { record(Event::Shutdown, id, 1); }
+        if self.thread.is_some() {
+            let _ = recovery::register(false);
+            record(Event::Shutdown, id, 1);
+        }
     }
 
     pub(crate) fn try_now(&mut self) {
@@ -449,14 +654,27 @@ impl Engine {
         let target = plan.requested_profile();
         drop(plan);
         view.checks = routeleap::doctor::network_checks();
-        if view.session.health.network != view.checks.network {
-            view.session.health = routeleap::routing::Connectivity {
-                network: view.checks.network, ..Default::default()
-            };
-        }
-        view.recent = view.session.health.proven();
+        refresh_health(&mut view);
         (view, target)
     }
+}
+
+fn refresh_health(view: &mut Snapshot) {
+    if view.session.health.network != view.checks.network
+        || (view.session.dns_ready && !view.session.dns_current())
+    {
+        view.session.health = routeleap::routing::Connectivity {
+            network: view.checks.network,
+            ..Default::default()
+        };
+        view.session.dns_ready = false;
+        view.session.discord_policy = split::DiscordPolicy::Pending;
+        view.session.rules = 0;
+        if view.state == State::Active {
+            view.state = State::Starting;
+        }
+    }
+    view.recent = view.session.health.proven();
 }
 
 impl Drop for Engine {

@@ -6,17 +6,10 @@ use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}, mpsc};
 use std::{
     cell::Cell,
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
-    os::windows::io::AsRawSocket,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
-use windows_sys::Win32::{
-    NetworkManagement::{
-        IpHelper::{GetAdaptersAddresses, GetIfEntry2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2},
-        Ndis::IfOperStatusUp,
-    },
-    Networking::WinSock::{AF_INET, IP_UNICAST_IF, IPPROTO_IP, SOCKADDR_IN, setsockopt},
-};
+use crate::tunnel::dns::physical::{self, Server, Servers};
 
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -273,12 +266,12 @@ pub(super) fn race_peers(
         deadline.saturating_duration_since(start), stagger);
     let (tx, rx) = mpsc::sync_channel(super::race::LIMIT);
     let cancel = Arc::new(Cancel(Mutex::new(Some(Vec::new()))));
-    let revisions = crate::routing::revisions();
+    let revisions = crate::routing::target_revisions(name);
     let mut extended = false;
     let mut ready = None;
     let mut silent = 0;
     while !plan.done() {
-        if crate::routing::revisions() != revisions {
+        if crate::routing::target_revisions(name) != revisions {
             cancel.stop();
             return (None, Tls::Unknown);
         }
@@ -652,7 +645,7 @@ pub(super) fn control(
 pub(super) fn cached(
     name: &str,
     answers: &[Ipv4Addr],
-    upstream: &[(u32, Ipv4Addr)],
+    upstream: &[Server],
     deadline: Instant,
     stagger: Duration,
 ) -> Option<(Ipv4Addr, bool)> {
@@ -700,12 +693,22 @@ pub(super) struct DirectPeers<'a> {
 // spans network IO, and every observer still has its own absolute deadline.
 #[derive(Default)]
 pub(super) struct Health {
+    control_blocked: bool,
     until: std::sync::atomic::AtomicU64,
     running: Mutex<bool>,
     changed: std::sync::Condvar,
     measured: Mutex<Option<crate::routing::Check>>,
 }
 impl Health {
+    pub(super) fn configured(control_blocked: bool) -> Self {
+        Self {
+            control_blocked,
+            ..Default::default()
+        }
+    }
+    pub(super) fn fresh(&self) -> Self {
+        Self::configured(self.control_blocked)
+    }
     pub(super) fn latest(&self) -> Option<crate::routing::Check> {
         *self.measured.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -714,38 +717,96 @@ impl Health {
         super::now() < self.until.load(Ordering::Acquire)
     }
 
-    pub(super) fn check(&self, deadline: Instant, check: impl FnOnce() -> bool) -> bool {
-        if self.valid() { return true; }
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
+    // A fresh, already verified direct TLS preflight can inform learning
+    // without initiating an extra external control or fabricating a test.
+    pub(super) fn direct_observed(&self) {
+        self.until
+            .fetch_max(super::now() + 10_000, Ordering::Release);
+    }
+
+    pub(super) fn check(
+        &self,
+        deadline: Instant,
+        check: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        if self.valid() {
+            return Some(true);
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if *running {
             let _wait = self.changed.wait_timeout_while(running, left, |busy| *busy)
                 .unwrap_or_else(|e| e.into_inner());
-            return self.valid() && Instant::now() < deadline;
+            return (self.valid() && Instant::now() < deadline).then_some(true);
         }
-        if self.valid() { return true; }
+        if self.valid() {
+            return Some(true);
+        }
         let mut running = running;
         *running = true;
         drop(running);
-        let success = check() && Instant::now() < deadline;
-        // A cache hit or a waiter timing out is not a fresh measurement.
-        use crate::routing::{Check, Outcome};
-        *self.measured.lock().unwrap_or_else(|e| e.into_inner()) = Some(Check {
-            at: Instant::now(), outcome: if success { Outcome::Verified } else { Outcome::DirectFailed },
-        });
-        if success {
-            self.until.store(super::now() + 10_000, Ordering::Release);
+        let success = check().map(|v| v && Instant::now() < deadline);
+        // A revoked/absent grant, a cache hit or a waiter timing out is
+        // neither a fresh measurement nor a failure of normal internet.
+        if let Some(verified) = success {
+            use crate::routing::{Check, Outcome};
+            *self.measured.lock().unwrap_or_else(|e| e.into_inner()) = Some(Check {
+                at: Instant::now(),
+                outcome: if verified {
+                    Outcome::Verified
+                } else {
+                    Outcome::DirectFailed
+                },
+            });
+            if verified {
+                self.direct_observed();
+            }
         }
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
         self.changed.notify_all();
         success
     }
 }
-pub(super) fn healthy(upstream: &[(u32, Ipv4Addr)], deadline: Instant, health: &Health) -> bool {
+pub(super) fn healthy(upstream: &[Server], deadline: Instant, health: &Health) -> bool {
+    adapter_health(upstream, deadline, health) == Some(true)
+}
+
+pub(super) fn adapter_health(
+    upstream: &[Server],
+    deadline: Instant,
+    health: &Health,
+) -> Option<bool> {
     health.check(deadline, || {
-        physical_lookup("example.com", upstream, None, deadline)
-            .filter(|ip| safe(*ip))
-            .is_some_and(|ip| first_tls("example.com", ip, deadline) == Tls::Verified)
+        #[cfg(feature = "desktop")]
+        let scope = crate::doctor::comparison::Scope::capture(false)?;
+        #[cfg(feature = "desktop")]
+        let live = || scope.live();
+        #[cfg(not(feature = "desktop"))]
+        let live = || true;
+        let name = crate::routing::ADAPTER_CONTROL;
+        if health.control_blocked
+            || !live()
+            || !crate::routing::external_allowed(name)
+            || !crate::routing::control_eligible()
+        {
+            return None;
+        }
+        let result = lookup_packet(
+            name,
+            upstream,
+            false,
+            deadline,
+            Duration::from_secs(1),
+            live,
+        )
+        .and_then(|(reply, q)| crate::tunnel::dns::physical_answer(&reply, &q))
+        .filter(|ip| live() && safe(*ip))
+        .is_some_and(|ip| first_tls(name, ip, deadline) == Tls::Verified);
+        #[cfg(feature = "desktop")]
+        if !scope.current() {
+            return None;
+        }
+        Some(result)
     })
 }
 
@@ -755,7 +816,7 @@ pub(super) fn direct(
     mode: DirectMode,
     resolve: fn(&str) -> io::Result<Ipv4Addr>,
     peers: DirectPeers<'_>,
-    upstream: &[(u32, Ipv4Addr)],
+    upstream: &[Server],
     healthy_until: &Health,
 ) -> Option<(Ipv4Addr, bool)> {
     if !valid_name(name) {
@@ -855,77 +916,46 @@ unsafe extern "system" {
     fn random(buffer: *mut u8, length: u32) -> u8;
 }
 
-// Use the physical adapter's configured resolvers, without overriding their order.
-pub(super) fn servers() -> Vec<(u32, Ipv4Addr)> {
-    let mut size = 15_000u32;
-    for _ in 0..3 {
-        if size > 1_048_576 {
-            break;
-        }
-        let mut storage = vec![0u64; (size as usize).div_ceil(8)];
-        let status = unsafe {
-            GetAdaptersAddresses(
-                AF_INET as u32,
-                0,
-                std::ptr::null(),
-                storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                &mut size,
-            )
-        };
-        if status == 111 {
-            continue;
-        }
-        if status != 0 {
-            break;
-        }
-        let mut result = Vec::new();
-        let mut adapter = storage.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-        while !adapter.is_null() && result.len() < 8 {
-            let a = unsafe { &*adapter };
-            let index = unsafe { a.Anonymous1.Anonymous.IfIndex };
-            let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
-            if index != 0
-                && a.OperStatus == IfOperStatusUp
-                && unsafe { GetIfEntry2(&mut row) } == 0
-                && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0
-            {
-                let mut dns = a.FirstDnsServerAddress;
-                while !dns.is_null() && result.len() < 8 {
-                    let d = unsafe { &*dns };
-                    if d.Address.iSockaddrLength as usize >= std::mem::size_of::<SOCKADDR_IN>()
-                        && !d.Address.lpSockaddr.is_null()
-                    {
-                        let addr = unsafe { &*d.Address.lpSockaddr.cast::<SOCKADDR_IN>() };
-                        if addr.sin_family == AF_INET {
-                            let ip =
-                                Ipv4Addr::from(unsafe { addr.sin_addr.S_un.S_addr }.to_ne_bytes());
-                            if !ip.is_unspecified()
-                                && !ip.is_loopback()
-                                && !ip.is_multicast()
-                                && !ip.is_broadcast()
-                                && !crate::automatic::known_block_page(ip.into())
-                                && !result.contains(&(index, ip))
-                            {
-                                result.push((index, ip));
-                            }
-                        }
-                    }
-                    dns = d.Next;
-                }
-            }
-            adapter = a.Next;
-        }
-        return result;
-    }
-    Vec::new()
+pub(super) fn servers() -> Servers {
+    let routes = crate::automatic::watchdog::network::snapshot();
+    physical::discover(routes.interface(false), routes.interface(true))
 }
 
 fn physical_lookup(
     name: &str,
-    servers: &[(u32, Ipv4Addr)],
+    servers: &[Server],
     authenticated: Option<Ipv4Addr>,
     deadline: Instant,
 ) -> Option<Ipv4Addr> {
+    let attempt = if authenticated.is_some() { Duration::from_millis(180) } else { Duration::from_secs(1) };
+    match lookup_packet(name, servers, false, deadline, attempt, || true) {
+        Some((packet, query)) => crate::tunnel::dns::physical_answer(&packet, &query),
+        None => authenticated,
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(super) fn control_peer(
+    name: &str,
+    servers: &[Server],
+    v6: bool,
+    deadline: Instant,
+    current: impl Fn() -> bool,
+) -> Option<SocketAddr> {
+    let (packet, query) =
+        lookup_packet(name, servers, v6, deadline, Duration::from_secs(1), current)?;
+    let ip = crate::tunnel::dns::control_answer(&packet, &query, v6)?;
+    Some(SocketAddr::new(ip, 443))
+}
+
+fn lookup_packet(
+    name: &str,
+    servers: &[Server],
+    v6: bool,
+    deadline: Instant,
+    attempt: Duration,
+    current: impl Fn() -> bool,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut id = [0u8; 2];
     if unsafe { random(id.as_mut_ptr(), id.len() as u32) } == 0 {
         return None;
@@ -937,48 +967,20 @@ fn physical_lookup(
         query.push(label.len() as u8);
         query.extend_from_slice(label.as_bytes());
     }
-    query.extend_from_slice(&[0, 0, 1, 0, 1]);
-    let attempt = if authenticated.is_some() { Duration::from_millis(180) } else { Duration::from_secs(1) };
+    query.extend_from_slice(&[0, 0, if v6 { 28 } else { 1 }, 0, 1]);
     let end = deadline.min(Instant::now() + WAIT.min(attempt * 3));
-    for &(index, server) in servers {
-        let Some(left) = end
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-        else {
+    for (i, server) in servers.iter().enumerate() {
+        let now = Instant::now();
+        if now >= end || !current() {
             break;
-        };
-        let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            continue;
-        };
-        let if_index = index.to_be();
-        let rc = unsafe {
-            setsockopt(
-                socket.as_raw_socket() as _,
-                IPPROTO_IP,
-                IP_UNICAST_IF,
-                (&if_index as *const u32).cast(),
-                4,
-            )
-        };
-        if rc != 0
-            || socket
-                .set_read_timeout(Some(left.min(attempt)))
-                .is_err()
-            || socket
-                .set_write_timeout(Some(left.min(attempt)))
-                .is_err()
-            || socket.connect((server, 53)).is_err()
-            || socket.send(&query).is_err()
-        {
-            continue;
         }
-        let mut response = [0u8; 4096];
-        if let Ok(n) = socket.recv(&mut response) {
-            if n >= 12 && response[..2] == id && response[2] & 0xfa == 0x80 && response[3] & 15 == 2 {
+        let slice = attempt.min((end - now) / (servers.len() - i) as u32);
+        if let Ok(packet) = server.exchange(&query, now + slice, &current) {
+            if packet[3] & 15 == 2 {
                 continue;
             }
-            return crate::tunnel::dns::physical_answer(&response[..n], &query);
+            return Some((packet, query));
         }
     }
-    authenticated
+    None
 }

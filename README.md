@@ -2,13 +2,13 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.4.2
+# RouteLeap 0.4.3
 
 **Choose which apps and sites use WireGuard. Keep the rest on your usual connection.**
 
 Built in Rust for Windows x64 · No analytics · [Türkçe](README.tr.md) · [AGPL-3.0](LICENSE)
 
-**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.2/RouteLeap-0.4.2-Setup.exe)** · 7.55 MB · [v0.4.2](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.2) · [Verify your download](#verify-your-download)
+**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/RouteLeap-0.4.3-Setup.exe)** · 7.91 MB · [v0.4.3](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.3) · [Verify your download](#verify-your-download)
 
 [Linux preview for Ubuntu Desktop 24.04 x64](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) · [Linux setup and recovery](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.0-preview.1/linux/README.md)
 
@@ -36,7 +36,7 @@ You'll need a WireGuard profile. RouteLeap doesn't include a VPN server or an ac
 
 After **Connect**, retry continues through an outage even with the panel hidden. **Disconnect**, **Quit** and **Restore my internet** cancel future attempts across restarts. Hiding the window, sleep, an update or Windows shutdown does not. RouteLeap does not start a service stopped by an administrator.
 
-If access stops working, use **Restore my internet** in the panel or tray menu. **Ctrl+Alt+F10** is available only if Windows granted the shortcut. This stops retries and checks removal of RouteLeap temporary rules; it does not reset Windows networking or prove Internet access. If DNS activation fails or several signals indicate a possible regression, RouteLeap pauses rather than immediately repeating the change. Check **Connection Doctor**, then use **Try now** or wait for a network change.
+If you lose access, select **Restore my internet** in the panel or tray menu. **Ctrl+Alt+F10** works only while the panel is running and Windows has registered the shortcut. Recovery checks removal of temporary RouteLeap rules. It neither resets Windows networking nor assumes internet access is back. A temporary readiness failure can be retried after safe rollback. If rule removal cannot be confirmed, recover first. If the connection was paused to protect normal access, check **Connection Doctor**.
 
 With **Start with Windows** enabled, signing in to the same account reconnects the same profile if your last request was Connect. After a manual disconnect only the panel starts. On first migration, an enabled `auto-login` with no saved decision uses the selected profile. Windows startup restrictions always apply. A removed or replaced profile is never silently substituted.
 
@@ -54,13 +54,13 @@ The service starts with Windows. While disconnected, it stays idle without tempo
 
 An update resumes an active connection with the same profile even when **Start with Windows** is off. It does not reconnect after a manual stop. If an update fails, **Check again** refreshes the release list. Review the version again before downloading.
 
-**Offline maintenance:** `Uninstall.exe` in the installation folder, **Settings → Repair / remove**, Windows **Installed apps** and **Programs and Features** open the same protected maintenance tool. Neither the download nor internet access is required. If the panel will not open, choose **Restore my internet**. If maintenance is missing or the installation is older, open a verified 0.4.2 installer. After recovering an interrupted operation, reopen Setup and choose the intended action again.
+**Offline maintenance:** `Uninstall.exe` in the installation folder, **Settings → Repair / remove**, Windows **Installed apps** and **Programs and Features** open the same protected maintenance tool. Neither the download nor internet access is required. If the panel will not open, choose **Restore my internet**. If maintenance is missing or the installation is older, open a verified 0.4.3 installer. After recovering an interrupted operation, reopen Setup and choose the intended action again.If an interrupted 0.4.2 operation requires the original maintenance tool, place the verified `RouteLeap-0.4.2-Setup.exe` next to the 0.4.3 installer. Do not delete unknown files.
 
 **Uninstall → Remove completely** removes the app and service along with this account’s saved profiles, settings, routes and verified installation backups. To keep your data, select **Uninstall and keep profiles and settings** instead. Original imports, other accounts and items of uncertain ownership are left alone. Review the final report for retained items and any required restart.
 
 ## Routing limits
 
-Selective IPv6 routing also needs a compatible profile and network. RouteLeap has no kill switch. Browser DNS settings, encrypted server names and shared IP addresses can affect which route a connection takes. You may need to refresh a newly learned site.
+Windows IPv6 can stay enabled. Reaching a configured DNS server over IPv4 or IPv6 is separate from carrying IPv6 traffic through the tunnel. Direct applications keep using Windows networking. When a target requires the tunnel but has no usable tunneled IPv6 path, that connection may fail; an allowed IPv4 destination is evaluated separately. There is no system-wide kill switch. Browser DNS settings, encrypted server names and shared addresses can prevent target identification. You may need to refresh a newly learned site.
 
 A saved rule is not evidence of a connection. A verified DNS answer can use a temporary, destination-specific address. New connections using that cached address revalidate expired permissions. If independent DNS, an earlier session’s cache or an unidentified process prevents attribution, RouteLeap does not redirect a shared IP or the entire browser. An observed reply is not proof of page content.
 
@@ -70,7 +70,7 @@ Profiles and saved rules are encrypted locally with Windows DPAPI. RouteLeap col
 
 ## Verify your download
 
-Compare the installer hash with [SHA256SUMS for 0.4.2](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.2/SHA256SUMS). For older versions, use the manifest attached to that release.
+Compare the installer hash with [SHA256SUMS for 0.4.3](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/SHA256SUMS). For older versions, use the manifest attached to that release.
 
 Setup and RouteLeapService have no Windows publisher signature. SmartScreen may warn you, and managed devices may block installation. See [Windows download guidance](ANTIVIRUS.md).
 
@@ -78,7 +78,7 @@ Setup and RouteLeapService have no Windows publisher signature. SmartScreen may 
 <summary>PowerShell command and update checks</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.4.2-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.4.3-Setup.exe -Algorithm SHA256
 ```
 
 The panel checks GitHub for releases every 12 hours or on request. Enable beta releases in Settings to see pre-releases. **Update available** shows the installed and offered versions. Only **Download and install** starts the download. Before asking for administrator approval, RouteLeap verifies the Ed25519 signature on `SHA256SUMS` and the installer hash. These checks cover the update files and do not establish the Windows publisher's identity.

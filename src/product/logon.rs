@@ -13,15 +13,21 @@ use windows_sys::Win32::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Logon {
+struct Session {
     authentication: (u32, i32),
     session: u32,
     started: i64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Logon {
+    id: Session,
+    claimed: i64,
+}
+
 // Shell and panel logon tokens, installation and HKCU ownership are verified
 // by daily::status. Never carry a stamp between distinct sign-ins or users.
-fn current() -> Option<(Logon, i64)> {
+fn current() -> Option<(Session, i64)> {
     unsafe {
         let authentication = crate::recovery::logon(GetCurrentProcess()).ok()?;
         let mut bytes = 0;
@@ -30,11 +36,25 @@ fn current() -> Option<(Logon, i64)> {
             &mut buffer, &mut bytes) == 0 || buffer.is_null() { return None; }
         let result = if bytes as usize >= size_of::<WTSINFOW>() {
             let info = &*buffer.cast::<WTSINFOW>();
-            (info.State == WTSActive && info.SessionId != 0 && info.LogonTime > 0
-                && info.CurrentTime >= info.LogonTime).then_some((Logon {
-                authentication, session: info.SessionId, started: info.LogonTime,
-            }, info.CurrentTime - info.LogonTime))
-        } else { None };
+            if info.State == WTSActive
+                && info.SessionId != 0
+                && info.LogonTime > 0
+                && info.CurrentTime >= info.LogonTime
+            {
+                Some((
+                    Session {
+                        authentication,
+                        session: info.SessionId,
+                        started: info.LogonTime,
+                    },
+                    info.CurrentTime - info.LogonTime,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         WTSFreeMemory(buffer.cast());
         result
     }
@@ -64,7 +84,7 @@ impl Drop for Key {
     fn drop(&mut self) { unsafe { RegCloseKey(self.0); } }
 }
 
-impl Logon {
+impl Session {
     fn key(&self) -> Vec<u16> {
         let (low, high) = self.authentication;
         wide(&format!("Volatile Environment\\RouteLeap-{:x}-{high:x}-{low:x}-{:x}", self.session, self.started))
@@ -86,13 +106,46 @@ impl Logon {
         let _key = Key(handle);
         Ok(disposition == REG_CREATED_NEW_KEY)
     }
+}
 
-    pub(super) fn is_current(self) -> bool {
-        current().is_some_and(|(logon, _)| logon == self)
+impl Logon {
+    // This supplements the monotonic controller deadline. A suspended
+    // process must not spend a ticket after a long sleep or clock rollback.
+    fn valid(self, id: Session, age: i64) -> bool {
+        id == self.id
+            && (0..super::discord::WAIT.as_secs() as i64 * 10_000_000)
+                .contains(&(age - self.claimed))
     }
 
-    pub(super) fn spend(self) -> bool {
-        self.is_current() && self.mark("\\Requested").unwrap_or(false)
+    pub(super) fn is_current(self) -> bool {
+        current().is_some_and(|(id, age)| self.valid(id, age))
+    }
+
+    pub(super) fn spend(
+        self,
+        target: profiles::Target,
+        timely: impl Fn() -> bool,
+        ready: impl FnOnce() -> bool,
+    ) -> bool {
+        crate::daily::startup(None).unwrap_or(false)
+            && profiles::PanelPreferences::load().discord_startup
+            && profiles::target_ready(target).is_ok()
+            && profiles::saved().is_ok_and(|intent| intent.permits(target))
+            && Self::request(
+                || self.is_current() && timely(),
+                || self.id.mark("\\Requested").unwrap_or(false),
+                ready,
+            )
+    }
+
+    // WTS starts at claim, before scheduling. Recheck both clocks after the
+    // irreversible registry operation and the final worker/installation checks.
+    fn request(
+        current: impl Fn() -> bool,
+        mark: impl FnOnce() -> bool,
+        ready: impl FnOnce() -> bool,
+    ) -> bool {
+        current() && mark() && ready() && current()
     }
 }
 
@@ -110,5 +163,8 @@ pub(super) fn take() -> Option<Logon> {
         return None;
     }
     let _key = Key(key);
-    logon.mark("\\Claimed").ok()?.then_some(logon)
+    logon.mark("\\Claimed").ok()?.then_some(Logon {
+        id: logon,
+        claimed: age,
+    })
 }

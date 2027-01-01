@@ -99,7 +99,8 @@ impl Probe {
             *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active {
                 owner: Arc::downgrade(&owner),
                 keys: RandomState::new(),
-                failures: Failures::default(),
+                since: Instant::now(),
+                records: Evidence::default(),
                 first_answer: false,
             });
         }
@@ -107,20 +108,58 @@ impl Probe {
     }
 
     pub(crate) fn ready(&self) -> io::Result<()> {
-        let deadline = Instant::now() + TIMEOUT;
-        if exchange(&self.owner.udp, deadline)? && exchange_tcp(&self.owner.tcp, deadline)? {
+        let (udp, tcp) = pair(&self.owner);
+        if udp? && tcp? {
             Ok(())
         } else {
             Err(io::ErrorKind::InvalidData.into())
         }
     }
+
+    // No thread creation on the healthy idle path. Confirm an apparent
+    // failure on both transports with the same budget used for admission.
+    pub(crate) fn heartbeat(&self) -> io::Result<()> {
+        if exchange(&self.owner.udp, Instant::now() + TIMEOUT / 2).unwrap_or(false)
+            && exchange_tcp(&self.owner.tcp, Instant::now() + TIMEOUT / 2).unwrap_or(false)
+        {
+            return Ok(());
+        }
+        self.ready()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn reset_evidence(&self) {
+        let mut state = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = state.as_mut()
+            && active.owner.ptr_eq(&Arc::downgrade(&self.owner))
+        {
+            active.since = Instant::now();
+            active.records = Evidence::default();
+        }
+    }
+}
+
+// One absolute deadline. A stalled UDP receive cannot starve TCP, or vice versa.
+fn pair(owner: &Owner) -> (io::Result<bool>, io::Result<bool>) {
+    let deadline = Instant::now() + TIMEOUT;
+    std::thread::scope(|scope| {
+        let udp =
+            std::thread::Builder::new().spawn_scoped(scope, || exchange(&owner.udp, deadline));
+        let tcp = exchange_tcp(&owner.tcp, deadline);
+        let udp = udp.and_then(|job| {
+            job.join()
+                .map_err(|_| io::Error::other("DNS probe stopped"))?
+        });
+        (udp, tcp)
+    })
 }
 
 #[cfg(feature = "desktop")]
 struct Active {
     owner: Weak<Owner>,
     keys: RandomState,
-    failures: Failures,
+    since: Instant,
+    records: Evidence,
     first_answer: bool,
 }
 
@@ -141,11 +180,7 @@ impl Drop for Probe {
 pub(crate) fn diagnostic_pair() -> (io::Result<Option<bool>>, io::Result<Option<bool>>) {
     let owner = || ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.owner.upgrade();
     let Some(socket) = owner() else { return (Ok(None), Ok(None)) };
-    let udp = exchange(&socket.udp, Instant::now() + TIMEOUT);
-    if !owner().is_some_and(|current| Arc::ptr_eq(&current, &socket)) {
-        return (Ok(None), Ok(None));
-    }
-    let tcp = exchange_tcp(&socket.tcp, Instant::now() + TIMEOUT);
+    let (udp, tcp) = pair(&socket);
     if owner().is_some_and(|current| Arc::ptr_eq(&current, &socket)) {
         (udp.map(Some), tcp.map(Some))
     } else {
@@ -156,39 +191,153 @@ pub(crate) fn diagnostic_pair() -> (io::Result<Option<bool>>, io::Result<Option<
 // No name, record, address or stable identifier is kept. Failed requests
 // for a single name (including retries) are not a resolver-wide failure.
 #[cfg(feature = "desktop")]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Failures {
-    first: Option<(u64, Instant)>,
-    several: bool,
+    recent: [Option<(u64, Instant)>; 3],
+    success: Option<Instant>,
+}
+
+#[cfg(feature = "desktop")]
+fn fresh(at: Instant, start: Instant, now: Instant) -> bool {
+    at >= start && at <= now && now.duration_since(at) < Duration::from_secs(6)
 }
 
 #[cfg(feature = "desktop")]
 impl Failures {
-    pub(super) fn several_since(&self, start: Instant, now: Instant) -> bool {
-        self.several && self.first.is_some_and(|(_, at)| {
-            at >= start && now.duration_since(at) < Duration::from_secs(6)
-        })
+    pub(super) fn count(&self, start: Instant, now: Instant) -> usize {
+        self.recent
+            .iter()
+            .flatten()
+            .filter(|(_, at)| fresh(*at, start, now))
+            .count()
     }
 
     pub(super) fn failed(&mut self, key: u64, now: Instant) {
-        match self.first {
-            Some((prior, at)) if now.duration_since(at) < Duration::from_secs(6) => self.several |= key != prior,
-            _ => { self.first = Some((key, now)); self.several = false; }
-        }
+        let index = self
+            .recent
+            .iter()
+            .position(|e| e.is_some_and(|(prior, _)| prior == key))
+            .unwrap_or_else(|| {
+                self.recent
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.map(|(_, at)| at))
+                    .unwrap()
+                    .0
+            });
+        self.recent[index] = Some((key, now));
     }
 }
 
 #[cfg(feature = "desktop")]
-pub(crate) fn failures_since(start: Instant) -> bool {
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|active| {
-        active.failures.several_since(start, Instant::now())
-    })
+#[derive(Clone, Copy, Default)]
+struct Evidence {
+    // QTYPE (not server family) × physical UDP/TCP. No persistent names.
+    paths: [[Failures; 2]; 2],
+    via_v6: bool,
 }
 
 #[cfg(feature = "desktop")]
-pub(super) fn failed(wire: &[u8]) {
-    if let Some(active) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        active.failures.failed(active.keys.hash_one(wire), Instant::now());
+impl Evidence {
+    fn outage(
+        &self,
+        start: Instant,
+        now: Instant,
+        decide: impl FnOnce(usize, bool, &dyn Fn(Instant) -> bool) -> bool,
+    ) -> bool {
+        let counts = self.paths.each_ref().map(|family| {
+            family
+                .iter()
+                .map(|path| path.count(start, now))
+                .max()
+                .unwrap_or(0)
+        });
+        let Some(failed) = counts.iter().position(|&n| n >= 2) else {
+            return false;
+        };
+        let other = 1 - failed;
+        // Neither diagnostic answers nor a previous success on the failing
+        // family may erase physical failures. Only a working other path vetoes.
+        if counts[other] >= 2 {
+            return true;
+        }
+        let recent = |at| fresh(at, start, now);
+        if self.paths[other]
+            .iter()
+            .any(|p| p.success.is_some_and(recent))
+        {
+            return false;
+        }
+        decide(failed, counts[failed] == 3, &recent)
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn failures_since(
+    start: Instant,
+    decide: impl FnOnce(usize, bool, &dyn Fn(Instant) -> bool) -> bool,
+) -> bool {
+    // Do not hold the resolver mutex while reading external or UI state.
+    let records = ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|a| a.records);
+    records.is_some_and(|e| e.outage(start, Instant::now(), decide))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn dns_v6_seen() -> bool {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.records.via_v6)
+}
+
+#[cfg(feature = "desktop")]
+pub(super) struct Observer(Weak<Owner>);
+
+#[cfg(feature = "desktop")]
+impl Observer {
+    pub(super) fn for_socket(local: &UdpSocket) -> Self {
+        let state = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = state.as_ref().and_then(|a| a.owner.upgrade()).filter(|o| {
+            o.udp
+                .local_addr()
+                .is_ok_and(|addr| local.local_addr().ok() == Some(addr))
+        });
+        Self(owner.as_ref().map_or_else(Weak::new, Arc::downgrade))
+    }
+
+    // Only actual physical outcomes arrive here. An old serving loop must
+    // not publish results into a new session even if the port was reused.
+    pub(super) fn physical(
+        &self,
+        admitted: Instant,
+        wire: &[u8],
+        kind: u16,
+        tcp: bool,
+        success_v6: Option<bool>,
+    ) {
+        let mut state = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = state
+            .as_mut()
+            .filter(|a| a.owner.ptr_eq(&self.0) && admitted >= a.since)
+        else {
+            return;
+        };
+        let path = &mut active.records.paths[usize::from(kind == 28)][usize::from(tcp)];
+        let now = Instant::now();
+        if let Some(v6) = success_v6 {
+            active.records.via_v6 |= v6;
+            *path = Failures {
+                success: Some(now),
+                ..Default::default()
+            };
+        } else {
+            path.failed(active.keys.hash_one(wire), now);
+        }
     }
 }
 
@@ -198,7 +347,8 @@ pub(super) fn delivered(packet: &[u8]) {
     let first = {
         let mut state = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = state.as_mut() else { return };
-        active.failures = Failures::default();
+        // First delivered answer is a timeline event, never evidence of
+        // physical DNS health: it may be a cached or synthetic tunnel reply.
         !std::mem::replace(&mut active.first_answer, true)
     };
     if first {

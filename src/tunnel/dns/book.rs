@@ -7,7 +7,14 @@ use std::{
 };
 
 type Epoch = (u64, u64);
-type Question = (Vec<u8>, u16);
+
+fn slot(kind: u16) -> Option<usize> {
+    match kind {
+        1 => Some(0),
+        28 => Some(1),
+        _ => None,
+    }
+}
 struct Stored<T> {
     value: T,
     at: Instant,
@@ -15,12 +22,14 @@ struct Stored<T> {
     epoch: Epoch,
 }
 pub(super) struct Book<T> {
-    items: HashMap<Question, Stored<T>>,
+    // Borrow wire names for lookups. A cache miss on an ordinary request
+    // must not allocate a copy of the name or alias another query type.
+    items: [HashMap<Vec<u8>, Stored<T>>; 2],
 }
 impl<T> Default for Book<T> {
     fn default() -> Self {
         Self {
-            items: HashMap::new(),
+            items: Default::default(),
         }
     }
 }
@@ -32,7 +41,7 @@ impl<T> Book<T> {
         epoch: Epoch,
         now: Instant,
     ) -> Option<(&T, u32)> {
-        let item = self.items.get(&(wire.to_vec(), kind))?;
+        let item = self.items[slot(kind)?].get(wire)?;
         (item.epoch == epoch && now >= item.at && now < item.until)
             .then(|| (&item.value, now.duration_since(item.at).as_secs() as u32))
     }
@@ -45,32 +54,44 @@ impl<T> Book<T> {
         ttl: u32,
         value: T,
     ) {
-        let key = (wire.to_vec(), kind);
+        let Some(index) = slot(kind) else { return };
         if ttl == 0 {
-            self.items.remove(&key);
+            self.items[index].remove(wire);
             return;
         }
-        if self.items.len() >= 256 {
-            self.items.retain(|_, e| e.epoch == epoch && e.until > now);
-            if self.items.len() >= 256
-                && let Some(old) = self
+        let item = Stored {
+            value,
+            at: now,
+            epoch,
+            until: now + Duration::from_secs(u64::from(ttl.min(super::MAX_TTL))),
+        };
+        if let Some(existing) = self.items[index].get_mut(wire) {
+            *existing = item;
+            return;
+        }
+        if self.len() >= 256 {
+            // The first stamp belongs to one target, not the whole cache.
+            for family in &mut self.items {
+                family.retain(|_, e| e.epoch.1 == epoch.1 && e.until > now);
+            }
+            if self.len() >= 256
+                && let Some(oldest) = self
                     .items
                     .iter()
-                    .min_by_key(|(_, e)| e.until)
-                    .map(|(k, _)| k.clone())
+                    .flat_map(HashMap::values)
+                    .map(|v| v.until)
+                    .min()
             {
-                self.items.remove(&old);
+                self.items
+                    .iter_mut()
+                    .find_map(|family| family.extract_if(|_, v| v.until == oldest).next());
             }
         }
-        self.items.insert(
-            key,
-            Stored {
-                value,
-                at: now,
-                until: now + Duration::from_secs(u64::from(ttl.min(super::MAX_TTL))),
-                epoch,
-            },
-        );
+        self.items[index].insert(wire.to_vec(), item);
+    }
+
+    fn len(&self) -> usize {
+        self.items.iter().map(HashMap::len).sum()
     }
 }
 
@@ -78,7 +99,7 @@ impl Book<u16> {
     // Only an A/NOERROR negative with a validated SOA proves absence of IPv4.
     // NXDOMAIN, a timeout, and a query that is still in flight do not.
     pub(super) fn no_v4_until(&self, wire: &[u8], epoch: Epoch, now: Instant) -> Option<Instant> {
-        let record = self.items.get(&(wire.to_vec(), 1))?;
+        let record = self.items[0].get(wire)?;
         (record.epoch == epoch && record.value == 0 && record.at <= now && now < record.until)
             .then_some(record.until)
     }

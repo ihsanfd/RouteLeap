@@ -2,10 +2,10 @@
 //! A cached answer identifies one name, never a reusable public-IP permission.
 //! Only new openers can wait for revalidation. Existing flows retain their own
 //! translation across DNS rotation. All state belongs to one serial packet loop.
-use super::{Decision, Owner, Tuple};
+use super::{Decision, Frame, Owner, Tuple};
 use crate::automatic::bridge::{FlowEvent, SLOTS};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
@@ -45,12 +45,12 @@ pub(super) fn available(ip: IpAddr) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Lease {
-    slot: u16,
-    tag: u64,
-    peer: IpAddr,
-    until: u64,
-    source: u8,
+pub(super) struct Lease {
+    pub slot: u16,
+    pub tag: u64,
+    pub peer: IpAddr,
+    pub until: u64,
+    pub source: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -138,6 +138,8 @@ pub(super) struct Scope {
     // Revocation retains the authenticated name tag, but no routing authority.
     aliases: HashMap<IpAddr, Alias>,
     slots: HashMap<(u16, bool), IpAddr>,
+    // A scoped alias must never turn its public peer into a direct exception.
+    peers: BTreeSet<(IpAddr, u64, u16)>,
     pending: VecDeque<Held>,
     resumable: bool,
     history: VecDeque<FlowEvent>,
@@ -166,10 +168,25 @@ impl Scope {
         Some(Opener::Initial { destination, client })
     }
 
-    pub fn install(&mut self, slot: u16, peer: IpAddr, until: u64, tag: u64, source: u8,
-                   now: u64, free: impl FnOnce(IpAddr) -> bool) -> Option<IpAddr> {
-        if tag == 0 || until <= now || until - now > 60_000 || !crate::client_hello::public(peer)
-            || crate::automatic::known_block_page(peer) {
+    pub fn install(
+        &mut self,
+        lease: Lease,
+        now: u64,
+        free: impl FnOnce(IpAddr) -> bool,
+    ) -> Option<IpAddr> {
+        let Lease {
+            slot,
+            peer,
+            until,
+            tag,
+            ..
+        } = lease;
+        if tag == 0
+            || until <= now
+            || until - now > 60_000
+            || !crate::client_hello::public(peer)
+            || crate::automatic::known_block_page(peer)
+        {
             return None;
         }
         let key = (slot, peer.is_ipv6());
@@ -200,9 +217,19 @@ impl Scope {
             self.slots.insert(key, ip);
             ip
         };
-        self.aliases.insert(alias, Alias::Live(Lease { slot, tag, peer, until, source }));
+        if let Some(Alias::Live(old)) = self.aliases.insert(alias, Alias::Live(lease)) {
+            self.peers.remove(&(old.peer, old.until, old.slot));
+        }
+        self.peers.insert((peer, until, slot));
         self.resumable |= !self.pending.is_empty();
         Some(alias)
+    }
+
+    pub fn has_peer(&self, ip: IpAddr, now: u64) -> bool {
+        self.peers
+            .range((ip, now, u16::MAX)..)
+            .next()
+            .is_some_and(|entry| entry.0 == ip)
     }
 
     pub fn slot(&self, ip: IpAddr) -> Option<u16> {
@@ -227,6 +254,7 @@ impl Scope {
         self.slots.retain(|&(id, _), ip| {
             if slot.is_some_and(|s| s != id) { return true; }
             if let Some(alias) = self.aliases.get_mut(ip) && let Alias::Live(lease) = *alias {
+                self.peers.remove(&(lease.peer, lease.until, lease.slot));
                 *alias = Alias::Revoked(lease.tag);
             }
             false
@@ -324,10 +352,19 @@ impl Scope {
         self.pending.remove(index)
     }
 
-    pub fn admit<A>(&mut self, now: u64, iface: (u32, u32), tuple: Tuple, packet: &[u8],
-                    opener: Opener, owner: Option<Owner>, convert: impl FnOnce(IpAddr) -> Option<A>,
-                    mut occupied: impl FnMut(A, u16) -> bool) -> Result<(u16, Translation<A>), Decision>
-    where A: Copy {
+    pub fn admit<A>(
+        &mut self,
+        frame: Frame<'_>,
+        tuple: Tuple,
+        opener: Opener,
+        owner: Option<Owner>,
+        convert: impl FnOnce(IpAddr) -> Option<A>,
+        mut occupied: impl FnMut(A, u16) -> bool,
+    ) -> Result<(u16, Translation<A>), Decision>
+    where
+        A: Copy,
+    {
+        let Frame { now, iface, packet } = frame;
         let alias = tuple.remote.ip();
         let Some(lease) = self.aliases.get(&alias).and_then(Alias::lease) else { return Err(Decision::Drop) };
         let Some(peer) = convert(lease.peer) else { return Err(Decision::Drop) };

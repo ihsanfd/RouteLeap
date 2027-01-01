@@ -3,13 +3,15 @@
 use std::{
     ffi::OsString,
     io,
-    os::windows::{ffi::OsStringExt, process::CommandExt},
+    os::windows::{ffi::OsStringExt, io::AsRawHandle, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+mod watch;
+use watch::{Signal, Watch};
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -46,7 +48,17 @@ function Root($rule) {
     $names=@($rule.Namespace)
     $names.Count -eq 1 -and $names[0] -ceq '.' -and (Loopback $rule)
 }
-function Effective-Loopback { @(Get-DnsClientNrptPolicy -Effective | Where-Object { Root $_ }) }
+function Points-To-Resolver($rule) {
+    @($rule.Namespace) -ccontains '.' -and @($rule.NameServers) -ccontains '127.0.0.1'
+}
+function Effective-Loopback {
+    Get-DnsClientNrptPolicy -Effective | Where-Object { Points-To-Resolver $_ }
+}
+function Check-Clear {
+    $local=@(Get-DnsClientNrptRule)
+    if (@($local | Where-Object { $_.Comment -like 'RouteLeap-Temp-*' -or (Points-To-Resolver $_) }).Count -or
+        @(Effective-Loopback).Count) { throw 'NRPT release unverified' }
+}
 function Recognized($rule) {
     if ([string]::IsNullOrWhiteSpace($rule.Name) -or
         [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($rule.Name)) { return $false }
@@ -67,7 +79,7 @@ function Select-Rollback($inventory, $tag) {
     foreach ($rule in $rules) {
         if (!(Recognized $rule)) { throw 'Unrecognized RouteLeap-tagged NRPT rule' }
         if (@($rules | Where-Object { $_.Comment -ceq $rule.Comment }).Count -ne 1 -or
-            @($rules | Where-Object { $_.Name -ceq $rule.Name }).Count -ne 1) {
+            @($inventory | Where-Object { $_.Name -eq $rule.Name }).Count -ne 1) {
             throw 'Duplicate NRPT ownership'
         }
     }
@@ -78,7 +90,7 @@ function Select-Rollback($inventory, $tag) {
 // An active guardian selects its exact nonce, never another session's tags.
 // Offline repair (no $tag) runs only under the worker lock with no guardian.
 const REMOVE: &str = r#"
-function Selected { Select-Rollback @(Owned) $tag }
+function Selected { Select-Rollback @(Get-DnsClientNrptRule) $tag }
 function Remove-Selected {
     $rules=@(Selected)
     $changed=$false
@@ -97,7 +109,11 @@ function Remove-Selected {
             if ($deadline.ElapsedMilliseconds -ge $effectiveWaitMs) { throw 'Ambiguous effective loopback root remains' }
             Start-Sleep -Milliseconds 100
         }
-        if (@(Selected).Count) { throw 'NRPT ownership changed during release' }
+        $final=@(Get-DnsClientNrptRule)
+        if (@(Select-Rollback $final $tag).Count -or
+            @($final | Where-Object { Points-To-Resolver $_ }).Count) {
+            throw 'NRPT ownership changed during release'
+        }
     } finally {
         # Preserve the existing post-mutation refresh, after policy convergence.
         # An inspection or a repeated cleanup must not flush the machine cache.
@@ -107,7 +123,7 @@ function Remove-Selected {
 }
 "#;
 
-const INSTALL_AUTO: &str = r#"
+const VERIFY: &str = r#"
 function Check-Namespaces($rules, $allowRoot) {
     foreach ($rule in $rules) {
         $names=@($rule.Namespace)
@@ -123,6 +139,21 @@ function Check-Namespaces($rules, $allowRoot) {
         }
     }
 }
+function Check-Active {
+    $local=@(Get-DnsClientNrptRule)
+    $script:after=@(Get-DnsClientNrptPolicy -Effective)
+    Check-Namespaces ($local + $script:after) $true
+    $rules=@(Select-Rollback $local $null)
+    $localRoots=@($local | Where-Object { @($_.Namespace) -ccontains '.' })
+    $roots=@($script:after | Where-Object { @($_.Namespace) -ccontains '.' })
+    if ($rules.Count -ne 1 -or $rules[0].Comment -cne $tag -or !(Root $rules[0]) -or
+        $localRoots.Count -ne 1 -or $roots.Count -ne 1 -or !(Root $roots[0])) {
+        throw 'Local or effective NRPT root lost'
+    }
+}
+"#;
+
+const INSTALL_AUTO: &str = r#"
 function Snapshot($rules) {
     foreach ($rule in $rules) {
         # Compare all exposed policy properties, not just servers: DNSSEC and
@@ -149,17 +180,9 @@ try {
     if ($stop.WaitOne(0)) { throw 'Stopping' }
     Add-DnsClientNrptRule -Namespace '.' -NameServers '127.0.0.1' -Comment $tag | Out-Null
 } finally { $stop.Dispose() }
-$rules=@(Owned)
-if ($rules.Count -ne 1 -or $rules[0].Comment -cne $tag -or !(Recognized $rules[0])) {
-    throw 'NRPT installation incomplete'
-}
-$after=@(Get-DnsClientNrptPolicy -Effective)
-Check-Namespaces $after $true
-$roots=@($after | Where-Object { @($_.Namespace) -ccontains '.' })
-if ($roots.Count -ne 1 -or @($roots[0].Namespace).Count -ne 1 -or
-    @($roots[0].NameServers).Count -ne 1 -or @($roots[0].NameServers)[0] -cne '127.0.0.1') {
-    throw 'Effective NRPT root not installed'
-}
+# The guardian subscribes after our own write but before either final read.
+if (!$added.Set() -or !$watching.WaitOne(3000)) { throw 'Guardian unavailable' }
+Check-Active
 $remaining=@(Snapshot @($after | Where-Object { @($_.Namespace) -cnotcontains '.' }))
 $baseline=@($baseline | Sort-Object -CaseSensitive)
 $remaining=@($remaining | Sort-Object -CaseSensitive)
@@ -167,6 +190,8 @@ if ($baseline.Count -ne $remaining.Count) { throw 'Effective NRPT policies chang
 for ($i=0; $i -lt $baseline.Count; $i++) {
     if ($baseline[$i] -cne $remaining[$i]) { throw 'Effective NRPT policies changed' }
 }
+Clear-DnsClientCache
+exit 11
 "#;
 const INSTALL: &str = r#"
 if (@(Owned).Count) { throw 'NRPT busy' }
@@ -223,26 +248,7 @@ impl Policy {
     }
 }
 
-#[cfg(feature = "desktop")]
-pub(crate) fn inspect() -> io::Result<Policy> {
-    // Reserve a nonzero range for a complete observation. Neither a stopped
-    // PowerShell process nor a failed CIM query can report an empty inventory.
-    const READ: &str = r#"
-$bits=64
-foreach ($rule in @(Get-DnsClientNrptRule)) {
-    if ($rule.Comment -like 'RouteLeap-Temp-*') {
-        if (Recognized $rule) { $bits=$bits -bor 1 } else { $bits=$bits -bor 2 }
-    }
-}
-$policy=@(Get-DnsClientNrptPolicy -Effective)
-$roots=@($policy | Where-Object { @($_.Namespace) -ccontains '.' })
-$ownedRoot=@(Get-DnsClientNrptRule | Where-Object { (Recognized $_) -and (Root $_) })
-if ($roots.Count -eq 1 -and (Root $roots[0]) -and $ownedRoot.Count -eq 1) {
-    $bits=$bits -bor 4
-} elseif ($roots.Count) { $bits=$bits -bor 8 }
-exit $bits
-"#;
-    const FAILURE: &str = r#"
+const FAILURE: &str = r#"
 } catch {
     if ($_.CategoryInfo.Category -in 'PermissionDenied','SecurityError' -or
         $_.Exception -is [UnauthorizedAccessException] -or
@@ -250,6 +256,29 @@ exit $bits
         $_.Exception.HResult -eq -2147024891) { exit 5 }
     exit 1
 }
+"#;
+
+#[cfg(feature = "desktop")]
+pub(crate) fn inspect() -> io::Result<Policy> {
+    // Reserve a nonzero range for a complete observation. Neither a stopped
+    // PowerShell process nor a failed CIM query can report an empty inventory.
+    const READ: &str = r#"
+$bits=64
+$local=@(Get-DnsClientNrptRule)
+try { $null=Select-Rollback $local $null } catch { $bits=$bits -bor 2 }
+foreach ($rule in $local) {
+    if ($rule.Comment -like 'RouteLeap-Temp-*') {
+        if (Recognized $rule) { $bits=$bits -bor 1 } else { $bits=$bits -bor 2 }
+    }
+}
+$policy=@(Get-DnsClientNrptPolicy -Effective)
+$roots=@($policy | Where-Object { @($_.Namespace) -ccontains '.' })
+$localRoots=@($local | Where-Object { @($_.Namespace) -ccontains '.' })
+if ($roots.Count -eq 1 -and (Root $roots[0]) -and $localRoots.Count -eq 1 -and
+    (Recognized $localRoots[0]) -and (Root $localRoots[0]) -and !($bits -band 2)) {
+    $bits=$bits -bor 4
+} elseif ($roots.Count -or $localRoots.Count) { $bits=$bits -bor 8 }
+exit $bits
 "#;
     let script = format!("try {{\n{CLIENT}{INVENTORY}{READ}{FAILURE}");
     Policy::decode(wait(spawn(&script)?, Duration::from_secs(5))?.code())
@@ -259,7 +288,8 @@ exit $bits
 // or a restarted SCM service can independently restore a clean state.
 #[cfg(feature = "desktop")]
 pub(super) fn require_clear() -> io::Result<()> {
-    run(&format!("{CLIENT}{INVENTORY}\nif (@(Owned).Count -or @(Effective-Loopback).Count) {{ exit 1 }}"), Duration::from_secs(5))
+    let script = format!("try {{\n{CLIENT}{INVENTORY}\nCheck-Clear\nexit 11\n{FAILURE}");
+    verified(wait(spawn(&script)?, Duration::from_secs(5))?)
 }
 
 fn run(script: &str, timeout: Duration) -> io::Result<()> {
@@ -291,20 +321,28 @@ fn spawn(script: &str) -> io::Result<Child> {
         .spawn()
 }
 
+fn cancel(child: &mut Child) {
+    let _ = child.kill();
+    unsafe {
+        WaitForSingleObject(child.as_raw_handle(), 500);
+    }
+}
+
 fn wait(mut child: Child, timeout: Duration) -> io::Result<ExitStatus> {
-    let deadline = Instant::now() + timeout;
+    wait_until(&mut child, Instant::now() + timeout)
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
     loop {
+        if Instant::now() >= deadline {
+            cancel(child);
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(io::ErrorKind::TimedOut.into());
-            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                cancel(child);
                 break Err(error);
             }
         }
@@ -318,9 +356,7 @@ pub(super) fn repair() -> io::Result<()> {
     };
     // The worker's global lock is held by our caller. Refuse to race a
     // guardian that is still draining after the worker has exited.
-    let guardian = unsafe {
-        OpenEventW(0x0010_0000, 0, windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive"))
-    };
+    let guardian = unsafe { OpenEventW(0x0010_0000, 0, super::watchdog::NRPT_ACTIVE) };
     if !guardian.is_null() {
         unsafe { CloseHandle(guardian) };
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "NRPT guardian busy"));
@@ -329,16 +365,110 @@ pub(super) fn repair() -> io::Result<()> {
     if error.raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32) {
         return Err(error);
     }
-    remove(&format!("{CLIENT}{INVENTORY}\n$tag=$null\n{REMOVE}"))
+    remove(&format!("{CLIENT}{INVENTORY}\n$tag=$null\n{REMOVE}"), None)
 }
 
-fn remove(script: &str) -> io::Result<()> {
-    let status = wait(spawn(&format!("{script}\n$effectiveWaitMs=8000\nif (Remove-Selected) {{ exit 10 }}"))?, Duration::from_secs(15))?;
-    match status.code() {
-        Some(0) => Ok(()),
-        Some(10) => Ok(()),
-        _ => Err(io::Error::other("NRPT rollback failed")),
+pub(super) fn nonce() -> io::Result<u128> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = [0; 16];
+    if unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            16,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } != 0
+    {
+        return Err(io::Error::other("NRPT session identity unavailable"));
     }
+    Ok(u128::from_le_bytes(bytes))
+}
+
+fn verified(status: ExitStatus) -> io::Result<()> {
+    // Exit 0 can also mean PowerShell was stopped before the final read.
+    match status.code() {
+        Some(11) => Ok(()),
+        Some(5) => Err(io::Error::from_raw_os_error(5)),
+        _ => Err(io::Error::other("NRPT unverified")),
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(super) fn repair_session(id: u128, end: Instant) -> io::Result<()> {
+    remove(
+        &format!("{CLIENT}{INVENTORY}\n$tag='RouteLeap-Temp-auto-root-{id:032x}'\n{REMOVE}"),
+        Some(end),
+    )
+}
+
+fn removal_deadline(start: Instant, end: Option<Instant>) -> Instant {
+    let limit = start + Duration::from_secs(15);
+    end.map_or(limit, |end| end.min(limit))
+}
+
+fn remove(script: &str, end: Option<Instant>) -> io::Result<()> {
+    let deadline = removal_deadline(Instant::now(), end);
+    // The child retains the worker exclusion through the mutation even if
+    // its caller crashes. Never borrow a future session's lock: the random
+    // permit must still exist *after* opening the lock.
+    let name = format!(r"Global\RouteLeap.Packet.Remove.{:032x}", nonce()?);
+    let _permit = Signal::new(&name)?;
+    let script = format!(
+        r#"try {{
+{script}
+$lock=[Threading.Mutex]::OpenExisting('Global\RouteLeap.Automatic')
+$permit=[Threading.EventWaitHandle]::OpenExisting('{name}')
+$effectiveWaitMs=8000
+$null=Remove-Selected
+exit 11
+{FAILURE}"#
+    );
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let status = wait_until(&mut spawn(&script)?, deadline)?;
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    verified(status)
+}
+
+#[derive(Default)]
+struct Observation {
+    reading: bool,
+    dirty: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Idle,
+    Read,
+    Wait,
+    Verified,
+}
+
+impl Observation {
+    fn next(&mut self, changed: bool, completed: bool) -> Action {
+        self.dirty |= changed;
+        if self.reading && !completed {
+            return Action::Wait;
+        }
+        self.reading = self.dirty;
+        if std::mem::take(&mut self.dirty) {
+            Action::Read
+        } else if completed {
+            Action::Verified
+        } else {
+            Action::Idle
+        }
+    }
+}
+
+struct Activation {
+    added: Signal,
+    watching: Signal,
 }
 
 // Keep ownership even across timeout, cancellation or a partial install.
@@ -346,55 +476,99 @@ fn remove(script: &str) -> io::Result<()> {
 pub(super) struct Rules {
     tag: String,
     pending: Option<(Child, Instant)>,
+    activation: Option<Activation>,
+    watch: Option<Watch>,
+    observation: Observation,
     armed: bool,
 }
 
 impl Rules {
-    fn new(mode: &str) -> io::Result<Self> {
-        use windows_sys::Win32::Security::Cryptography::{
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-        };
-        let mut nonce = [0; 16];
-        if unsafe {
-            BCryptGenRandom(std::ptr::null_mut(), nonce.as_mut_ptr(), 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
-        } != 0 {
-            return Err(io::Error::other("NRPT session identity unavailable"));
-        }
-        Ok(Self {
-            tag: format!("RouteLeap-Temp-{mode}-{:032x}", u128::from_le_bytes(nonce)),
+    fn new(mode: &str, id: u128) -> Self {
+        Self {
+            tag: format!("RouteLeap-Temp-{mode}-{id:032x}"),
             pending: None,
+            activation: None,
+            watch: None,
+            observation: Observation::default(),
             armed: false,
-        })
+        }
     }
 
     fn script(&self, body: &str) -> String {
         format!("{CLIENT}{INVENTORY}\n$tag='{}'\n{body}", self.tag)
     }
 
-    pub(super) fn begin_auto() -> io::Result<Self> {
-        let mut rules = Self::new("auto-root")?;
-        let child = spawn(&rules.script(INSTALL_AUTO))?;
-        rules.pending = Some((child, Instant::now() + Duration::from_secs(3)));
+    pub(super) fn begin_auto(id: u128) -> io::Result<Self> {
+        let mut rules = Self::new("auto-root", id);
+        let added = format!(r"Global\RouteLeap.Packet.Added.{id:032x}");
+        let watching = format!(r"Global\RouteLeap.Packet.Watching.{id:032x}");
+        rules.activation = Some(Activation {
+            added: Signal::new(&added)?,
+            watching: Signal::new(&watching)?,
+        });
+        let script = rules.script(&format!(
+            r#"
+$lock=[Threading.Mutex]::OpenExisting('Global\RouteLeap.Automatic')
+$added=[Threading.EventWaitHandle]::OpenExisting('{added}')
+$watching=[Threading.EventWaitHandle]::OpenExisting('{watching}')
+{VERIFY}{INSTALL_AUTO}"#
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        rules.pending = Some((spawn(&script)?, deadline));
+        rules.observation.reading = true;
         rules.armed = true;
         Ok(rules)
     }
 
-    pub(super) fn installed(&mut self) -> io::Result<bool> {
-        let Some((child, deadline)) = &mut self.pending else { return Ok(true) };
-        match child.try_wait()? {
-            Some(status) => {
-                self.pending = None;
-                success(status)?;
-                flush()?;
-                Ok(true)
+    pub(super) fn installed(
+        &mut self,
+        withdraw: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if let Some(activation) = &self.activation
+            && activation.added.raised()?
+        {
+            self.watch = Some(Watch::start()?);
+            activation.watching.set()?;
+            self.activation = None;
+        }
+        let mut completed = false;
+        let mut until = None;
+        if let Some((child, deadline)) = &mut self.pending {
+            if Instant::now() >= *deadline {
+                return Err(io::ErrorKind::TimedOut.into());
             }
-            None if Instant::now() < *deadline => Ok(false),
-            None => Err(io::ErrorKind::TimedOut.into()),
+            if let Some(status) = child.try_wait()? {
+                verified(status)?;
+                if self.watch.is_none() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                until = Some(*deadline);
+                self.pending = None;
+                completed = true;
+            }
+        }
+        let changed = match &mut self.watch {
+            Some(watch) => watch.changed()?,
+            None => false,
+        };
+        match self.observation.next(changed, completed) {
+            Action::Read => {
+                // Process creation can itself block. Withdraw cached proof first.
+                withdraw()?;
+                // Invalidate in-flight reads, but never extend the original
+                // budget during policy churn. Idle sessions spawn nothing.
+                let end = until.unwrap_or_else(|| Instant::now() + Duration::from_secs(3));
+                let script = self.script(&format!("{VERIFY}\nCheck-Active\nexit 11"));
+                self.pending = Some((spawn(&script)?, end));
+                Ok(false)
+            }
+            Action::Wait => Ok(false),
+            Action::Verified | Action::Idle => Ok(true),
         }
     }
 
     pub(super) fn install(timeout: Duration) -> io::Result<Self> {
-        let mut rules = Self::new("dev-live")?;
+        let mut rules = Self::new("dev-live", nonce()?);
         rules.armed = true;
         command(&rules.script(INSTALL), timeout)?;
         Ok(rules)
@@ -402,16 +576,20 @@ impl Rules {
 
     pub(super) fn cleanup(&mut self) -> io::Result<()> {
         if self.armed {
-            if let Some((child, deadline)) = self.pending.take() {
-                // A concurrent stop may have arrived during Add. Settle the
-                // command before enumerating its side effects, within its
-                // existing deadline. `wait` also reaps a timed-out child.
-                let _ = wait(child, deadline.saturating_duration_since(Instant::now()));
-            }
             // Disarm before mutation: neither Drop nor a second caller may
             // repeat a failed deletion.
             self.armed = false;
-            remove(&self.script(REMOVE))?;
+            if let Some((mut child, deadline)) = self.pending.take() {
+                // An install can have mutated policy even on command failure.
+                // Require process exit, not successful installation. If it
+                // cannot be settled only the service job can recover safely.
+                if let Err(error) = wait_until(&mut child, deadline)
+                    && child.try_wait()?.is_none()
+                {
+                    return Err(error);
+                }
+            }
+            remove(&self.script(REMOVE), None)?;
         }
         Ok(())
     }

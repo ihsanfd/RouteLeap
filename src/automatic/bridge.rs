@@ -115,10 +115,10 @@ impl Spec {
 pub(super) const MEDIA_COUNTS: usize = 50;
 pub(super) const DIRECT_OUT: usize = 28 + MEDIA_COUNTS;
 pub(super) const DELIVERY: usize = DIRECT_OUT + 2;
-pub(super) const DELIVERY_LEN: usize = 11;
+pub(super) const DELIVERY_LEN: usize = 14;
 pub(super) type Counts = [u32; DELIVERY + DELIVERY_LEN];
-// Reject a previous, shorter control reply before reading its extended body.
-pub(super) const VERSION: u32 = super::WORKER_VERSION | 0x1000_c000;
+// Reject workers that cannot distinguish observations from direct exceptions.
+pub(super) const VERSION: u32 = super::WORKER_VERSION | 0x1001_d000;
 pub(super) const COUNTS_END: usize = size_of::<u32>() + size_of::<Counts>();
 pub(super) const FRAME_SIZE: usize = COUNTS_END + FEEDBACK_LEN;
 

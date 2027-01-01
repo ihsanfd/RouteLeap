@@ -12,8 +12,9 @@ mod book;
 mod diagnostic;
 pub(crate) use diagnostic::Probe;
 #[cfg(feature = "desktop")]
-pub(crate) use diagnostic::{diagnostic_pair, failures_since};
+pub(crate) use diagnostic::{diagnostic_pair, dns_v6_seen, failures_since};
 mod forward;
+pub(crate) mod physical;
 mod physical_tcp;
 mod tcp;
 pub(crate) use forward::{DnsCheck, DnsCheck6, DnsDecision, DirectFailure, Fallback, Renew, forward};
@@ -179,6 +180,14 @@ fn records(packet: &[u8], mut pos: usize, count: usize) -> Option<(Vec<Record>, 
         pos = next.checked_add(10)?;
         let end = pos.checked_add(len)?;
         let raw = packet.get(pos..end)?;
+        // The non-recursive readiness query asks for NS. A matching header
+        // alone must not legitimize a truncated or overlong nameserver name.
+        if class == 1 && kind == 2 {
+            let (host, consumed) = name(packet, pos)?;
+            if consumed != end || host == [0] {
+                return None;
+            }
+        }
         if class == 1 && (kind == 1 || kind == 5 || kind == 28) {
             let value = if kind == 5 {
                 let (target, consumed) = name(packet, pos)?;
@@ -346,6 +355,15 @@ pub(crate) fn parse_upstream(
     qtype: u16,
 ) -> Option<(u16, Vec<(Ipv4Addr, u32)>)> {
     parse_answers(packet, query, qname, qtype, false)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn control_answer(packet: &[u8], query: &[u8], v6: bool) -> Option<std::net::IpAddr> {
+    if !v6 {
+        return physical_answer(packet, query).map(Into::into);
+    }
+    let (code, ips) = parse_answers6(packet, query, &query[12..query.len() - 4], true)?;
+    (code == 0).then(|| ips.first().map(|(ip, _)| (*ip).into()))?
 }
 
 // Physical observations may include a block-page fingerprint. Do not allow

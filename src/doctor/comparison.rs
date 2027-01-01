@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NAMES: [&str; 2] = ["example.com", "www.iana.org"];
+pub(crate) const NAMES: [&str; 2] = ["example.com", "www.iana.org"];
 const MAX_ROUND: Duration = Duration::from_secs(5);
 const LOOKUP: Duration = Duration::from_secs(3);
 static GRANT: AtomicU64 = AtomicU64::new(0);
@@ -33,25 +33,54 @@ pub(crate) struct Scope {
     epoch: u64,
     revision: (u64, u64),
     routes: automatic::Routes,
+    policy: u64,
 }
 impl Scope {
+    fn policy(routes: automatic::Routes) -> Option<u64> {
+        let policy = routing::Scope::sample(true)
+            .or_else(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    routing::Scope::sample(false)
+                } else {
+                    Err(e)
+                }
+            })
+            .ok()?;
+        let servers =
+            crate::tunnel::dns::physical::discover(routes.interface(false), routes.interface(true));
+        Some(policy.comparison_key(&servers))
+    }
     pub(crate) fn capture(automatic: bool) -> Option<Self> {
         let grant = GRANT.load(Ordering::Acquire);
         if grant & 1 == 0 || (automatic && MEASURED.load(Ordering::Acquire) == grant) { return None; }
-        Some(Self { grant, epoch: EPOCH.load(Ordering::Acquire), revision: routing::revisions(), routes: automatic::route_state() })
+        let routes = automatic::route_state();
+        Some(Self {
+            grant,
+            epoch: EPOCH.load(Ordering::Acquire),
+            revision: routing::revisions(),
+            routes,
+            policy: Self::policy(routes)?,
+        })
     }
     pub(crate) fn completed(self) { MEASURED.store(self.grant, Ordering::Release); }
     pub(crate) fn same_network(self, other: Self) -> bool {
         // One routing reset is the controller's own session teardown. It
         // increments both revisions. A policy edit changes their difference.
-        self.grant == other.grant && self.routes == other.routes
-            && self.revision.0.wrapping_sub(self.revision.1) == other.revision.0.wrapping_sub(other.revision.1)
+        self.grant == other.grant
+            && self.routes == other.routes
+            && self.policy == other.policy
+            && self.revision.0.wrapping_sub(self.revision.1)
+                == other.revision.0.wrapping_sub(other.revision.1)
     }
-    fn live(self) -> bool {
+    pub(crate) fn live(self) -> bool {
         self.grant == GRANT.load(Ordering::Acquire) && self.revision == routing::revisions()
             && self.epoch == EPOCH.load(Ordering::Acquire)
     }
-    pub(crate) fn current(self) -> bool { self.live() && self.routes == automatic::route_state() }
+    pub(crate) fn current(self) -> bool {
+        self.live()
+            && self.routes == automatic::route_state()
+            && Self::policy(self.routes) == Some(self.policy)
+    }
 }
 
 // Only count a question while the corresponding family is being measured.
@@ -98,6 +127,36 @@ pub(crate) struct Round {
 impl Round {
     pub fn pair(&self, family: usize) -> &[Sample] { &self.rows[family * 2..family * 2 + 2] }
     pub fn measured(&self) -> bool { self.rows.iter().any(|s| s.dns.is_some()) }
+    pub fn direct(&self, family: usize) -> bool {
+        self.pair(family)
+            .iter()
+            .all(|s| s.path == Path::Direct && s.verified())
+    }
+    pub fn dns_loss(&self, family: usize) -> bool {
+        self.pair(family)
+            .iter()
+            .all(|s| s.dns.is_some_and(|d| d.outcome.lookup_failed()))
+    }
+    pub fn transport_loss(&self, family: usize) -> bool {
+        self.pair(family).iter().all(|s| {
+            s.resolved()
+                && s.https
+                    .is_some_and(|h| matches!(h.outcome, Https::Tcp | Https::NoReply))
+        })
+    }
+    pub fn mixed(&self) -> bool {
+        // No route means no sample. A negative DNS answer is not a failed
+        // transport or a broken resolver, even when another address resolves.
+        let resolved = self.rows.iter().any(|s| s.resolved());
+        let verified = self.rows.iter().any(|s| s.verified());
+        self.rows.iter().any(|s| {
+            (resolved && s.dns.is_some_and(|d| d.outcome.lookup_failed()))
+                || (verified
+                    && (s.dns.is_some_and(|d| {
+                        matches!(d.outcome, WindowsDns::Denied | WindowsDns::Unsafe)
+                    }) || s.https.is_some_and(|h| !h.outcome.verified())))
+        })
+    }
 }
 
 pub(crate) struct Command {

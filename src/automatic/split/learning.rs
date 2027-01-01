@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A durable rule is not an IP lease. Revalidate on this network before publishing it.
 use super::{Resolve, ResolveAll, Worker, now, probe, decision, race};
-use crate::routing::{self, Check, Connectivity, Outcome, Route};
+use crate::routing::{self, AppRule, Check, Connectivity, Outcome, Route};
 use crate::doctor;
 use crate::{
     automatic::bridge::{Change, Feedback, FlowEvent, SLOTS, Signal},
     tunnel::dns::{DirectFailure, DnsCheck, DnsCheck6, DnsDecision, Fallback, Renew},
 };
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     hash::{BuildHasher, RandomState},
     io,
     net::Ipv4Addr,
@@ -58,14 +58,16 @@ fn recheck_backoff(tier: usize, success: bool) -> (usize, u64) {
 
 #[derive(Default)]
 pub(super) struct Routes {
-    names: BTreeSet<String>,
+    names: BTreeMap<String, (u64, u64)>,
 }
 impl Routes {
     pub fn contains(&self, name: &str) -> bool {
-        self.names.contains(name)
+        self.names
+            .get(name)
+            .is_some_and(|&epoch| epoch == routing::target_revisions(name))
     }
     fn publish(&mut self, entry: &Entry) {
-        self.names.insert(entry.signal.name.clone());
+        self.names.insert(entry.signal.name.clone(), entry.epoch);
     }
 }
 
@@ -79,11 +81,16 @@ enum State {
 }
 struct Entry {
     signal: Signal,
+    epoch: (u64, u64),
     state: State,
     direct_status: &'static str,
     touched: u64,
     evidence: decision::Evidence,
+    // A passive TLS proof can be reused for verification, but is not an
+    // issued DNS answer. Each family has its own replaceable worker lease.
     verified: Option<(Ipv4Addr, Instant)>,
+    alias4_until: Option<Instant>,
+    alias6_until: Option<Instant>,
     map_until: Option<Instant>,
     scoped: bool,
     // A negative A answer must not turn an AAAA lease into a site-wide rule.
@@ -101,13 +108,20 @@ struct Entry {
 impl Entry {
     fn new(signal: Signal, tier: usize, apps: Vec<u64>, dns: Option<DnsCheck>) -> Self {
         let time = now();
+        let epoch = dns
+            .as_ref()
+            .map_or_else(|| routing::target_revisions(&signal.name), |q| q.revisions);
         Self {
-            signal, state: State::Suspected, direct_status: "unverified", touched: time,
+            signal, epoch, state: State::Suspected, direct_status: "unverified", touched: time,
+            alias4_until: None, alias6_until: None,
             evidence: decision::Evidence::default(), verified: None, only6: None, due: time, tier,
             successes: 0, refresh_after: 0, waiting_ips: Vec::new(), apps, dns,
             map_until: None, scoped: false,
             followers: Vec::new(), pending: None,
         }
+    }
+    fn current(&self) -> bool {
+        self.epoch == routing::target_revisions(&self.signal.name)
     }
     fn elapsed(&self) -> u64 {
         now().saturating_sub(self.signal.at)
@@ -189,10 +203,18 @@ impl Entry {
     }
     // Prepare a scoped answer for a native DNS fallback. A public TCP tuple
     // cannot be moved after SYN, and its observed peer is never a DNS grant.
-    fn refresh_after_reset(&mut self, tx: Option<&std::sync::mpsc::SyncSender<Renew>>,
-                           revisions: (u64, u64), tick: u64, at: Instant) {
-        if self.only6.is_some() || self.dns.is_some() || tick < self.refresh_after
-            || (self.scoped && self.verified.is_some_and(|(_, end)| end > at)) {
+    fn refresh_after_reset(
+        &mut self,
+        tx: Option<&std::sync::mpsc::SyncSender<Renew>>,
+        revisions: (u64, u64),
+        tick: u64,
+        at: Instant,
+    ) {
+        if self.only6.is_some()
+            || self.dns.is_some()
+            || tick < self.refresh_after
+            || self.alias4_until.is_some_and(|end| end > at)
+        {
             return;
         }
         if let Some(tx) = tx && tx.try_send(Renew {
@@ -202,17 +224,30 @@ impl Entry {
         }
     }
 
+    fn before_removal(&self) {
+        if self
+            .alias4_until
+            .max(self.alias6_until)
+            .is_some_and(|end| end > Instant::now())
+            && discord_name(&self.signal.name)
+        {
+            routing::invalidate_discord_alias();
+        }
+    }
+
     fn cancel_pending(&mut self, installed: bool) {
         self.release_dns();
         self.pending = None;
         self.map_until = None;
+        self.verified = None;
+        self.alias4_until = None;
+        self.alias6_until = None;
         self.waiting_ips.clear();
         if installed {
             self.evidence.cancel_comparison();
             self.state = State::Tunneled;
         } else {
             self.evidence = decision::Evidence::default();
-            self.verified = None;
             self.state = State::Direct;
         }
     }
@@ -245,11 +280,15 @@ impl Entry {
     fn answer_peer(
         &mut self,
         ip: Ipv4Addr,
-        admit: impl FnOnce(u32) -> io::Result<Option<Ipv4Addr>>,
+        admit: impl FnOnce(u32) -> io::Result<Option<(Ipv4Addr, Instant)>>,
     ) -> io::Result<bool> {
         let Some(check) = self.dns.as_ref() else { return Ok(false) };
         let Some(ttl) = peer_ttl(check, ip) else { return Ok(false) };
-        let Some(alias) = admit(ttl)? else { return Ok(false) };
+        replace_alias(&check.name, &mut self.alias4_until);
+        let Some((alias, end)) = admit(ttl)? else {
+            return Ok(false);
+        };
+        self.alias4_until = Some(end);
         self.publish_peer(ip, alias, ttl);
         Ok(true)
     }
@@ -285,6 +324,7 @@ impl Entry {
 }
 struct DoctorCheck {
     ticket: u64,
+    epoch: (u64, u64),
     destination: String,
     targeted: bool,
 }
@@ -296,7 +336,12 @@ impl DoctorCheck {
             Some(name) => eligible(&name).then_some(name)?,
             None => health::Monitor::default().due(0, |name| !eligible(name))?.to_owned(),
         };
-        Some(Self { ticket, destination, targeted })
+        Some(Self {
+            ticket,
+            epoch: routing::target_revisions(&destination),
+            destination,
+            targeted,
+        })
     }
 
     fn target(&self) -> Option<&str> {
@@ -308,15 +353,17 @@ impl DoctorCheck {
     }
 
     fn current(&self) -> bool {
-        doctor::current(self.ticket) && Self::eligible(&self.destination)
+        self.epoch == routing::target_revisions(&self.destination)
+            && doctor::current(self.ticket)
+            && Self::eligible(&self.destination)
     }
 }
 
 enum ResultKind {
     ConnectSkipped,
-    ConnectAddress(Option<Ipv4Addr>),
-    ConnectTls(bool),
-    Physical(bool),
+    ConnectAddress(Option<Ipv4Addr>, (u64, u64)),
+    ConnectTls(bool, (u64, u64)),
+    Physical(Option<bool>),
     Preflight(DnsCheck, (Option<std::net::IpAddr>, probe::Tls)),
     Direct6(DnsCheck6, Instant),
     Family(DnsCheck6, std::net::Ipv6Addr, bool, Instant),
@@ -345,7 +392,7 @@ pub(super) struct Learning {
     next_poll: u64,
     interval: Option<u64>,
     resolve: Resolve,
-    servers: Arc<[(u32, Ipv4Addr)]>,
+    servers: Arc<[crate::tunnel::dns::physical::Server]>,
     healthy_until: Arc<probe::Health>,
     start: u64,
     peak: usize,
@@ -364,8 +411,10 @@ pub(super) struct Learning {
     view_dirty: bool,
     seeds: std::vec::IntoIter<String>,
     learning: bool,
-    manual: BTreeSet<[u8; 32]>,
+    app_rules: BTreeMap<routing::Digest, AppRule>,
     explicit: BTreeSet<String>,
+    // Physical answers have no installed slot to revoke on a site edit.
+    direct_grants: std::collections::HashMap<String, DirectGrant>,
     // Short negative cache for healthy physical peers; never persisted.
     healthy: std::collections::HashMap<String, HealthyPeer>,
     sweep_after: Option<Instant>,
@@ -388,6 +437,11 @@ fn connect_status(valid_tls: bool, path_proven: bool) -> Outcome {
 
 fn name_tag(tags: &RandomState, name: &str) -> u64 {
     if name.is_empty() { 0 } else { tags.hash_one(name).max(1) }
+}
+
+struct DirectGrant {
+    epoch: (u64, u64),
+    until: u64,
 }
 
 struct HealthyPeer {
@@ -448,7 +502,9 @@ fn pending_key(check: &DnsCheck) -> PendingKey {
 
 fn peer_ttl(q: &DnsCheck, ip: Ipv4Addr) -> Option<u32> {
     let time = Instant::now();
-    if !dns_fresh(q, routing::revisions(), time) { return None; }
+    if !dns_fresh(q, routing::target_revisions(&q.name), time) {
+        return None;
+    }
     let ttl = q.clean.iter().find(|v| v.0 == ip)?.1.min(60);
     ttl.checked_sub(time.saturating_duration_since(q.observed).as_secs() as u32)
         .filter(|v| *v > 0)
@@ -535,14 +591,43 @@ fn grant_end(expiry: Instant, at: Instant, tick: u64) -> Option<u64> {
     (left != 0).then(|| tick.saturating_add(left))
 }
 
-fn grant(worker: &mut Worker, slot: u16, ip: std::net::IpAddr, expiry: Instant,
-         tag: u64, source: u8, revisions: (u64, u64)) -> io::Result<Option<std::net::IpAddr>> {
+// Fence the last heartbeat before IPC. Even a late acknowledgement can
+// replace a longer worker lease after the DNS subscriber has gone away.
+fn replace_alias(name: &str, previous: &mut Option<Instant>) {
+    if previous.take().is_some() && discord_name(name) {
+        routing::invalidate_discord_alias();
+    }
+}
+
+fn grant(
+    worker: &mut Worker,
+    slot: u16,
+    ip: std::net::IpAddr,
+    expiry: Instant,
+    tag: u64,
+    source: u8,
+    target: (&str, (u64, u64)),
+) -> io::Result<Option<(std::net::IpAddr, Instant)>> {
+    let (name, revisions) = target;
+    let at = Instant::now();
     let tick = now();
-    let Some(until) = grant_end(expiry, Instant::now(), tick) else { return Ok(None) };
-    if revisions != routing::revisions() { return Ok(None); }
+    let Some(until) = grant_end(expiry, Instant::now(), tick) else {
+        return Ok(None);
+    };
+    if revisions != routing::target_revisions(name) {
+        return Ok(None);
+    }
     let reply = worker.policy(Change::Answer(slot, ip, until, tag, source))?;
-    Ok(reply.alias.filter(|alias| alias.is_ipv4() == ip.is_ipv4() && !reply.conflict
-        && revisions == routing::revisions() && now() < until))
+    Ok(reply
+        .alias
+        .filter(|alias| {
+            alias.is_ipv4() == ip.is_ipv4()
+                && !reply.conflict
+                && reply.installed.contains(usize::from(slot))
+                && revisions == routing::target_revisions(name)
+                && now() < until
+        })
+        .map(|alias| (alias, at + Duration::from_millis(until - tick))))
 }
 
 fn discord_name(name: &str) -> bool {
@@ -554,18 +639,80 @@ fn discord_name(name: &str) -> bool {
 }
 
 fn discord_app(name: &str) -> bool {
-    ["discord", "discord.exe", "discordcanary", "discordcanary.exe",
-        "discordptb", "discordptb.exe"].iter().any(|s| name.eq_ignore_ascii_case(s))
+    ["discord", "discord.exe", "update.exe"]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s))
 }
 
-fn discord_status(current: bool, exception: bool, unavailable: bool, pending: bool)
-    -> crate::automatic::split::DiscordPolicy {
+fn discord_status(
+    worker: &Learning,
+    options: &crate::automatic::bridge::Routing,
+    current: bool,
+    installation: Option<(routing::Digest, routing::Digest)>,
+    tick: u64,
+    at: Instant,
+) -> crate::automatic::split::DiscordPolicy {
     use crate::automatic::split::DiscordPolicy;
-    if !current { DiscordPolicy::Pending }
-    else if exception { DiscordPolicy::Exception }
-    else if unavailable { DiscordPolicy::Unavailable }
-    else if pending { DiscordPolicy::Pending }
-    else { DiscordPolicy::Applied }
+    if !current {
+        return DiscordPolicy::Pending;
+    }
+    let Some((app, updater)) = installation else {
+        return DiscordPolicy::Pending;
+    };
+    if worker.discord_excluded == Some(true)
+        || options.direct.iter().any(|name| discord_app(name))
+        || worker.exact_exclusions.contains(&app)
+        || worker.exact_exclusions.contains(&updater)
+    {
+        return DiscordPolicy::Exception;
+    }
+    if worker.discord_excluded.is_none() || options.game || !worker.learning {
+        return DiscordPolicy::Unavailable;
+    }
+    if (tick.saturating_sub(worker.start) < RESTORE_BUDGET
+        && worker
+            .seeds
+            .as_slice()
+            .iter()
+            .any(|name| discord_name(name)))
+        || worker.dns_inflight.keys().any(|key| discord_name(&key.0))
+        || worker
+            .waiting
+            .iter()
+            .chain(worker.parked.iter())
+            .any(|q| discord_name(&q.name))
+        || worker.waiting6.iter().any(|q| discord_name(&q.name))
+    {
+        return DiscordPolicy::Pending;
+    }
+
+    // A manual rule was acknowledged for this exact image. Otherwise require
+    // an installed target with a live grant, not a saved name, activity on
+    // another slot, or the absence of outstanding work. No app flow is needed.
+    let by_app = worker.app_rules.get(&app) == Some(&AppRule::Manual);
+    let mut until = None;
+    for (slot, item) in worker.entries.iter().enumerate() {
+        let Some(entry) = item else { continue };
+        if !discord_name(&entry.signal.name) {
+            continue;
+        }
+        match entry.state {
+            State::Suspected | State::Verifying | State::RecheckingDirect => {
+                return DiscordPolicy::Pending;
+            }
+            State::Tunneled if !by_app && worker.last.installed.contains(slot) => {
+                until = until.max(entry.alias4_until).max(entry.alias6_until);
+            }
+            _ => {}
+        }
+    }
+    if by_app {
+        DiscordPolicy::Applied
+    } else if let Some(end) = until.filter(|end| *end > at) {
+        DiscordPolicy::TargetUntil(end)
+    } else {
+        DiscordPolicy::Pending
+    }
 }
 
 fn keep_route(entry: &Entry, active: bool, required: bool) -> bool {
@@ -577,7 +724,7 @@ impl Learning {
     pub(super) fn new(
         resolve: Resolve,
         interval: Option<u64>,
-        servers: Arc<[(u32, Ipv4Addr)]>,
+        servers: Arc<[crate::tunnel::dns::physical::Server]>,
         resolve_all: Option<ResolveAll>,
     ) -> Self {
         Self {
@@ -586,8 +733,9 @@ impl Learning {
             saved_apps: HashSet::new(),
             monitor: health::Monitor::default(),
             learning: true,
-            manual: BTreeSet::new(),
+            app_rules: BTreeMap::new(),
             explicit: BTreeSet::new(),
+            direct_grants: Default::default(),
             healthy: Default::default(),
             sweep_after: None,
             dns_inflight: Default::default(),
@@ -625,8 +773,11 @@ impl Learning {
             } else { Vec::new() }.into_iter(),
         }
     }
-    pub(super) fn on_lookup(&mut self, lookup: Option<Fallback>) {
+    pub(super) fn on_lookup(&mut self, lookup: Option<Fallback>, control_blocked: bool) {
         self.lookup = lookup;
+        if control_blocked {
+            self.healthy_until = Arc::new(probe::Health::configured(true));
+        }
     }
 
     pub(super) fn on_renew(&mut self, tx: std::sync::mpsc::SyncSender<Renew>) {
@@ -641,8 +792,13 @@ impl Learning {
         }
         let Some(Some(entry)) = self.entries.get_mut(usize::from(event.slot)) else { return };
         let name = &entry.signal.name;
-        if name_tag(&self.tags, name) != event.tag || self.revisions != routing::revisions()
-            || routing::direct(name) || !routing::external_allowed(name) { return; }
+        if name_tag(&self.tags, name) != event.tag
+            || !entry.current()
+            || routing::direct(name)
+            || !routing::route_allowed(name)
+        {
+            return;
+        }
         entry.touched = now();
         let status = match event.code {
             FlowEvent::NEW => "pending",
@@ -653,7 +809,9 @@ impl Learning {
             FlowEvent::RENEW if entry.only6.is_some() => "unverified",
             FlowEvent::RENEW => {
                 let request = Renew {
-                    name: name.clone(), six: (event.detail >> 8) & 255 == 6, revisions: self.revisions,
+                    name: name.clone(),
+                    six: (event.detail >> 8) & 255 == 6,
+                    revisions: entry.epoch,
                 };
                 if self.renew.as_ref().is_some_and(|tx| tx.try_send(request).is_ok()) {
                     "pending"
@@ -661,14 +819,19 @@ impl Learning {
             }
             FlowEvent::PUBLIC_ADDRESS => "public-address",
             FlowEvent::PUBLIC_RESET => {
-                entry.refresh_after_reset(self.renew.as_ref(), self.revisions, entry.touched, Instant::now());
+                entry.refresh_after_reset(
+                    self.renew.as_ref(),
+                    entry.epoch,
+                    entry.touched,
+                    Instant::now(),
+                );
                 "public-reset"
             }
             FlowEvent::AMBIGUOUS => "ambiguous",
             _ => "unverified",
         };
         let name = &entry.signal.name;
-        routing::observe_flow(self.revisions, name, status);
+        routing::observe_flow(entry.epoch, name, status);
         #[cfg(feature = "desktop")]
         {
             let kind = if routing::forced(name) { 1 } else if routing::saved(name) { 2 } else { 3 };
@@ -678,22 +841,23 @@ impl Learning {
 
     pub(super) fn discord_policy(&self, options: &crate::automatic::bridge::Routing)
         -> crate::automatic::split::DiscordPolicy {
-        let revisions = routing::revisions();
-        let exception = options.direct.iter().any(|name| discord_app(name))
-            || self.discord_excluded == Some(true);
-        let pending = (now().saturating_sub(self.start) < RESTORE_BUDGET
-                && self.seeds.as_slice().iter().any(|name| discord_name(name)))
-            || self.entries.iter().flatten().any(|entry| discord_name(&entry.signal.name)
-                && matches!(entry.state, State::Suspected | State::Verifying | State::RecheckingDirect))
-            || self.dns_inflight.keys().any(|key| discord_name(&key.0))
-            || self.waiting.iter().chain(self.parked.iter()).any(|q| discord_name(&q.name))
-            || self.waiting6.iter().any(|q| discord_name(&q.name));
-        discord_status(self.revisions == revisions, exception,
-            self.discord_excluded.is_none() || options.game || !self.learning, pending)
+        let installation = routing::discord_installation();
+        discord_status(
+            self,
+            options,
+            self.revisions == routing::revisions(),
+            installation,
+            now(),
+            Instant::now(),
+        )
     }
 
-    pub(super) fn policy_revision(&self) -> (u64, u64) {
-        self.revisions
+    pub(super) fn policy_revision(&self) -> (u64, u64, u64) {
+        (
+            self.revisions.0,
+            self.revisions.1,
+            routing::discord_revisions().2,
+        )
     }
 
     fn restore(&mut self, worker: &mut Worker, time: u64) -> io::Result<()> {
@@ -731,7 +895,7 @@ impl Learning {
         let mut rows = Vec::new();
         let mut associations = std::collections::HashMap::<u64, usize>::new();
         for entry in self.entries.iter().flatten() {
-            if matches!(entry.signal.reason, 5 | 6) {
+            if matches!(entry.signal.reason, 5 | 6) || !entry.current() {
                 continue;
             }
             if !matches!(entry.state, State::Tunneled | State::RecheckingDirect) {
@@ -755,15 +919,59 @@ impl Learning {
             }
             rows.push(Route { name: label.clone(), hash: Some(*hash), reason: "app", app: true, active: true, last_seen: 0 });
         }
-        if !self.manual.is_empty() {
-            for (name, key) in routing::selected_apps() {
-                if self.manual.contains(&key) && !rows.iter().any(|r| r.hash == Some(key)) {
-                    rows.push(Route { name, hash: Some(key), app: true, reason: "manual", active: false, last_seen: 0 });
-                }
-            }
-        }
         routing::publish_current(self.revisions, self.health.proof, rows);
         routing::request_sample();
+    }
+
+    fn applied(&self, epoch: (u64, u64)) -> bool {
+        self.revisions.0 != u64::MAX && self.revisions.1 == epoch.1 && self.revisions.0 >= epoch.0
+    }
+
+    fn retain_dns(&mut self, current: impl Fn(&str) -> (u64, u64)) {
+        self.healthy
+            .retain(|name, peer| peer.revisions == current(name));
+        self.dns_inflight
+            .retain(|(name, _, epoch), _| *epoch == current(name));
+        self.waiting.retain(|q| q.revisions == current(&q.name));
+        self.parked.retain(|q| q.revisions == current(&q.name));
+        self.waiting6.retain(|q| q.revisions == current(&q.name));
+    }
+
+    fn direct_exception(
+        &mut self,
+        name: &str,
+        epoch: (u64, u64),
+        observed: Instant,
+        ttl: u32,
+    ) -> Option<u64> {
+        if !routing::direct(name) {
+            return None;
+        }
+        let tick = now();
+        let expiry = observed + Duration::from_secs(u64::from(ttl));
+        let left = expiry.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if left == 0 {
+            return None;
+        }
+        let until = tick.saturating_add(left);
+        if let Some(grant) = self.direct_grants.get_mut(name) {
+            if grant.epoch != epoch {
+                return None;
+            }
+            // Track the last possible expiry across both families and all
+            // peers. The worker revalidates each individual answer separately.
+            grant.until = grant.until.max(until);
+        } else {
+            if self.direct_grants.len() >= SLOTS {
+                self.direct_grants.retain(|_, grant| grant.until > tick);
+                if self.direct_grants.len() >= SLOTS {
+                    return None;
+                }
+            }
+            self.direct_grants
+                .insert(name.to_owned(), DirectGrant { epoch, until });
+        }
+        Some(until)
     }
 
     fn apply_preferences(&mut self, worker: &mut Worker, routes: &RwLock<Routes>) -> io::Result<()> {
@@ -773,30 +981,31 @@ impl Learning {
         let edited = !reset && self.revisions.0 != u64::MAX;
         if reset {
             self.last = worker.policy(Change::Reset)?;
+            self.direct_grants.clear();
             self.invalidate_learned();
             routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?.names.clear();
+            doctor::cancel_current();
             doctor::clear_warnings();
         } else if edited {
-            // A preference edit invalidates pending comparisons, even when the
-            // same slot is allocated again on the following tick.
-            self.healthy.clear();
-            self.healthy_until = Arc::default();
-            self.dns_inflight.clear();
-            self.waiting.clear();
-            // A current DNS request can wake the controller before this tick.
-            self.parked.retain(|q| q.revisions == revisions);
-            self.waiting6.retain(|q| q.revisions == revisions);
-            for (index, probe) in self.jobs.iter_mut().enumerate() {
-                if let Some(probe) = probe {
-                    probe.cancelled = true;
-                    worker.policy(Change::Probe(index as u8, None))?;
-                    worker.policy(Change::Probe6(index as u8, None))?;
+            self.retain_dns(routing::target_revisions);
+            let tick = now();
+            for (name, grant) in self.direct_grants.extract_if(|name, grant| {
+                grant.until <= tick || grant.epoch != routing::target_revisions(name)
+            }) {
+                if grant.until > tick {
+                    worker.policy(Change::RevokeDirect(name_tag(&self.tags, &name)))?;
                 }
             }
-            doctor::cancel_current();
-            self.monitor = health::Monitor::default();
         }
         let excluded: BTreeSet<_> = routing::app_exclusions().into_iter().collect();
+        // A block followed by unblock before the next tick must also retire
+        // identities that were promoted without a persistent app row.
+        for label in &retired.labels {
+            if edited && !excluded.contains(label) && !self.app_exclusions.contains(label) {
+                worker.policy(Change::AppException(label.clone(), true))?;
+                worker.policy(Change::AppException(label.clone(), false))?;
+            }
+        }
         for label in excluded.difference(&self.app_exclusions) {
             worker.policy(Change::AppException(label.clone(), true))?;
         }
@@ -813,8 +1022,14 @@ impl Learning {
         }
         self.exact_exclusions = exact;
         self.labels.retain(|(id, (label, hash, _))| {
-            if !self.app_exclusions.contains(label) && !self.exact_exclusions.contains(hash)
-                && !retired.apps.contains(hash) { return true; }
+            if !self.app_exclusions.contains(label)
+                && !self.exact_exclusions.contains(hash)
+                && !retired.apps.contains(hash)
+                && !retired.labels.contains(label)
+                && routing::app_current(self.revisions, label, hash)
+            {
+                return true;
+            }
             self.saved_apps.remove(id);
             for entry in self.entries.iter_mut().flatten() {
                 entry.apps.retain(|app| app != id);
@@ -826,36 +1041,62 @@ impl Learning {
             self.learning = enabled;
             worker.policy(Change::Learning(enabled))?;
         }
-        let manual: BTreeSet<_> = routing::selected_apps().into_iter().map(|(_, key)| key).collect();
-        // A promoted app may not yet be in the last explicit policy snapshot.
+        let rules = routing::selected_apps();
+        // A promoted app may not yet be in the last policy snapshot.
         if edited {
             for key in &retired.apps {
-                self.manual.remove(key);
-                worker.policy(Change::ManualApp(*key, false))?;
+                self.app_rules.remove(key);
+                worker.policy(Change::Application(*key, None))?;
             }
         }
-        for key in self.manual.difference(&manual) {
-            worker.policy(Change::ManualApp(*key, false))?;
+        for key in self.app_rules.keys() {
+            if !rules.contains_key(key) {
+                worker.policy(Change::Application(*key, None))?;
+            }
         }
-        for key in manual.difference(&self.manual) {
-            worker.policy(Change::ManualApp(*key, true))?;
+        for (&key, &rule) in &rules {
+            if self.app_rules.get(&key) != Some(&rule) {
+                worker.policy(Change::Application(key, Some(rule)))?;
+            }
         }
-        self.manual = manual;
-        let explicit: BTreeSet<_> = routing::manual_sites().into_iter().collect();
-        let additions: Vec<_> = explicit.difference(&self.explicit).cloned().collect();
+        self.app_rules = rules;
+        self.revisions = revisions;
+        // A re-add after take_retirements belongs to the next batch. Do not
+        // mark its startup seed consumed while observe() still rejects it.
+        let explicit: BTreeSet<_> = routing::manual_sites()
+            .into_iter()
+            .filter(|name| self.applied(routing::target_revisions(name)))
+            .collect();
+        let additions: Vec<_> = explicit
+            .iter()
+            .filter(|name| !self.explicit.contains(*name) || retired.removed_site(name))
+            .cloned()
+            .collect();
         self.explicit = explicit;
         if edited {
-            self.reconcile_entries(routes,
-                |name| retired.allows_site(name) && routing::external_allowed(name),
-                |change| worker.policy(change))?;
+            self.reconcile_entries(
+                routes,
+                |name| {
+                    (
+                        routing::target_revisions(name),
+                        retired.allows_site(name) && routing::route_allowed(name),
+                    )
+                },
+                |change| worker.policy(change),
+            )?;
         }
         self.view_dirty = true;
         // Cache the read-only verdict at the worker acknowledgment boundary,
         // not on every heartbeat. Never change a route for the launcher.
-        self.discord_excluded = routing::exceptions().ok().map(|items| items.iter().any(|(key, _)| {
-            if key.app { discord_app(&key.name) } else { discord_name(&key.name) }
-        }));
-        self.revisions = revisions;
+        self.discord_excluded = routing::exceptions().ok().map(|items| {
+            items.iter().any(|(key, _)| {
+                if key.app {
+                    key.hash.is_none() && discord_app(&key.name)
+                } else {
+                    discord_name(&key.name)
+                }
+            })
+        });
         if self.resolve_all.is_some() {
             for name in additions {
                 self.observe(worker, Signal {name, ip: Ipv4Addr::UNSPECIFIED, app:0, reason:CACHED, at:now()}, None)?;
@@ -865,16 +1106,51 @@ impl Learning {
         Ok(())
     }
 
-    fn reconcile_entries(&mut self, routes: &RwLock<Routes>, allows: impl Fn(&str) -> bool,
-        mut policy: impl FnMut(Change) -> io::Result<Feedback>) -> io::Result<()> {
+    fn reconcile_entries(
+        &mut self,
+        routes: &RwLock<Routes>,
+        decision: impl Fn(&str) -> ((u64, u64), bool),
+        mut policy: impl FnMut(Change) -> io::Result<Feedback>,
+    ) -> io::Result<()> {
         for (i, item) in self.entries.iter_mut().enumerate() {
             let Some(entry) = item else { continue };
             let installed = self.last.installed.contains(i);
-            if allows(&entry.signal.name) {
-                entry.cancel_pending(installed);
+            let (current, keep) = decision(&entry.signal.name);
+            // Never carry a revoked slot through a concurrent re-add. Defer
+            // only positive decisions that belong to a newer batch.
+            if keep
+                && (current == entry.epoch
+                    || current.1 != self.revisions.1
+                    || current.0 > self.revisions.0)
+            {
+                continue;
+            }
+            // Detach before clearing or reusing the slot. The old thread keeps
+            // its probe index until joined and cannot finish into a new entry.
+            for (index, probe) in self.jobs.iter_mut().enumerate() {
+                if let Some(probe) = probe
+                    && !probe.cancelled
+                    && probe.slot == Some(i as u16)
+                {
+                    probe.cancelled = true;
+                    policy(Change::Probe(index as u8, None))?;
+                }
+            }
+            if keep
+                && installed
+                && entry.only6.is_none()
+                && matches!(entry.state, State::Tunneled | State::RecheckingDirect)
+            {
+                entry.cancel_pending(true);
+                entry.epoch = current;
+                routes
+                    .write()
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?
+                    .publish(entry);
                 continue;
             }
             if installed {
+                entry.before_removal();
                 self.last = policy(Change::Exclude(i as u16))?;
             }
             routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?.names.remove(&entry.signal.name);
@@ -890,18 +1166,21 @@ impl Learning {
             job.cancelled = true;
         }
         self.entries.clear();
-        self.manual.clear();
+        self.app_rules.clear();
         self.explicit.clear();
         self.healthy.clear();
         self.dns_inflight.clear();
         self.waiting.clear();
-        self.parked.clear();
-        self.waiting6.clear();
+        // A new-epoch query can wake the controller before the reset tick.
+        self.parked
+            .retain(|q| q.revisions == routing::target_revisions(&q.name));
+        self.waiting6
+            .retain(|q| q.revisions == routing::target_revisions(&q.name));
         self.retired.clear();
         self.seeds = Vec::new().into_iter();
         self.labels.clear();
         self.saved_apps.clear();
-        self.healthy_until = Arc::default();
+        self.healthy_until = Arc::new(self.healthy_until.fresh());
         self.health = Connectivity::default();
         self.stagger = Duration::from_millis(85);
         self.monitor = health::Monitor::default();
@@ -957,8 +1236,10 @@ impl Learning {
         )
     }
     pub(super) fn dns6(&mut self, worker: &mut Worker, mut q: DnsCheck6) -> io::Result<()> {
-        if q.revisions != routing::revisions() || Instant::now() >= q.deadline { return Ok(()); }
-        if q.revisions != self.revisions {
+        if q.revisions != routing::target_revisions(&q.name) || Instant::now() >= q.deadline {
+            return Ok(());
+        }
+        if !self.applied(q.revisions) {
             if self.waiting6.len() < 64 { self.waiting6.push_back(q); }
             return Ok(());
         }
@@ -966,7 +1247,13 @@ impl Learning {
         q.clean.retain(|(ip, ttl)| *ttl != 0 && crate::client_hello::public((*ip).into()));
         if q.direct {
             for &(ip, ttl) in &q.clean {
-                worker.policy(Change::Direct6(ip, ttl.min(86_400), tag))?;
+                let ttl = ttl.min(86_400);
+                let exception = self.direct_exception(&q.name, q.revisions, q.observed, ttl);
+                if q.revisions != routing::target_revisions(&q.name) || Instant::now() >= q.deadline
+                {
+                    return Ok(());
+                }
+                worker.policy(Change::Direct6(ip, ttl, tag, exception))?;
             }
             if let Some(end) = q.no_v4_until
                 && self.learning && routing::learning() && self.resolve_all.is_some()
@@ -978,7 +1265,9 @@ impl Learning {
                 if let Some(e) = self.entries.iter().flatten().find(|e| e.signal.name == q.name) {
                     if let Some((ip, alias)) = e.only6 && let Some((_, ttl)) = q.clean.iter().find(|v| v.0 == ip) {
                         let remaining = (e.due.saturating_sub(now()) / 1000) as u32;
-                        if remaining > 0 { let _ = q.reply.try_send(vec![(alias, remaining.min(*ttl))]); }
+                        if remaining > 0 && e.epoch == q.revisions && e.current() {
+                            let _ = q.reply.try_send(vec![(alias, remaining.min(*ttl))]);
+                        }
                     }
                     return Ok(());
                 }
@@ -993,8 +1282,10 @@ impl Learning {
                     let result = probe::first_available(&q.name, &addresses, end, stagger, || {});
                     match result {
                         (Some(std::net::IpAddr::V6(ip)), probe::Tls::Verified) => {
-                            if q.revisions == routing::revisions() && Instant::now() < end
-                                && let Some((_, ttl)) = q.clean.iter().find(|v| v.0 == ip) {
+                            if q.revisions == routing::target_revisions(&q.name)
+                                && Instant::now() < end
+                                && let Some((_, ttl)) = q.clean.iter().find(|v| v.0 == ip)
+                            {
                                 let _ = q.reply.try_send(vec![(ip, *ttl)]);
                             }
                         }
@@ -1011,7 +1302,9 @@ impl Learning {
             let _ = q.reply.try_send(Vec::new());
             return Ok(());
         }
-        if !routing::external_allowed(&q.name) || routing::direct(&q.name) { return Ok(()); }
+        if !routing::route_allowed(&q.name) || routing::direct(&q.name) {
+            return Ok(());
+        }
         q.clean.truncate(race::LIMIT);
         let Some(index) = self.jobs.iter().position(Option::is_none) else {
             if self.waiting6.len() < 64 { self.waiting6.push_back(q); }
@@ -1036,8 +1329,13 @@ impl Learning {
     fn finish_family(&mut self, index: usize, worker: &mut Worker, mut q: DnsCheck6,
         ip: std::net::Ipv6Addr, valid: bool, observed: Instant) -> io::Result<()> {
         let proof = worker.policy(Change::Probe6(index as u8, None))?.probes & (1 << index) != 0;
-        if q.revisions != routing::revisions() || Instant::now() >= q.deadline
-            || routing::direct(&q.name) || !routing::external_allowed(&q.name) {return Ok(());}
+        if q.revisions != routing::target_revisions(&q.name)
+            || Instant::now() >= q.deadline
+            || routing::direct(&q.name)
+            || !routing::route_allowed(&q.name)
+        {
+            return Ok(());
+        }
         let (_, original_ttl) = q.clean.remove(0);
         let mut ttl = original_ttl.min(60).saturating_sub(q.observed.elapsed().as_secs() as u32);
         if let Some(end) = q.no_v4_until {
@@ -1055,8 +1353,20 @@ impl Learning {
                 if i >= SLOTS {return Ok(());}
                 if i == self.entries.len() { self.entries.push(None); }
                 if self.entries[i].is_none() {
-                    self.entries[i] = Some(Entry::new(Signal {name:q.name.clone(), ip:Ipv4Addr::UNSPECIFIED,
-                        reason:q.failure.map_or(CACHED, failure_reason), at:now(), app:0}, 0, Vec::new(), None));
+                    let mut entry = Entry::new(
+                        Signal {
+                            name: q.name.clone(),
+                            ip: Ipv4Addr::UNSPECIFIED,
+                            reason: q.failure.map_or(CACHED, failure_reason),
+                            at: now(),
+                            app: 0,
+                        },
+                        0,
+                        Vec::new(),
+                        None,
+                    );
+                    entry.epoch = q.revisions;
+                    self.entries[i] = Some(entry);
                 }
                 self.last = worker.policy(Change::Add(i as u16, q.name.clone(), 0))?;
                 Some(i)
@@ -1065,28 +1375,42 @@ impl Learning {
                 let tag = name_tag(&self.tags, &q.name);
                 let expiry = q.observed + Duration::from_secs(u64::from(original_ttl.min(60)));
                 let expiry = q.no_v4_until.map_or(expiry, |end| end.min(expiry));
-                if let Some(std::net::IpAddr::V6(answer)) = grant(worker, i as u16, ip.into(),
-                    expiry, tag, if q.direct { 5 } else { 1 }, q.revisions)? {
-                    if !q.direct && let Some(e) = &mut self.entries[i] {
+                let e = self.entries[i].as_mut().unwrap();
+                replace_alias(&q.name, &mut e.alias6_until);
+                if let Some((std::net::IpAddr::V6(answer), end)) = grant(
+                    worker,
+                    i as u16,
+                    ip.into(),
+                    expiry,
+                    tag,
+                    if q.direct { 5 } else { 1 },
+                    (&q.name, q.revisions),
+                )? {
+                    e.alias6_until = Some(end);
+                    if !q.direct {
                         e.scoped = true;
                         e.touched = now();
                     }
-                    if installed.is_none() && let Some(e) = &mut self.entries[i]
-                        && (e.dns.is_none() || e.state == State::Verifying) {
+                    if installed.is_none() && (e.dns.is_none() || e.state == State::Verifying) {
                         e.state = State::Tunneled;
                         if q.direct {
                             e.only6 = Some((ip, answer));
-                            e.due = now() + expiry.saturating_duration_since(Instant::now()).as_millis() as u64;
+                            e.due = now()
+                                + end.saturating_duration_since(Instant::now()).as_millis() as u64;
                         } else {
                             e.due = now() + BACKOFF[0];
                         }
                     }
                     self.view_dirty = true;
-                    let _ = q.reply.try_send(vec![(answer, ttl)]);
+                    if Instant::now() < q.deadline
+                        && q.revisions == routing::target_revisions(&q.name)
+                    {
+                        let _ = q.reply.try_send(vec![(answer, ttl)]);
+                    }
                     return Ok(());
                 }
                 if !q.direct {
-                    routing::observe_flow(self.revisions, &q.name, "ambiguous");
+                    routing::observe_flow(q.revisions, &q.name, "ambiguous");
                 }
                 if installed.is_none() {
                     self.last=worker.policy(Change::Exclude(i as u16))?;
@@ -1099,21 +1423,23 @@ impl Learning {
 
     pub(super) fn dns(&mut self, worker: &mut Worker, mut q: DnsCheck) -> io::Result<()> {
         q.clean.retain(|(_,ttl)| *ttl > 0);
-        if !dns_fresh(&q, routing::revisions(), Instant::now())
+        if !dns_fresh(&q, routing::target_revisions(&q.name), Instant::now())
             || (!q.direct && routing::direct(&q.name)) {
             return Ok(());
         }
-        if q.revisions != self.revisions {
+        if !self.applied(q.revisions) {
             if self.parked.len() < 64 { self.parked.push_back(q); }
             return Ok(());
         }
         if q.direct {
             let tag = name_tag(&self.tags, &q.name);
             for &(ip, ttl) in &q.clean {
-                if !dns_fresh(&q, routing::revisions(), Instant::now()) {
+                let ttl = ttl.min(86_400);
+                let exception = self.direct_exception(&q.name, q.revisions, q.observed, ttl);
+                if !dns_fresh(&q, routing::target_revisions(&q.name), Instant::now()) {
                     return Ok(());
                 }
-                worker.policy(Change::Direct(ip, ttl.clamp(1, 86_400), tag))?;
+                worker.policy(Change::Direct(ip, ttl, tag, exception))?;
             }
             // Never share evidence across names, peers, or policy revisions.
             if self.resolve_all.is_none() || !routing::external_allowed(&q.name) || q.clean.is_empty() {
@@ -1139,8 +1465,12 @@ impl Learning {
     fn preflight(&mut self, q: DnsCheck) -> io::Result<()> {
         let time = Instant::now();
         let deadline = proof_deadline(&q);
-        if q.revisions != routing::revisions() || deadline <= time
-            || !self.learning || !routing::learning() || routing::direct(&q.name) {
+        if q.revisions != routing::target_revisions(&q.name)
+            || deadline <= time
+            || !self.learning
+            || !routing::learning()
+            || routing::direct(&q.name)
+        {
             return Ok(());
         }
         if let Some(peer) = self.healthy.get(&q.name).filter(|peer| peer.matches(&q, time)) {
@@ -1232,7 +1562,9 @@ impl Learning {
     }
 
     fn verified_dns(&mut self, worker: &mut Worker, q: DnsCheck) -> io::Result<()> {
-        if !dns_fresh(&q, routing::revisions(), Instant::now()) || routing::direct(&q.name) {
+        if !dns_fresh(&q, routing::target_revisions(&q.name), Instant::now())
+            || routing::direct(&q.name)
+        {
             return Ok(());
         }
         let left = q
@@ -1263,11 +1595,16 @@ impl Learning {
         mut dns: Option<DnsCheck>,
     ) -> io::Result<()> {
         let time = now();
+        let epoch = routing::target_revisions(&signal.name);
+        if !matches!(signal.reason, 5 | 6) && (!self.applied(epoch)
+            || dns.as_ref().is_some_and(|q| q.revisions != epoch)) { return Ok(()); }
         if !self.learning && !matches!(signal.reason,5|6) && !routing::saved(&signal.name) && !routing::forced(&signal.name) {
             return Ok(());
         }
         if time.saturating_sub(signal.at) >= LIFE
-            || (signal.reason != 6 && (routing::direct(&signal.name) || !routing::external_allowed(&signal.name))) {
+            || (signal.reason != 6
+                && (routing::direct(&signal.name) || !routing::route_allowed(&signal.name)))
+        {
             return Ok(());
         }
         // A visible name on a public socket is only a hint. Do not let a
@@ -1292,7 +1629,9 @@ impl Learning {
             .position(|s| s.as_ref().is_some_and(|e| e.signal.name == signal.name))
         {
             let e = self.entries[i].as_mut().unwrap();
-            if e.only6.is_some() { return Ok(()); }
+            if e.only6.is_some() || e.epoch != epoch {
+                return Ok(());
+            }
             e.touched = time;
             let installed = matches!(e.state, State::Tunneled | State::RecheckingDirect);
             if self.learning && signal.app != 0 && !e.apps.contains(&signal.app) {
@@ -1326,10 +1665,22 @@ impl Learning {
                             let expiry = until.min(check.observed + Duration::from_secs(v.1.into()));
                             e.attach_dns(check);
                             if e.answer_peer(ip, |_| {
-                                Ok(match grant(worker, i as u16, ip.into(), expiry, tag, source, self.revisions)? {
-                                    Some(std::net::IpAddr::V4(alias)) => Some(alias),
-                                    _ => None,
-                                })
+                                Ok(
+                                    match grant(
+                                        worker,
+                                        i as u16,
+                                        ip.into(),
+                                        expiry,
+                                        tag,
+                                        source,
+                                        (&signal.name, epoch),
+                                    )? {
+                                        Some((std::net::IpAddr::V4(alias), end)) => {
+                                            Some((alias, end))
+                                        }
+                                        _ => None,
+                                    },
+                                )
                             })? {
                                 return Ok(());
                             }
@@ -1420,6 +1771,7 @@ impl Learning {
                     .min()
                     .map(|(_, i)| i);
                 let Some(slot) = candidate else { return Ok(()) };
+                self.entries[slot].as_ref().unwrap().before_removal();
                 self.last = worker.policy(Change::Remove(slot as u16))?;
                 if self.last.installed.contains(slot) {
                     return Ok(());
@@ -1452,7 +1804,9 @@ impl Learning {
             time.saturating_sub(signal.at)
         );
         self.view_dirty = true;
-        self.entries[i] = Some(Entry::new(signal, tier, apps, dns));
+        let mut entry = Entry::new(signal, tier, apps, dns);
+        entry.epoch = epoch;
+        self.entries[i] = Some(entry);
         Ok(())
     }
     fn finish_connect(&mut self, index: usize, result: ResultKind, worker: &mut Worker) -> io::Result<()> {
@@ -1472,12 +1826,17 @@ impl Learning {
                 let Flight {
                     started, waiters, ..
                 } = self.dns_inflight.remove(&key).unwrap();
-                let current = q.revisions == routing::revisions() && self.learning
-                    && routing::learning() && !routing::direct(&q.name);
+                let current = q.revisions == routing::target_revisions(&q.name)
+                    && self.learning
+                    && routing::learning()
+                    && !routing::direct(&q.name);
                 if !current || time >= expected {
                     return Ok(());
                 }
                 if let (Some(std::net::IpAddr::V4(ip)), probe::Tls::Verified) = outcome {
+                    if !q.recovered {
+                        self.healthy_until.direct_observed();
+                    }
                     let mut q = q;
                     prefer(&q, ip);
                     for other in &waiters {
@@ -1506,8 +1865,12 @@ impl Learning {
                 return Ok(());
             }
             ResultKind::Direct6(q, observed) => {
-                if q.failure.is_some() && q.revisions == routing::revisions() && self.learning
-                    && routing::learning() && !routing::direct(&q.name) && routing::external_allowed(&q.name)
+                if q.failure.is_some()
+                    && q.revisions == routing::target_revisions(&q.name)
+                    && self.learning
+                    && routing::learning()
+                    && !routing::direct(&q.name)
+                    && routing::external_allowed(&q.name)
                 {
                     return self.start_family(index, worker, q, observed);
                 }
@@ -1557,13 +1920,28 @@ impl Learning {
                     self.health.observe(Check { at: Instant::now(), outcome }, false);
                     self.view_dirty = true;
                 }
-                if proof && code.tls_ok() {
-                    if let Some(name) = check.target()
-                        && let Some(slot)=self.entries.iter().position(|e|e.as_ref().is_some_and(|e| e.signal.name==name && matches!(e.state,State::Tunneled|State::RecheckingDirect))) {
-                        let left = until.map_or(0, |end| end.saturating_duration_since(Instant::now()).as_secs() as u32);
-                        if left > 0 {
-                            conflict = worker.policy(Change::Map(slot as u16, ip, left, name_tag(&self.tags, name)))?.conflict;
-                        }
+                if proof
+                    && code.tls_ok()
+                    && let Some(name) = check.target()
+                    && let Some(slot) = self.entries.iter().position(|e| {
+                        e.as_ref().is_some_and(|e| {
+                            e.signal.name == name
+                                && matches!(e.state, State::Tunneled | State::RecheckingDirect)
+                        })
+                    })
+                {
+                    let left = until.map_or(0, |end| {
+                        end.saturating_duration_since(Instant::now()).as_secs() as u32
+                    });
+                    if left > 0 {
+                        conflict = worker
+                            .policy(Change::Map(
+                                slot as u16,
+                                ip,
+                                left,
+                                name_tag(&self.tags, name),
+                            ))?
+                            .conflict;
                     }
                 }
                 doctor::finish(check.ticket, check.target(), &check.destination, code, proof, Some(aaaa), conflict);
@@ -1572,6 +1950,7 @@ impl Learning {
             ResultKind::Physical(healthy) => {
                 return match self.monitor.physical(now(), healthy, self.health.proof) {
                     health::Verdict::Continue => Ok(()),
+                    health::Verdict::Unverified => Err(io::ErrorKind::TimedOut.into()),
                     health::Verdict::Offline => Err(io::ErrorKind::NetworkUnreachable.into()),
                     health::Verdict::Tunnel => {
                         #[cfg(feature = "desktop")]
@@ -1584,20 +1963,30 @@ impl Learning {
                 self.monitor = health::Monitor::default();
                 return Ok(());
             }
-            ResultKind::ConnectAddress(Some(ip)) => {
+            ResultKind::ConnectAddress(_, epoch)
+                if epoch != routing::target_revisions(self.monitor.name()) =>
+            {
+                self.monitor = health::Monitor::default();
+                return Ok(());
+            }
+            ResultKind::ConnectAddress(Some(ip), epoch) => {
                 let name = self.monitor.name();
                 let socket = probe::Bound::new()?;
                 worker.policy(Change::Probe(index as u8, Some((ip, socket.port))))?;
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let job = thread::Builder::new().spawn(move || {
-                    ResultKind::ConnectTls(socket.verify(name, ip, deadline).verified())
+                    ResultKind::ConnectTls(socket.verify(name, ip, deadline).verified(), epoch)
                 })?;
                 self.jobs[index] = Some(Probe { slot: None, job, cancelled: false });
                 return Ok(());
             }
-            ResultKind::ConnectAddress(None) => Outcome::Dns,
-            ResultKind::ConnectTls(valid) => {
+            ResultKind::ConnectAddress(None, _) => Outcome::Dns,
+            ResultKind::ConnectTls(valid, epoch) => {
                 let inbound = worker.policy(Change::Probe(index as u8, None))?.probes;
+                if epoch != routing::target_revisions(self.monitor.name()) {
+                    self.monitor = health::Monitor::default();
+                    return Ok(());
+                }
                 connect_status(valid, inbound & (1 << index) != 0)
             }
             _ => unreachable!(),
@@ -1608,7 +1997,11 @@ impl Learning {
             let servers = self.servers.clone();
             let health = self.healthy_until.clone();
             let job = thread::Builder::new().spawn(move || {
-                ResultKind::Physical(probe::healthy(&servers, Instant::now() + Duration::from_secs(3), &health))
+                ResultKind::Physical(probe::adapter_health(
+                    &servers,
+                    Instant::now() + Duration::from_secs(3),
+                    &health,
+                ))
             })?;
             self.jobs[index] = Some(Probe { slot: None, job, cancelled: false });
         }
@@ -1640,7 +2033,8 @@ impl Learning {
         let Probe { slot, job, cancelled } = self.jobs[index].take().unwrap();
         let result = job.join().map_err(|_| io::Error::other("probe thread failed"))?;
         if cancelled { return Ok(()); }
-        if self.revisions != routing::revisions() {
+        if self.revisions.1 != routing::revisions().1 || slot.is_some_and(|slot|
+            self.entries[usize::from(slot)].as_ref().is_none_or(|e| !e.current())) {
             // The slot has already been taken out of jobs, so the next
             // preference pass cannot clear its worker-side probe.
             worker.policy(Change::Probe(index as u8, None))?;
@@ -1670,9 +2064,17 @@ impl Learning {
             return Ok(());
         }
         match result {
-            ResultKind::Direct6(..) | ResultKind::Family(..) | ResultKind::Refresh(..) | ResultKind::ConnectSkipped
-                | ResultKind::ConnectAddress(_) | ResultKind::ConnectTls(_) | ResultKind::Physical(_)
-                | ResultKind::Preflight(..) | ResultKind::DoctorSkipped(_) | ResultKind::DoctorAddress(..) | ResultKind::DoctorResult(..) => unreachable!(),
+            ResultKind::Direct6(..)
+            | ResultKind::Family(..)
+            | ResultKind::Refresh(..)
+            | ResultKind::ConnectSkipped
+            | ResultKind::ConnectAddress(..)
+            | ResultKind::ConnectTls(..)
+            | ResultKind::Physical(_)
+            | ResultKind::Preflight(..)
+            | ResultKind::DoctorSkipped(_)
+            | ResultKind::DoctorAddress(..)
+            | ResultKind::DoctorResult(..) => unreachable!(),
             ResultKind::Direct(value, _, deadline, until) if e.state == State::RecheckingDirect => {
                 let success = matches!(value, Some((_, false)));
                 e.successes = if success { (e.successes + 1).min(2) } else { 0 };
@@ -1686,6 +2088,7 @@ impl Learning {
                 if success {e.evidence.direct(false);}
                 if e.successes == 2 && !keep_route(e, active,
                     routing::saved(&e.signal.name) || routing::forced(&e.signal.name)) {
+                    e.before_removal();
                     self.last = worker.policy(Change::Remove(slot))?;
                     if !self.last.installed.contains(i) {
                         // Release only the network lease; the user's saved rule survives.
@@ -1725,12 +2128,22 @@ impl Learning {
                 e.due = now().saturating_add(BACKOFF[0]);
             }
             ResultKind::Direct(Some((direct, false)), _, _, _) => {
-                if let Some(q) = &e.dns && !e.expired() && q.revisions == routing::revisions()
-                    && !routing::forced(&q.name) && !routing::saved(&q.name) && !routing::direct(&q.name)
-                    && let Some((_,ttl)) = q.clean.iter().find(|v|v.0==direct) {
+                if let Some(q) = &e.dns
+                    && !e.expired()
+                    && q.revisions == routing::target_revisions(&q.name)
+                    && !routing::forced(&q.name)
+                    && !routing::saved(&q.name)
+                    && !routing::direct(&q.name)
+                    && let Some((_, ttl)) = q.clean.iter().find(|v| v.0 == direct)
+                {
                     let left = ttl.saturating_sub(q.observed.elapsed().as_secs() as u32);
                     if left > 0 {
-                        worker.policy(Change::Direct(direct, left.min(86_400), name_tag(&self.tags,&q.name)))?;
+                        worker.policy(Change::Direct(
+                            direct,
+                            left.min(86_400),
+                            name_tag(&self.tags, &q.name),
+                            None,
+                        ))?;
                         for client in e.dns.iter().chain(&e.followers) {
                             client.respond_direct(direct, left);
                         }
@@ -1743,7 +2156,9 @@ impl Learning {
                 let valid = verification.verified();
                 let proof =
                     worker.policy(Change::Probe(index as u8, None))?.probes & (1 << index) != 0;
-                if self.revisions != routing::revisions() { return Ok(()); }
+                if !e.current() {
+                    return Ok(());
+                }
                 trace!(
                     "slot={slot} tunnel_tls={valid} inbound_proof={proof} phase={} elapsed_ms={}",
                     verification.stage(),
@@ -1760,7 +2175,7 @@ impl Learning {
                 }
                 if !valid || !proof || expired {
                     if e.dns.is_some() {
-                        routing::observe_flow(self.revisions, &e.signal.name, "unverified");
+                        routing::observe_flow(e.epoch, &e.signal.name, "unverified");
                     }
                     if installed {
                         e.release_dns();
@@ -1780,7 +2195,7 @@ impl Learning {
                     return Ok(());
                 }
                 let policy = decision::Policy {
-                    managed: !routing::external_allowed(&e.signal.name),
+                    managed: !routing::route_allowed(&e.signal.name),
                     learning: self.learning && routing::learning(),
                     excluded: routing::direct(&e.signal.name),
                     required: routing::forced(&e.signal.name) || routing::saved(&e.signal.name),
@@ -1802,17 +2217,32 @@ impl Learning {
                 // A valid route proves transport, not DNS or general internet access.
                 self.health.proof = Some(Instant::now());
                 self.view_dirty = true;
-                if !installed { self.last = worker.policy(Change::Add(slot, e.signal.name.clone(), 0))?; }
+                if !installed {
+                    self.last = worker.policy(Change::Add(slot, e.signal.name.clone(), 0))?;
+                }
+                if !e.current() {
+                    return Ok(());
+                }
                 let mut mapped = Mappings::default();
                 let mut publish = None;
                 let until = if let Some(check) = &e.dns {
                     let tag = name_tag(&self.tags, &check.name);
                     let expiry = check.clean.iter().find(|v| v.0 == ip)
                         .map(|v| check.observed + Duration::from_secs(u64::from(v.1.min(60))));
+                    replace_alias(&check.name, &mut e.alias4_until);
                     if let Some(ttl) = peer_ttl(check, ip)
                         && let Some(end) = expiry
-                        && let Some(std::net::IpAddr::V4(alias)) = grant(worker, slot, ip.into(), end,
-                            tag, if check.recovered { 2 } else { 1 }, check.revisions)? {
+                        && let Some((std::net::IpAddr::V4(alias), applied)) = grant(
+                            worker,
+                            slot,
+                            ip.into(),
+                            end,
+                            tag,
+                            if check.recovered { 2 } else { 1 },
+                            (&check.name, check.revisions),
+                        )?
+                    {
+                        e.alias4_until = Some(applied);
                         publish = Some((alias, ttl));
                         mapped.released.push(ip);
                     } else if !addresses.is_empty() && !e.expired() && Instant::now() < deadline {
@@ -1820,7 +2250,7 @@ impl Learning {
                         let next = addresses.remove(0);
                         return self.verify_peer(worker, index, slot, next, addresses, deadline);
                     } else {
-                        routing::observe_flow(self.revisions, &e.signal.name, "ambiguous");
+                        routing::observe_flow(e.epoch, &e.signal.name, "ambiguous");
                         e.release_dns();
                     }
                     expiry
@@ -1836,7 +2266,12 @@ impl Learning {
                         }
                     }
                     e.map_until
-                } else { None };
+                } else {
+                    None
+                };
+                if !e.current() {
+                    return Ok(());
+                }
                 if !mapped.released.is_empty() {
                     e.verified = until.map(|end|(ip,end));
                 }
@@ -1846,9 +2281,14 @@ impl Learning {
                         e.due = now().saturating_add(self.interval.unwrap_or(BACKOFF[0]));
                         routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?.publish(e);
                     }
-                    if let Some((alias, ttl)) = publish { e.publish_peer(ip, alias, ttl); }
-                    if was_saved == 0 && e.evidence.saved() > 0 && !mapped.released.is_empty()
-                        && routing::remember_verified(&e.signal.name, e.status(), self.revisions).is_err() {
+                    if let Some((alias, ttl)) = publish {
+                        e.publish_peer(ip, alias, ttl);
+                    }
+                    if was_saved == 0
+                        && e.evidence.saved() > 0
+                        && !mapped.released.is_empty()
+                        && routing::remember_verified(&e.signal.name, e.status(), e.epoch).is_err()
+                    {
                         eprintln!("hint_storage_failed=true");
                     }
                     return Ok(());
@@ -1876,14 +2316,26 @@ impl Learning {
     }
     fn activate(&mut self, slot: u16, worker: &mut Worker, routes: &RwLock<Routes>) -> io::Result<()> {
         let e = self.entries[slot as usize].as_mut().unwrap();
+        if !e.current() {
+            return Ok(());
+        }
         for &app in &e.apps {
-            self.last = worker.policy(Change::Associate(slot, app))?;
+            if self.labels.iter().any(|(id, (name, hash, _))| {
+                *id == app && routing::app_current(self.revisions, name, hash)
+            }) {
+                self.last = worker.policy(Change::Associate(slot, app))?;
+            }
         }
         routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?.publish(e);
         e.waiting_ips.clear();
         e.state = State::Tunneled;
-        if e.evidence.saved() != 0 && self.resolve_all.is_some() && self.learning && routing::learning() && !matches!(e.signal.reason, CACHED | CLOSED | 3 | 5 | 6)
-            && routing::remember_verified(&e.signal.name, e.status(), self.revisions).is_err() {
+        if e.evidence.saved() != 0
+            && self.resolve_all.is_some()
+            && self.learning
+            && routing::learning()
+            && !matches!(e.signal.reason, CACHED | CLOSED | 3 | 5 | 6)
+            && routing::remember_verified(&e.signal.name, e.status(), e.epoch).is_err()
+        {
             eprintln!("hint_storage_failed=true");
         }
         e.pending = None;
@@ -1900,8 +2352,16 @@ impl Learning {
         for i in 0..self.entries.len() {
             let Some(e) = &self.entries[i] else { continue };
             let time = now();
-            if e.state != State::Direct || e.waiting_ips.is_empty() || time >= e.refresh_after
-                || routing::direct(&e.signal.name) || !e.waiting_ips.iter().any(|(ip, until)| time < *until && released.contains(ip)) {
+            if e.state != State::Direct
+                || e.waiting_ips.is_empty()
+                || time >= e.refresh_after
+                || !e.current()
+                || routing::direct(&e.signal.name)
+                || !e
+                    .waiting_ips
+                    .iter()
+                    .any(|(ip, until)| time < *until && released.contains(ip))
+            {
                 continue;
             }
             let slot = i as u16;
@@ -1961,16 +2421,16 @@ impl Learning {
             && let Some(name) = self.monitor.due(now(), routing::direct)
         {
             let resolve = self.resolve;
-            let generation = self.revisions;
+            let generation = routing::target_revisions(name);
             let job = thread::Builder::new().spawn(move || {
-                if generation != routing::revisions() || routing::direct(name) {
+                if generation != routing::target_revisions(name) || routing::direct(name) {
                     return ResultKind::ConnectSkipped;
                 }
                 let ip = resolve(name).ok()
                     .filter(|ip| crate::client_hello::public((*ip).into())
                         && !crate::automatic::known_block_page((*ip).into())
                         && !crate::automatic::DOH_V4.contains(ip));
-                ResultKind::ConnectAddress(ip)
+                ResultKind::ConnectAddress(ip, generation)
             })?;
             self.jobs[index] = Some(Probe { slot: None, job, cancelled: false });
         }
@@ -1982,8 +2442,9 @@ impl Learning {
         }
         if !self.retired.is_empty() {
             let mut table = routes.write().map_err(|_| io::ErrorKind::BrokenPipe)?;
-            table.names.retain(|name| !self.retired.contains(name));
-            self.retired.clear();
+            for name in self.retired.drain(..) {
+                table.names.remove(&name);
+            }
         }
         let t = now();
         if t >= self.next_poll {
@@ -2009,18 +2470,31 @@ impl Learning {
                     doctor::failure(routing::Key { name, app: true, hash: Some(hash) });
                 }
             } else if let Some(s) = self.last.signal.take() {
+                let mut s = s;
                 if let (Some(label), Some(hash)) = (self.last.app_label.take(), self.last.app_hash)
-                    && !self.labels.iter().any(|(id, _)| *id == s.app) {
-                    if self.labels.len() == SLOTS {
-                        self.labels.remove(0);
+                {
+                    if !routing::app_current(self.revisions, &label, &hash)
+                        || self.app_exclusions.contains(&label)
+                        || self.exact_exclusions.contains(&hash)
+                    {
+                        s.app = 0;
+                    } else if !self.labels.iter().any(|(id, _)| *id == s.app) {
+                        if self.labels.len() == SLOTS {
+                            let (old, _) = self.labels.remove(0);
+                            self.saved_apps.remove(&old);
+                        }
+                        self.labels.push((s.app, (label, hash, self.last.app_root)));
                     }
-                    self.labels.push((s.app, (label, hash, self.last.app_root)));
                 }
                 self.observe(worker, s, None)?;
             }
             for (index, entry) in self.entries.iter_mut().enumerate() {
-                if entry.as_ref().is_some_and(|e| e.only6.is_some() && t >= e.due) {
+                if let Some(e) = entry.as_ref()
+                    && e.only6.is_some()
+                    && t >= e.due
+                {
                     if !self.last.active.contains(index) {
+                        e.before_removal();
                         self.last = worker.policy(Change::Remove(index as u16))?;
                         if !self.last.installed.contains(index) {
                             *entry = None;

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAX_RUN: u64 = 115_000;
 #[cfg(windows)]
 pub(super) const ENDURANCE_MS: u64 = 600_000;
-const LEASE: u64 = 4_000;
+pub(super) const LEASE: u64 = 4_000;
+#[cfg(all(windows, feature = "dev-live"))]
+pub(super) const RELEASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(32);
 const MAX_DELAY: u64 = 1_000;
 
 pub(super) struct Lease {
@@ -55,6 +57,13 @@ impl Lease {
         lease.cutoff = cutoff;
         lease.expires = lease.expires.min(cutoff);
         Some(lease)
+    }
+
+    // ARM is not a pulse. It may share a GetTickCount64 tick with the most
+    // recent renewal but must never predate it.
+    #[cfg(all(windows, feature = "dev-live"))]
+    pub(super) fn current(&self, sent: u64) -> bool {
+        sent >= self.last && sent < self.expires
     }
 
     // A stale, reordered or malformed pulse permanently ends this session.

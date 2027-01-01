@@ -6,10 +6,14 @@ use super::{
 };
 use crate::automatic::{
     bridge::{Counts, DIRECT_OUT, Spec},
+    safety::{LEASE, RELEASE_LIMIT},
     split::{DesktopIssue, SessionStats},
+    watchdog::network::{Routes, snapshot},
 };
 use crate::tunnel::dns::{self, DnsCheck};
-use std::sync::{Arc, RwLock};
+#[cfg(feature = "desktop")]
+use crate::automatic::watchdog::network::Evidence;
+use std::sync::{Arc, Mutex, RwLock};
 #[path = "learning.rs"]
 mod learning;
 #[path = "probe.rs"]
@@ -55,6 +59,7 @@ pub(super) fn report(c: Counts) {
         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12]
     );
     let d = &c[crate::automatic::bridge::DELIVERY..];
+    println!("ipv6_out={} ipv6_in={} ipv6_unavailable={}", d[11], d[12], d[13]);
     println!(
         "rejected vacant_out={} vacant_in={} unknown_out={} unknown_in={} replaced_out={} replaced_in={} no_tcp_in={} no_udp_in={} invalid_in={} quic_veto={} udp_resumed={}",
         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10]
@@ -199,17 +204,68 @@ struct Panel<'a> {
     publish: &'a (dyn Fn(Option<SessionStats>) + Sync),
 }
 
+struct Network {
+    policy: crate::routing::Scope,
+    routes: Routes,
+    ipv6_enabled: Option<bool>,
+}
+
+impl Network {
+    // A fresh route lookup and adapter enumeration belong to the same sample.
+    // Optional family changes retire measurements, not the authenticated IPv4
+    // socket. A scoped resolver change, even on that socket's link, is different.
+    fn refresh(&mut self, desktop: bool, servers: &dns::physical::Servers) -> io::Result<bool> {
+        let policy = crate::routing::Scope::sample(desktop)?;
+        let routes = snapshot();
+        let adapters = dns::physical::discover(routes.interface(false), routes.interface(true));
+        if self.routes.requires_restart(routes)
+            || !policy.same_policy(&self.policy)
+            || !adapters.same_resolvers(servers)
+        {
+            crate::routing::network_changed();
+            return Err(io::Error::other(bridge::NetworkChanged));
+        }
+        if policy != self.policy {
+            // NCSI changes permission for new learning, not link ownership.
+            policy.update_hint(&self.policy);
+            self.policy = policy;
+        }
+        let changed = self.routes != routes || self.ipv6_enabled != adapters.ipv6_enabled;
+        self.routes = routes;
+        self.ipv6_enabled = adapters.ipv6_enabled;
+        Ok(changed)
+    }
+}
+
+fn awake(panel: Option<&Panel<'_>>) -> io::Result<()> {
+    panel.map_or(Ok(()), |p| check_resume(p.resumes, p.resume_at_start))
+}
+
+fn check_resume(resumes: &AtomicU64, started: u64) -> io::Result<()> {
+    if resumes.load(Ordering::Acquire) != started {
+        return Err(io::Error::other(bridge::NetworkChanged));
+    }
+    Ok(())
+}
+
 struct Resolvers {
     local: dns::Listener,
     upstream: UdpSocket,
-    servers: Arc<[(u32, Ipv4Addr)]>,
+    servers: Arc<dns::physical::Servers>,
+    network: Network,
     v6: bool,
 }
 
 fn selective_session(
     worker: &mut Worker,
     counters: &Counters,
-    Resolvers { local, upstream, servers, v6 }: Resolvers,
+    Resolvers {
+        local,
+        upstream,
+        servers,
+        mut network,
+        v6,
+    }: Resolvers,
     end: u64,
     pump: &thread::ScopedJoinHandle<'_, io::Result<()>>,
     automatic: Option<AutoOptions>,
@@ -242,11 +298,16 @@ fn selective_session(
             worker.policy(crate::automatic::bridge::Change::Routing(options.clone()))?;
         }
     }
-    let network = crate::routing::Scope::sample(panel.is_some())?;
-    network.install();
+    network.policy.install();
     let controls = automatic.as_ref().is_some_and(|o| o.controls);
-    let mut learning =
-        automatic.map(|o| learning::Learning::new(o.resolve, o.interval, servers.clone(), panel.map(|p| p.peer_addresses)));
+    let mut learning = automatic.map(|o| {
+        learning::Learning::new(
+            o.resolve,
+            o.interval,
+            servers.primary.clone(),
+            panel.map(|p| p.peer_addresses),
+        )
+    });
     let routes = RwLock::new(learning::Routes::default());
     let dynamic = learning.is_some();
     let (send, requests) = mpsc::sync_channel(64);
@@ -254,7 +315,10 @@ fn selective_session(
     let send = Arc::new(send);
     if let Some(policy) = &mut learning {
         policy.on_renew(renew);
-        policy.on_lookup(panel.map(|p| p.fallback));
+        policy.on_lookup(
+            panel.map(|p| p.fallback),
+            panel.is_some_and(|p| p.filters.blocks(crate::routing::ADAPTER_CONTROL)),
+        );
         // The controller must not keep its own request channel alive.
         let wake = Arc::downgrade(&send);
         policy.on_preflight(move || {
@@ -290,11 +354,17 @@ fn selective_session(
         })?;
     }
     let stop = AtomicBool::new(false);
-    let release = panel.map(|_| -> io::Result<_> {
-        Ok((Marker::open(windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive"))?,
-            Marker::open(crate::automatic::watchdog::NRPT_FAILED)?))
-    })
-        .transpose().map_err(super::cleanup_error)?;
+    let release = dynamic
+        .then(|| -> io::Result<_> {
+            let confirmed = Marker::open(crate::automatic::watchdog::NRPT_ACTIVE)?;
+            let failed = Marker::open(crate::automatic::watchdog::NRPT_FAILED)?;
+            if confirmed.signaled(0)? || failed.signaled(0)? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok((confirmed, failed))
+        })
+        .transpose()
+        .map_err(super::cleanup_error)?;
     let probe = dynamic.then(|| dns::Probe::new(&local)).transpose()?;
     let ready = AtomicBool::new(!dynamic);
     thread::scope(|scope| {
@@ -313,7 +383,8 @@ fn selective_session(
                     (panel.map_or(&empty, |p| &p.filters), panel.map(|p| p.fallback)),
                     |name| {
                         let policy = decision::Policy {
-                            managed: !crate::routing::external_allowed(name) && !crate::routing::forced(name),
+                            managed: !crate::routing::route_allowed(name)
+                                && !crate::routing::forced(name),
                             excluded: crate::routing::direct(name),
                             // Request fresh verification on demand, including names outside the warm set.
                             required: panel.is_some() && (crate::routing::forced(name) || crate::routing::saved(name)),
@@ -339,23 +410,65 @@ fn selective_session(
         let mut auditor = None;
         let result = (|| {
             let mut pulse = 0;
-            if let Some(probe) = &probe {
+            let effective = if let Some(probe) = &probe {
                 let stopping = || panel.map_or_else(super::cancelled, |p| p.stop.load(Ordering::Acquire));
-                let serving = || !stop.load(Ordering::Acquire) && !resolver.is_finished() && !pump.is_finished();
-                #[cfg(feature = "desktop")]
-                if panel.is_some_and(|p| p.routes != crate::automatic::route_state()
-                    || p.resumes.load(Ordering::Acquire) != p.resume_at_start)
-                    || crate::routing::Scope::sample(panel.is_some())? != network
-                    || probe::servers().as_slice() != servers.as_ref() {
-                    return Err(io::Error::other(bridge::NetworkChanged));
-                }
-                let activation = activate_dns(worker, probe, &stopping, serving, &mut pulse);
+                let live = || {
+                    awake(panel)?;
+                    if stopping()
+                        || stop.load(Ordering::Acquire)
+                        || resolver.is_finished()
+                        || pump.is_finished()
+                    {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    Ok(())
+                };
+                let current = || {
+                    let changed = network.refresh(panel.is_some(), &servers)?;
+                    #[cfg(feature = "desktop")]
+                    if changed && let Some(access) = &mut access {
+                        access.invalidate(Some(probe), network.ipv6_enabled, network.routes);
+                    }
+                    #[cfg(not(feature = "desktop"))]
+                    let _ = changed;
+                    Ok(())
+                };
+                let marker = Marker::open(crate::automatic::watchdog::NRPT_EFFECTIVE)
+                    .map_err(readiness_error)?;
+                pulse = activate_dns(
+                    worker,
+                    live,
+                    current,
+                    |effective| {
+                        #[cfg(feature = "desktop")]
+                        if effective {
+                            crate::tunnel::events::current(
+                                crate::tunnel::events::Event::DnsEffective,
+                                1,
+                            );
+                        }
+                        probe.ready()?;
+                        #[cfg(feature = "desktop")]
+                        if !effective {
+                            crate::tunnel::events::current(
+                                crate::tunnel::events::Event::DnsReady,
+                                1,
+                            );
+                        }
+                        #[cfg(not(feature = "desktop"))]
+                        let _ = effective;
+                        Ok(())
+                    },
+                    |timeout| marker.signaled(timeout),
+                    now,
+                )?;
+                let lease = DnsLease::bind(marker)?;
                 if stopping() { return Ok(()); }
-                activation.map_err(|error| {
-                    if panel.is_some() { io::Error::other(DesktopIssue::Uncertain) } else { error }
-                })?;
                 ready.store(true, Ordering::Release);
-            }
+                Some(lease)
+            } else {
+                None
+            };
             #[cfg(feature = "desktop")]
             if let (Some(panel), Some(access)) = (panel, access.as_mut()) {
                 auditor = Some(crate::doctor::comparison::Auditor::open());
@@ -363,6 +476,7 @@ fn selective_session(
             }
             let mut check = 0;
             let mut published = false;
+            let mut recheck = Recheck::default();
             let mut published_health = crate::routing::Connectivity::default();
             let mut published_readiness = None;
             #[cfg(feature = "desktop")]
@@ -379,16 +493,7 @@ fn selective_session(
                 if panel.is_some_and(|p| p.stop.load(Ordering::Acquire)) {
                     break;
                 }
-                #[cfg(feature = "desktop")]
-                if let (Some(panel), Some(access), Some(auditor)) = (panel, access.as_mut(), auditor.as_ref()) {
-                    access.tick(panel, worker, auditor)?;
-                }
-                #[cfg(feature = "desktop")]
-                if (now() >= check || worker.emergency_requested())
-                    && let Some(issue) = access.as_ref().and_then(|a| a.passive())
-                {
-                    return Err(io::Error::other(issue));
-                }
+                awake(panel)?;
                 if worker.emergency_requested() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
@@ -398,8 +503,30 @@ fn selective_session(
                 if resolver.is_finished() || pump.is_finished() {
                     return Err(io::Error::other("DNS or WireGuard pump terminated"));
                 }
+                if let Some(lease) = &effective
+                    && recheck.paused(lease.require().is_ok(), now(), &ready)?
+                {
+                    // This is not a drain: keep the direct responder and the
+                    // ordinary lease pulses, but admit no new route decisions.
+                    published = false;
+                    if now() >= pulse {
+                        if panel.is_none() {
+                            guard(end)?;
+                        }
+                        worker.renew()?;
+                        pulse = now() + 300;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                #[cfg(feature = "desktop")]
+                if let (Some(panel), Some(access), Some(auditor)) = (panel, access.as_mut(), auditor.as_ref()) {
+                    access.tick(panel, worker, auditor)?;
+                }
                 if now() >= pulse {
-                    guard(end)?;
+                    if panel.is_none() {
+                        guard(end)?;
+                    }
                     let tick = worker.tick()?;
                     let interval = crate::routing::telemetry_ms();
                     if interval < publish_interval {
@@ -412,12 +539,20 @@ fn selective_session(
                     if panel.is_some() && health.proof != published_health.proof && let Some(at) = health.proof {
                         crate::doctor::trace::tunnel(at);
                     }
-                    if let (Some(p), Some(policy)) = (panel, &learning) {
-                        // tick() above acknowledges this worker after its preference changes.
-                        let readiness = (ready.load(Ordering::Acquire),
-                            policy.discord_policy(&p.filters.routing), policy.policy_revision());
-                        if !published || health != published_health || published_readiness != Some(readiness)
-                            || now() >= next_publish || crate::routing::take_sample_request()
+                    if let (Some(p), Some(policy), Some(lease)) = (panel, &learning, &effective) {
+                        // tick() acknowledges worker preferences, not effective DNS.
+                        if lease.require().is_err() {
+                            continue;
+                        }
+                        let readiness = (
+                            policy.discord_policy(&p.filters.routing),
+                            policy.policy_revision(),
+                        );
+                        if !published
+                            || health != published_health
+                            || published_readiness != Some(readiness)
+                            || now() >= next_publish
+                            || crate::routing::take_sample_request()
                         {
                         #[cfg(feature = "desktop")]
                         {
@@ -435,13 +570,25 @@ fn selective_session(
                         published_readiness = Some(readiness);
                         next_publish = now().saturating_add(interval);
                         let c = tick.bridge.ok_or(io::ErrorKind::InvalidData)?;
+                        #[cfg(feature = "desktop")]
+                        {
+                            let d = &c[crate::automatic::bridge::DELIVERY..];
+                            crate::doctor::trace::traffic([d[11], d[12], d[13], c[5], c[6], c[14], c[15]],
+                                counters.packet_too_big(), dns::dns_v6_seen());
+                        }
                         let [tx, rx] = bytes;
                         let [drops, errors, rekeys] = counters.health();
+                        awake(panel)?;
+                        if lease.require().is_err() {
+                            published = false;
+                            continue;
+                        }
                         (p.publish)(Some(SessionStats {
                             health,
-                            dns_ready: readiness.0,
-                            discord_policy: readiness.1,
-                            policy_revision: readiness.2,
+                            dns_ready: true,
+                            dns_generation: lease.0,
+                            discord_policy: readiness.0,
+                            policy_revision: readiness.1,
                             rules: policy.active_count(),
                             tx,
                             rx,
@@ -462,21 +609,25 @@ fn selective_session(
                 }
                 if now() >= check {
                     require_wiresock_closed()?;
-                    if dynamic {
-                        let current = crate::routing::Scope::sample(panel.is_some())?;
-                        let changed = current != network;
+                    if let Some(probe) = &probe {
+                        let changed = network.refresh(panel.is_some(), &servers)?;
                         #[cfg(feature = "desktop")]
-                        let changed = if changed && current.same_policy(&network) && access.as_ref().is_some_and(|a| a.comparing()) {
-                            // Loss of the NCSI flag can be a symptom of a DNS
-                            // outage. Restrict discovery immediately but finish
-                            // the bounded comparison on this unchanged adapter.
-                            current.install();
-                            false
-                        } else { changed };
-                        if changed || probe::servers().as_slice() != servers.as_ref() {
-                            crate::routing::network_changed();
-                            return Err(io::Error::other(bridge::NetworkChanged));
+                        if let Some(access) = &mut access {
+                            if changed {
+                                access.invalidate(
+                                    Some(probe),
+                                    network.ipv6_enabled,
+                                    network.routes,
+                                );
+                            } else if let Some(issue) = access.passive() {
+                                return Err(io::Error::other(issue));
+                            }
                         }
+                        #[cfg(not(feature = "desktop"))]
+                        let _ = changed;
+                        probe
+                            .heartbeat()
+                            .map_err(|_| io::Error::other(DesktopIssue::Uncertain))?;
                     }
                     check = now() + 2000;
                 }
@@ -534,12 +685,44 @@ fn selective_session(
         #[cfg(feature = "desktop")]
         let result = result.map_err(|error| {
             let Some(panel) = panel else { return error };
-            if panel.stop.load(Ordering::Acquire) || bridge::NetworkChanged::matches(&error)
+            if panel.stop.load(Ordering::Acquire)
+                || bridge::NetworkChanged::matches(&error)
                 || panel.resumes.load(Ordering::Acquire) != panel.resume_at_start
-                || panel.routes != crate::automatic::route_state() { return error; }
-            let cause = error.get_ref().and_then(|e| e.downcast_ref::<DesktopIssue>()).copied();
-            let issue = cause.filter(|i| matches!(i, DesktopIssue::Access | DesktopIssue::HttpsAccess | DesktopIssue::Uncertain))
-                .or_else(|| access.as_ref().and_then(|a| a.interrupted()));
+            {
+                return error;
+            }
+            let routes = crate::automatic::route_state();
+            if network.routes.requires_restart(routes) {
+                return error;
+            }
+            let cause = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<DesktopIssue>())
+                .copied();
+            // No active measurements can supersede an uncertain ARM.
+            if auditor.is_none() && cause == Some(DesktopIssue::DnsActivation) {
+                return error;
+            }
+            let issue = cause
+                .filter(|i| {
+                    matches!(
+                        i,
+                        DesktopIssue::Access | DesktopIssue::HttpsAccess | DesktopIssue::Uncertain
+                    )
+                })
+                .or_else(|| {
+                    // Emergency stop or a lost worker reply can bypass the periodic check.
+                    let adapters =
+                        dns::physical::discover(routes.interface(false), routes.interface(true));
+                    let changed = network.ipv6_enabled != adapters.ipv6_enabled
+                        || !adapters.same_resolvers(&servers);
+                    match network.routes.evidence(routes, changed, || {
+                        access.as_ref().and_then(|a| a.interrupted())
+                    }) {
+                        Evidence::Current(issue) => issue,
+                        Evidence::Restart | Evidence::Reset => None,
+                    }
+                });
             if let Some(issue) = issue {
                 crate::doctor::trace::issue();
                 panel.safety_stop.store(true, Ordering::Release);
@@ -558,12 +741,9 @@ fn selective_session(
         }
         drop(requests);
         drop(learning);
-        let drain = if dynamic {
+        let drain = if let Some((marker, failure)) = release {
             let drain = worker.drain_bridge();
-            let removed = match release {
-                Some((marker, failure)) => marker.confirm(failure),
-                None => wait_policy_release(),
-            };
+            let removed = marker.confirm(failure);
             #[cfg(feature = "desktop")]
             if panel.is_some() { crate::doctor::trace::policy(removed.is_ok()); }
             drain.and(removed).map_err(super::cleanup_error)
@@ -572,46 +752,173 @@ fn selective_session(
         };
         stop.store(true, Ordering::Release);
         let dns_result = resolver.join().unwrap_or_else(|_| Err(io::Error::other("resolver panic")));
-        drain.and(result).and(dns_result)
+        let result = result.and(dns_result);
+        if drain.is_err() {
+            Err(super::cleanup_failed(result))
+        } else {
+            result
+        }
     })
 }
 
-// The packet worker and both resolver transports are running before ARM.
-// Continue renewing the ordinary lease while PowerShell verifies effective
-// policy. Until then direct DNS must never wait for this controller.
-fn activate_dns(
-    worker: &mut Worker,
-    probe: &dns::Probe,
-    stopping: impl Fn() -> bool,
-    serving: impl Fn() -> bool,
-    pulse: &mut u64,
-) -> io::Result<()> {
-    let marker = Marker::open(crate::automatic::watchdog::NRPT_EFFECTIVE)?;
-    probe.ready()?;
-    #[cfg(feature = "desktop")]
-    crate::tunnel::events::current(crate::tunnel::events::Event::DnsReady, 1);
-    if stopping() || !serving() || worker.emergency_requested() {
-        return Err(io::ErrorKind::Interrupted.into());
+fn readiness_error(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), DesktopIssue::DnsReadiness)
+}
+
+trait DnsWorker {
+    fn emergency(&self) -> bool;
+    fn arm(&mut self) -> io::Result<()>;
+    fn renew(&mut self) -> io::Result<()>;
+}
+
+impl DnsWorker for Worker {
+    fn emergency(&self) -> bool {
+        self.emergency_requested()
     }
-    worker.arm_dns()?;
-    let deadline = now() + 4_000;
-    loop {
-        if stopping() || !serving() || worker.emergency_requested() {
+    fn arm(&mut self) -> io::Result<()> {
+        self.arm_dns()
+    }
+    fn renew(&mut self) -> io::Result<()> {
+        self.tick().map(drop)
+    }
+}
+
+// The returned tick is the next worker renewal, not proof of effective DNS.
+// Local probes and IPC can block. Revalidate the scoped path on both sides
+// of readiness and at renewal cadence, never on every 20 ms wait.
+fn activate_dns<W: DnsWorker>(
+    worker: &mut W,
+    live: impl Fn() -> io::Result<()>,
+    mut current: impl FnMut() -> io::Result<()>,
+    ready: impl Fn(bool) -> io::Result<()>,
+    signaled: impl Fn(u32) -> io::Result<bool>,
+    clock: impl Fn() -> u64,
+) -> io::Result<u64> {
+    let running = |worker: &W| -> io::Result<()> {
+        live()?;
+        if worker.emergency() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        if now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+        Ok(())
+    };
+    running(worker)?;
+    current()?;
+    if signaled(0).map_err(readiness_error)? {
+        return Err(io::Error::other(DesktopIssue::DnsReadiness));
+    }
+    ready(false).map_err(readiness_error)?;
+    running(worker)?;
+    current()?;
+    running(worker)?;
+    if signaled(0).map_err(readiness_error)? {
+        return Err(io::Error::other(DesktopIssue::DnsReadiness));
+    }
+    // From the first byte of ARM an absent reply is an unknown write. Keep
+    // this classification through cancellation, path changes and teardown.
+    let mut arm = || -> io::Result<u64> {
+        let deadline = clock() + LEASE;
+        let pending = |worker: &W| -> io::Result<()> {
+            running(worker)?;
+            if clock() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        };
+        worker.arm()?;
+        let mut pulse = 0;
+        loop {
+            pending(worker)?;
+            if signaled(20)? {
+                pending(worker)?;
+                current()?;
+                pending(worker)?;
+                ready(true)?;
+                pending(worker)?;
+                current()?;
+                pending(worker)?;
+                // A notification during the local probe withdraws this
+                // observation without authorizing another ARM.
+                if signaled(0)? {
+                    return Ok(pulse);
+                }
+            }
+            if clock() >= pulse {
+                pending(worker)?;
+                current()?;
+                pending(worker)?;
+                pulse = clock() + 300;
+                worker.renew()?;
+            }
         }
-        if marker.signaled(20)? {
-            #[cfg(feature = "desktop")]
-            crate::tunnel::events::current(crate::tunnel::events::Event::DnsEffective, 1);
-            // Validate the serving path again after policy and cache changes.
-            return probe.ready();
+    };
+    arm().map_err(|e| io::Error::new(e.kind(), DesktopIssue::DnsActivation))
+}
+
+// A reset event revokes copied status immediately. Give the guardian one
+// bounded window to certify a harmless edit without restarting the worker.
+#[derive(Default)]
+struct Recheck {
+    deadline: Option<u64>,
+}
+
+impl Recheck {
+    fn paused(&mut self, current: bool, now: u64, ready: &AtomicBool) -> io::Result<bool> {
+        if self.deadline.is_some_and(|end| now >= end) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                DesktopIssue::DnsActivation,
+            ));
         }
-        if now() >= *pulse {
-            worker.tick()?;
-            *pulse = now() + 300;
+        if current {
+            if self.deadline.take().is_some() {
+                ready.store(true, Ordering::Release);
+            }
+        } else if self.deadline.is_none() {
+            ready.store(false, Ordering::Release);
+            self.deadline = Some(now.saturating_add(LEASE));
         }
+        Ok(!current)
+    }
+}
+
+// Stats are Copy. Keep the actual event here, not a borrowed raw handle or
+// a name which a subsequent guardian may reuse. Only zero-time waits occur
+// under this lock. Dropping the loop's lease revokes all outstanding copies.
+struct DnsLease(u64);
+static EFFECTIVE: Mutex<(u64, Option<Marker>)> = Mutex::new((0, None));
+
+pub(in crate::automatic::split) fn dns_current(generation: u64) -> bool {
+    let state = EFFECTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    state.0 == generation
+        && state
+            .1
+            .as_ref()
+            .is_some_and(|marker| marker.signaled(0).unwrap_or(false))
+}
+
+impl DnsLease {
+    fn bind(marker: Marker) -> io::Result<Self> {
+        let mut state = EFFECTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.1.is_some() || !marker.signaled(0).unwrap_or(false) {
+            return Err(io::Error::other(DesktopIssue::DnsActivation));
+        }
+        state.0 = state.0.wrapping_add(1);
+        state.1 = Some(marker);
+        Ok(Self(state.0))
+    }
+
+    fn require(&self) -> Result<(), DesktopIssue> {
+        if dns_current(self.0) {
+            Ok(())
+        } else {
+            Err(DesktopIssue::DnsActivation)
+        }
+    }
+}
+
+impl Drop for DnsLease {
+    fn drop(&mut self) {
+        EFFECTIVE.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
     }
 }
 
@@ -642,10 +949,13 @@ impl Marker {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForMultipleObjects};
         let events = [failure.0.as_raw_handle(), self.0.as_raw_handle()];
-        match unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, 32_000) } {
-            1 => Ok(()),
+        let end = Instant::now() + RELEASE_LIMIT;
+        match unsafe {
+            WaitForMultipleObjects(2, events.as_ptr(), 0, RELEASE_LIMIT.as_millis() as u32)
+        } {
+            1 if Instant::now() < end => Ok(()),
+            1 | WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
             0 => Err(io::Error::other("policy release unverified")),
-            WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
             _ => Err(io::Error::last_os_error()),
         }
     }
@@ -656,13 +966,13 @@ fn wait_policy_release() -> io::Result<()> {
         Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND},
         System::Threading::OpenEventW,
     };
-    let deadline = Instant::now() + Duration::from_secs(32);
+    let deadline = Instant::now() + RELEASE_LIMIT;
     loop {
         let h = unsafe {
             OpenEventW(
                 0x0010_0000,
                 0,
-                windows_sys::w!(r"Global\RouteLeap.Packet.NrptActive"),
+                crate::automatic::watchdog::NRPT_ACTIVE,
             )
         };
         if h.is_null() {
@@ -845,20 +1155,54 @@ fn run(
     if panel.is_some() && local.is_some() {
         crate::tunnel::events::current(crate::tunnel::events::Event::DnsBound, 1);
     }
-    let servers: Arc<[(u32, Ipv4Addr)]> = if automatic.is_some() {
+    let servers = if automatic.is_some() {
         let servers = probe::servers();
-        if servers.is_empty() {
-            return Err(io::ErrorKind::NetworkUnreachable.into());
+        #[cfg(feature = "desktop")]
+        if let Some(p) = panel {
+            crate::doctor::trace::network(servers.ipv6_enabled, p.routes.available(true));
+            if !p.routes.available(false) && p.routes.available(true) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NetworkUnreachable,
+                    DesktopIssue::Ipv4Required,
+                ));
+            }
         }
-        servers.into()
+        if servers.primary.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                DesktopIssue::PhysicalDns,
+            ));
+        }
+        Arc::new(servers)
     } else {
-        Arc::from([])
+        Arc::default()
     };
+    let mut local = local
+        .map(|listener| -> io::Result<_> {
+            #[cfg(feature = "desktop")]
+            let routes = panel.map_or_else(snapshot, |p| p.routes);
+            #[cfg(not(feature = "desktop"))]
+            let routes = snapshot();
+            let policy = crate::routing::Scope::sample(panel.is_some())?;
+            Ok((
+                listener,
+                Network {
+                    policy,
+                    routes,
+                    ipv6_enabled: servers.ipv6_enabled,
+                },
+            ))
+        })
+        .transpose()?;
     let _locks = launch::prepare(true, true)?;
     let _handler = panel.is_none().then(console::handler).transpose()?;
     #[cfg(feature = "desktop")]
-    if let Some(p) = panel {
-        p.access.lock().unwrap_or_else(|e| e.into_inner()).start(p, servers.clone());
+    if let (Some(p), Some((_, network))) = (panel, &local) {
+        p.access.lock().unwrap_or_else(|e| e.into_inner()).start(
+            p,
+            servers.clone(),
+            &network.policy,
+        );
     }
     let mut profile = if let Some(desktop) = panel {
         #[cfg(feature = "desktop")]
@@ -913,12 +1257,38 @@ fn run(
         other => other?,
     };
     spec.automatic = automatic.is_some();
+    if spec.automatic {
+        awake(panel)?;
+        if let Some((_, network)) = &mut local {
+            let changed = network.refresh(panel.is_some(), &servers)?;
+            #[cfg(feature = "desktop")]
+            if changed && let Some(p) = panel {
+                p.access
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate(None, network.ipv6_enabled, network.routes);
+            }
+            #[cfg(not(feature = "desktop"))]
+            let _ = changed;
+        }
+        let server = servers
+            .ready(cancelled)
+            .map_err(|e| io::Error::new(e.kind(), DesktopIssue::PhysicalDns))?;
+        #[cfg(feature = "desktop")]
+        if panel.is_some() {
+            crate::doctor::trace::prepared_dns(server.is_v6(), spec.tunnel6.is_some());
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = server;
+    }
     #[cfg(feature = "desktop")]
-    if let Some(p) = panel {
-        p.access.lock().unwrap_or_else(|e| e.into_inner()).prepared(&cancelled);
+    if let (Some(p), Some((_, network))) = (panel, &mut local) {
+        let mut access = p.access.lock().unwrap_or_else(|e| e.into_inner());
+        access.prepared(&cancelled);
         if cancelled() { return Ok(()); }
-        if p.routes != crate::automatic::route_state() || p.resumes.load(Ordering::Acquire) != p.resume_at_start {
-            return Err(io::Error::other(bridge::NetworkChanged));
+        awake(panel)?;
+        if network.refresh(true, &servers)? {
+            access.invalidate(None, network.ipv6_enabled, network.routes);
         }
         require_wiresock_closed()?;
     }
@@ -990,11 +1360,17 @@ fn run(
                 }
             }
             let halt = Halt(&stop);
-            let probes = if let Some(local) = local {
+            let probes = if let Some((local, network)) = local {
                 selective_session(
                     worker,
                     &counters,
-                    Resolvers { local, upstream: dns, servers, v6: spec.tunnel6.is_some() },
+                    Resolvers {
+                        local,
+                        upstream: dns,
+                        servers,
+                        network,
+                        v6: spec.tunnel6.is_some(),
+                    },
                     trial.deadline - 2000,
                     &pump,
                     automatic,
@@ -1006,7 +1382,11 @@ fn run(
             drop(halt);
             let pump_result = pump.join()
                 .unwrap_or_else(|_| Err(io::Error::other("tunnel pump failed")));
-            if probes.as_ref().is_err_and(|e| e.get_ref().is_some_and(|c| c.is::<DesktopIssue>())) {
+            if probes.as_ref().is_err_and(|e| {
+                e.get_ref().is_some_and(|c| {
+                    c.is::<DesktopIssue>() || c.is::<super::super::IncompleteCleanup>()
+                })
+            }) {
                 return probes;
             }
             if worker.emergency_requested() {
@@ -1030,13 +1410,20 @@ fn run(
         worker.data = Some(pipe);
         result
     });
-    if selective {
-        wait_policy_release().map_err(super::cleanup_error)?;
+    // Automatic mode holds the exact release handles from before ARM
+    // through confirmation. Only the non-automatic trial needs a name wait.
+    let incomplete = result.as_ref().is_err_and(|e| {
+        e.get_ref().is_some_and(|source| {
+            source.is::<super::super::IncompleteCleanup>()
+                || source.downcast_ref::<DesktopIssue>() == Some(&DesktopIssue::Cleanup)
+        })
+    });
+    if selective && !incomplete {
+        if !spec.automatic && wait_policy_release().is_err() {
+            return Err(super::cleanup_failed(result));
+        }
         #[cfg(feature = "desktop")]
-        if panel.is_some() && !result.as_ref().is_err_and(|e| {
-            e.get_ref().and_then(|source| source.downcast_ref::<super::super::DesktopIssue>())
-                == Some(&super::super::DesktopIssue::Cleanup)
-        }) {
+        if panel.is_some() {
             crate::tunnel::events::current(crate::tunnel::events::Event::Cleanup, 1);
         }
     }
