@@ -31,8 +31,20 @@ class Features:
         self.startup = options.get("check_tunnel") is True
         self.verified = None
         self.expires = 0
+        self.retry_proof = False
         self.monitor = None
         self.network_generation = time.monotonic_ns()
+
+    def link_health(self, retrying):
+        """Drop a stale proof and repeat an opted-in startup check once."""
+        if retrying:
+            self.verified = None
+            self.retry_proof = self.startup
+            if self.job and self.job[1] is True:
+                self.cancel_check()
+        elif self.retry_proof and not self.job:
+            self.retry_proof = False
+            self.request("www.cloudflare.com", True)
 
     def poll_network(self):
         if self.monitor is None:
@@ -54,6 +66,7 @@ class Features:
         self.discovery.restore(saved)
         self.begin(rules, scopes)
         self.configure(rules, scopes, self.discovery.enabled)
+        self.retry_proof = False
         if self.startup:
             self.request("www.cloudflare.com", True)
         self.send("info", message="Network changed or resumed. Rechecking routes.")

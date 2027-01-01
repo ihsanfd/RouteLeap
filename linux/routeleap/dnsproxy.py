@@ -46,6 +46,10 @@ _STUB_BUDGET = 3.0
 _MAX_CHANGES = 512
 
 
+class StubPending(RuntimeError):
+    """The configured systemd stub is still waiting for its listeners."""
+
+
 def _stubs(uid):
     """Don't install a redirect without a trusted, separate upstream on both transports."""
     trusted = {0}
@@ -70,6 +74,13 @@ def _stubs(uid):
                     found.add(address)
         addresses.intersection_update(found)
     if not addresses:
+        # An explicitly configured local resolver may be starting late at
+        # sign-in. An unsupported configuration or wrong owner is not transient.
+        with Path("/etc/resolv.conf").open("rb") as conf:
+            raw = conf.read(65537)
+        if len(raw) <= 65536 and any(line.split()[:2] == [b"nameserver", stub.encode()]
+                                       for line in raw.splitlines() for stub in _STUBS):
+            raise StubPending("Waiting for the local DNS service to start.")
         raise RuntimeError("DNS filtering needs a local systemd-resolved IPv4 stub on UDP and TCP.")
     return sorted(addresses)
 

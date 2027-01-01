@@ -9,6 +9,7 @@ import sys
 import time
 
 from .features import Features
+from .dnsproxy import StubPending
 from .engine import Decisions, DirectUnavailable, lease_time, peer_candidates, validate
 from .monitor import Monitor
 from .reconnect import Health, Backoff
@@ -133,10 +134,8 @@ def main():
             send("info", message="Trying another IPv4 address for the same WireGuard peer.")
         now = lease_time()
         retry = health.update(net, counters, now)
+        features.link_health(bool(retry))
         details = features.status()
-        if retry:
-            details["verified"] = None
-            features.verified = None
         items = evidence.items(engine)
         if evidence.resets and not retry:
             for name in sorted(evidence.resets)[:4]:
@@ -306,7 +305,17 @@ def main():
                 evidence = Evidence(net)
                 health = Health()
                 features.begin(rules, options.get("scopes", []))
-                features.start(options)
+                try:
+                    features.start(options)
+                except StubPending:
+                    # Do not snapshot half-applied rules. Keep the original
+                    # request and retry only after all owned resources closed.
+                    release()
+                    resume_reason = "network"
+                    startup_retry.failed(lease_time())
+                    send("info", message="Waiting for the local DNS service to start.")
+                    waiting()
+                    continue
                 next_status = 0
             now = time.monotonic()
             if features.poll_network():
