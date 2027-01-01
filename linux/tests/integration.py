@@ -1099,6 +1099,42 @@ def dual_stack(profile, domains, apps):
     check6(FIRST6, False)
     check6(SECOND6, False)
     before = state()
+    # With an IPv4-only peer, add and remove a v6 default on our veth.
+    # No traffic can leave this private namespace pair. The /128 fixtures
+    # remain reachable so loss of unrelated direct traffic is observable.
+    worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        reader = Events(worker.stdout)
+        send(worker.stdin, {"op": "connect", "apps": False, "profile": profile,
+                            "rules": rules(FIRST, SECOND)})
+        ready = expect_ready(reader, FIRST)
+        require(not ready["ipv6_profile"], "expected IPv4-only peer")
+        generation = ready["network_generation"]
+        for verb in ("add", "del"):
+            ip("-6", "route", verb, "default", "via", SERVER_ADDR6, "dev", CLIENT_IF)
+            deadline = time.monotonic() + 20
+            while True:
+                event = reader.read(deadline)
+                require(event["event"] != "error", "error during IPv6 default transition")
+                if event["event"] != "status":
+                    continue
+                require(event["state"] == "ready", "v6 transition interrupted v4")
+                udp_echo(CONTROL, PORT, CLIENT_ADDR, SERVER_IF)
+                if (event["network_generation"] != generation and event["ipv6"] == (verb == "add")
+                        and any(i["target"] == FIRST and i["result"] == "tunnel" for i in event["items"])):
+                    generation = event["network_generation"]
+                    break
+            paths("IPv4 tunnel during IPv6 default " + verb, FIRST)
+            check6(FIRST6, False)
+            check6(SECOND6, False)
+        worker.stdin.close()
+        require(worker.wait(timeout=12) == 0, "v4 helper cleanup after v6 change")
+        require(state() == before, "IPv6 default transition left session state")
+    finally:
+        if worker.poll() is None:
+            worker.stdin.close()
+            worker.wait(timeout=12)
+    print("PASS: IPv6 default attached and removed with IPv4 WireGuard and direct TCP/UDP", flush=True)
     dual = profile.replace(f"{WG_CLIENT}/32", f"{WG_CLIENT}/32, {WG_CLIENT6}/128")
     dual = dual.replace("0.0.0.0/0", "0.0.0.0/0, ::/0")
     worker = subprocess.Popen([HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)

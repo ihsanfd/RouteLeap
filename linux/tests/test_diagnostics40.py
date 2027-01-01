@@ -93,7 +93,7 @@ class Panel(unittest.TestCase):
             self.assertFalse(doctor.consent)
             with patch.object(d.W.QMessageBox, "question", return_value=d.W.QMessageBox.Yes):
                 doctor.opt.click()
-            self.assertEqual(proc.call_count, 2)
+            self.assertEqual(proc.call_count, 4)  # two hosts on each family
             self.assertTrue(doctor.consent)
             doctor.opt.click()
             self.assertFalse(doctor.consent)
