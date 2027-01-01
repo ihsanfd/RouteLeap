@@ -1,16 +1,14 @@
-# RouteLeap for Linux · 0.4.3 Preview 1 candidate
+# RouteLeap for Linux · 0.4.3 Preview 1
 
 Choose the sites and applications that use WireGuard. Unselected traffic normally stays on your existing connection. Shared destinations can affect routing. Built for **Ubuntu Desktop 24.04 x86-64**. English and Türkçe.
 
-**This branch is a test candidate.** The links below still point to the published Linux 0.4.0 preview.
+[Download the Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.4.3-preview.1/routeleap_0.4.3-preview.1_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.3-preview.1) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
 
-[Download the previous Debian package](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.4.0-preview.1/routeleap_0.4.0-preview.1_amd64.deb) · [Release notes and checksums](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) · [Windows comparison and test coverage](docs/parity.md) · [Türkçe](#türkçe)
-
-![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.4.0-preview.1/RouteLeap-Linux-en.png)
+![RouteLeap desktop on Linux](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.4.3-preview.1/RouteLeap-Linux-en.png)
 
 ## Install or upgrade
 
-For the 0.4.3 test build, disconnect and quit any previous instance. From the directory containing the verified candidate package, run
+Disconnect and quit any previous instance. From the directory containing the verified package, run
 
 ```sh
 sudo apt install ./routeleap_0.4.3-preview.1_amd64.deb
@@ -24,7 +22,7 @@ Open the panel as your regular desktop user. You need a graphical Polkit agent. 
 3. Select **Connect** and approve the session helper. **Interface ready** describes local configuration. The handshake indicates peer contact. **Tunnel verified** requires a separate successful TLS/HTTP check to www.cloudflare.com. The check is optional.
 4. Open **Routes** to search sites, apps, exclusions and learned names. **Connection Doctor** can compare a public site directly and through WireGuard. Application observation shows up to 60 seconds of TCP and UDP counters. **Test service** checks the Discord public gateway response or the Roblox home page on the current IPv4 path. The selected service sees your exit IP. No account, token or cookie is required. These checks do not establish login, voice or gameplay.
 
-## Changes in the 0.4.3 candidate
+## Changes in 0.4.3
 
 - Connection Doctor separates IPv4 and IPv6 results. A network change invalidates the earlier comparison. Look for the two results beside each site.
 - A local DNS timeout or SERVFAIL can trigger one TCP retry to the same system resolver within a shared three-second budget. The resolver still selects the upstream server.
@@ -80,9 +78,9 @@ A change in the default network or a return from suspend triggers new route chec
 
 ## Türkçe
 
-**0.4.3 ön sürüm adayı**
+**0.4.3 ön sürümü**
 
-Bu dal test içindir. Sayfanın başındaki indirme bağlantısı yayımlanmış Linux 0.4.0 paketine gider.
+Ubuntu 24.04 x64 için [Linux paketini indir](https://github.com/ihsanfd/RouteLeap/releases/download/linux-v0.4.3-preview.1/routeleap_0.4.3-preview.1_amd64.deb). Önce bağlantıyı kesin ve uygulamadan çıkın. İndirme klasöründe `sudo apt install ./routeleap_0.4.3-preview.1_amd64.deb` komutunu çalıştırın.
 
 - Bağlantı Doktoru IPv4 ve IPv6 sonuçlarını ayrı gösterir. Ağ değiştiğinde önceki karşılaştırmayı kullanmaz.
 - Yerel DNS zaman aşımında veya SERVFAIL yanıtında aynı çözücüye en fazla bir kez TCP ile yeniden sorulur. İki deneme için toplam süre üç saniyedir.
