@@ -1,0 +1,232 @@
+name: RouteLeap Linux 0.4.3 preview and shared downloads
+on:
+  push:
+    branches: [linux/preview-0.1.0]
+    paths: ['linux/**', '.github/workflows/linux-preview.yml']
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+jobs:
+  verify:
+    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '6a29a0112990212644cf619ea0fa522ac5f37327'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Get the exact public source revision
+        run: |
+          set -eu
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Ubuntu desktop and network prerequisites
+        run: |
+          set -euo pipefail
+          # Only Ubuntu archive packages are needed on this disposable runner.
+          # Limit time spent on unrelated sources and unresponsive mirrors.
+          sources="$RUNNER_TEMP/rl-sources"
+          mkdir -p "$sources"
+          for suite in noble noble-updates noble-security; do
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu $suite main universe" >> "$sources/ubuntu.list"
+          done
+          options=(-o Dir::Etc::sourcelist=- -o Dir::Etc::sourceparts="$sources" -o Acquire::Retries=2 -o APT::Get::List-Cleanup=0 -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Languages=none -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false)
+          packages=(python3-pyqt5 desktop-file-utils wireguard-tools nftables pkexec python3-cryptography python3-dnspython libsecret-tools dbus-x11 gnome-keyring xvfb xauth xdotool openbox fonts-dejavu-core clang-18 libbpf-dev linux-libc-dev gcc libc6-dev qtwayland5 weston python3-gi gir1.2-glib-2.0)
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" install -y --no-install-recommends "${packages[@]}"
+          if apt-cache "${options[@]}" show trayer >/dev/null 2>&1; then
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get "${options[@]}" install -y --no-install-recommends trayer
+          fi
+          rustc --version
+      - name: Test source and installed Debian package
+        run: bash linux/tests/check.sh
+      - name: Issue build provenance for the tested Debian package
+        id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: linux/dist/routeleap_0.4.3-preview.1_amd64.deb
+          create-storage-record: false
+      - name: Verify Linux provenance without local GitHub credentials
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cd linux
+          cp "$BUNDLE" dist/routeleap.deb.sigstore.json
+          bash tests/upgrade_integration.sh --verify dist/*.deb dist/routeleap.deb.sigstore.json
+      - name: Verify rollback and upgrade from the public 0.4.0 preview
+        run: sudo /usr/bin/python3 -IB linux/tests/previous_upgrade.py --ubuntu-vm
+      - name: Check the tested package in a clean Debian 13 user space
+        run: bash linux/tests/debian_smoke.sh
+      - name: Assemble the exact tested package and Linux sources
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz --prefix=RouteLeap-linux-0.4.3-preview.1/ -o linux/dist/RouteLeap-linux-0.4.3-preview.1.tar.gz "$GITHUB_SHA" linux src/client_hello.rs src/public-suffixes.txt LICENSE
+          cp linux/RELEASE.md linux/dist/RELEASE.md
+          cd linux/dist
+          sha256sum -c SHA256SUMS
+          sha256sum RouteLeap-linux-0.4.3-preview.1.tar.gz RouteLeap-Linux-{en,tr}.png routeleap.deb.sigstore.json >> SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-preview-tested
+          path: linux/dist/
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '6a29a0112990212644cf619ea0fa522ac5f37327'
+    needs: verify
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-preview-tested
+          path: ready
+      - name: Publish only the tested Linux pre-release
+        working-directory: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          tag=linux-v0.4.3-preview.1
+          files=(routeleap_0.4.3-preview.1_amd64.deb RouteLeap-linux-0.4.3-preview.1.tar.gz RouteLeap-Linux-{en,tr}.png routeleap.deb.sigstore.json)
+          sha256sum "${files[@]}" | cmp SHA256SUMS -
+          test "$(gh api "repos/$repo/git/ref/heads/linux/preview-0.1.0" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api "repos/$repo/git/matching-refs/tags/$tag" --jq 'length' | grep -qx 0
+          gh api "repos/$repo/releases?per_page=100" --jq '[.[]|select(.tag_name=="linux-v0.4.3-preview.1")]|length' | grep -qx 0
+          test "$(gh api "repos/$repo/releases/latest" --jq .id)" = 506040403
+          test "$(gh api "repos/$repo/git/ref/tags/v0.4.3" --jq .object.sha)" = db3148e4519f7f4677d6d027e58255c6ca63d999
+          gh release create "$tag" --repo "$repo" --target "$GITHUB_SHA" --prerelease --latest=false --title "RouteLeap for Linux 0.4.3 Preview 1 · Ubuntu 24.04 x64" --notes-file RELEASE.md "${files[@]}" SHA256SUMS
+          gh api "repos/$repo/releases/tags/$tag" --jq '[.prerelease, .draft, (.assets|length)]|@tsv' | grep -Fx $'true\tfalse\t6'
+          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release download "$tag" --repo "$repo" --dir "$RUNNER_TEMP/verify-release"
+          cmp SHA256SUMS "$RUNNER_TEMP/verify-release/SHA256SUMS"
+          cd "$RUNNER_TEMP/verify-release"
+          sha256sum --check SHA256SUMS
+
+  public-download:
+    needs: publish
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Test the Linux updater against the public package and its attached bundle
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cd linux
+          /usr/bin/python3 -IB - <<'PY'
+          from pathlib import Path
+          import sys, tempfile, time, hashlib, subprocess
+          sys.path.insert(0, str(Path('.').resolve()))
+          from routeleap import upgrade as u
+          assert u.CURRENT == "linux-v0.4.3-preview.1"
+          gh = u.find_gh()
+          if not gh:
+              raise RuntimeError('GitHub CLI not found')
+          for attempt in range(3):
+              with tempfile.TemporaryDirectory() as folder:
+                  try:
+                      result = u.prepare(gh, Path(folder), u.CURRENT)
+                  except (OSError, subprocess.SubprocessError):
+                      if attempt == 2:
+                          raise
+                      time.sleep(8)
+                      continue
+                  print('PASS: public updater download, GitHub provenance and Debian identity')
+                  print('Public package SHA256', hashlib.sha256(result.read_bytes()).hexdigest())
+                  break
+          PY
+
+  share:
+    needs: public-download
+    if: github.repository == 'ihsanfd/RouteLeap' && github.ref == 'refs/heads/linux/preview-0.1.0' && github.event.before == '6a29a0112990212644cf619ea0fa522ac5f37327'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-preview-tested
+          path: ready
+      - name: Add the verified Linux build to the existing Windows release without replacing any file
+        working-directory: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, hashlib, subprocess as sp, os
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = "v0.4.3"
+          rid = 506040403
+          root = "repos/" + repo + "/"
+          windows = {"RouteLeap-0.4.3-Setup.exe":[981331752,7910912,"sha256:62b18338e51a66fdcb18b5a02887f2a85a2ccd48c6c786187e6c1a58b859984c"],"RouteLeap-0.4.3-source.zip":[981331755,3295975,"sha256:4c56e9317b47c3ee89c922cfea6cfc8679cf816c8f794d65b65f6b5a10b3c718"],"SHA256SUMS":[981331748,185,"sha256:e0a79ba5f676afe6492be8458b1ee357e28db6e63ae2b8567e2f228ac2b81f1f"],"SHA256SUMS.sig":[981331749,64,"sha256:d448ae324e673fc29c4c05ce8d8949f71d3939508bd7ff9e56e3a7b4407e8afc"]}
+          files = [Path(n) for n in ("routeleap_0.4.3-preview.1_amd64.deb", "RouteLeap-linux-0.4.3-preview.1.tar.gz", "routeleap.deb.sigstore.json")]
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          def gh(*args):
+              return sp.check_output(["gh", *args])
+          def api(path):
+              return json.loads(gh("api", root + path))
+          def check(cond, message):
+              if not cond:
+                  raise RuntimeError(message)
+          sums = Path("Linux-SHA256SUMS")
+          sums.write_text("".join(f"{digest(f.read_bytes())}  {f.name}\n" for f in files))
+          files.append(sums)
+          def validate():
+              rel = api("releases/latest")
+              check(rel["id"] == rid and rel["tag_name"] == tag and not any(rel.get(k) for k in ("draft","prerelease","immutable")), "Windows release changed")
+              check(rel["name"] == "RouteLeap 0.4.3", "Title changed")
+              check(api("git/ref/tags/" + tag)["object"]["sha"] == "db3148e4519f7f4677d6d027e58255c6ca63d999", "Windows tag moved")
+              check(api("git/ref/tags/linux-v0.4.3-preview.1")["object"]["sha"] == os.environ["GITHUB_SHA"], "Linux tag moved")
+              check(api("git/ref/heads/linux/preview-0.1.0")["object"]["sha"] == os.environ["GITHUB_SHA"], "Superseded run")
+              assets = {a["name"]:a for a in rel["assets"]}
+              check(set(assets) <= set(windows) | {f.name for f in files} and len(assets) == len(rel["assets"]), "Unexpected assets")
+              for name, base in windows.items():
+                  a = assets[name]
+                  check([a["id"], a["size"], a["digest"]] == base and a["state"] == "uploaded", "Windows file changed")
+              for f in files:
+                  if f.name in assets:
+                      a = assets[f.name]
+                      check(a["digest"] == "sha256:" + digest(f.read_bytes()) and a["state"] == "uploaded", "Asset collision")
+              check(digest(rel["body"].encode()) in ["1f1df5b02c9a65618c4b786ed87bfbc0449cfce15cf5d38cce35f3fc5c6ca0ae","d3cd6a98a1280185890545c594b7a3bece21cb69e6d019d54bb44a274f622178"], "Release notes changed")
+              return rel, assets
+          rel, assets = validate()
+          before = rel["body"]
+          after = before
+          if digest(before.encode()) == "1f1df5b02c9a65618c4b786ed87bfbc0449cfce15cf5d38cce35f3fc5c6ca0ae":
+              after = before.replace("[Linux ön sürümü](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) ayrı dağıtılır.","**Linux · Ubuntu 24.04 x64** — [0.4.3 Preview 1 paketini indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/routeleap_0.4.3-preview.1_amd64.deb) · [Kurulum ve kurtarma](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.3-preview.1/linux/README.md#türkçe) · [Linux güncelleme kanalı](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.3-preview.1). Linux paketi için `Linux-SHA256SUMS` dosyasını kullanın.").replace("The [Linux preview](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.0-preview.1) is distributed separately.","**Linux · Ubuntu 24.04 x64** — [Download 0.4.3 Preview 1](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/routeleap_0.4.3-preview.1_amd64.deb) · [Setup and recovery](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.3-preview.1/linux/README.md) · [Linux update channel](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.3-preview.1). Use `Linux-SHA256SUMS` for the Linux assets.")
+          check(digest(after.encode()) == "d3cd6a98a1280185890545c594b7a3bece21cb69e6d019d54bb44a274f622178", "Unexpected change in release notes")
+          missing = [str(f) for f in files if f.name not in assets]
+          if missing:
+              gh("release","upload",tag,"-R",repo,*missing)
+          rel, assets = validate()
+          check(all(f.name in assets for f in files), "Missing Linux files")
+          for f in files:
+              data = sp.check_output(["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL","--retry","4","--retry-all-errors","--max-time","45",f"https://github.com/{repo}/releases/download/{tag}/{f.name}"])
+              check(data == f.read_bytes(), "Public bytes differ")
+              print("PASS: shared download", f.name, digest(data))
+          rel, _ = validate()
+          check(rel["body"] == before, "Concurrent edit")
+          if before != after:
+              Path("patch.json").write_text(json.dumps({"body":after}))
+              gh("api","--method","PATCH",root + "releases/" + str(rid),"--input","patch.json")
+          rel, assets = validate()
+          check(rel["body"] == after and len(assets) == 8, "Post-check failed")
+          print("PASS: verified both platforms and original Windows files", rel["html_url"])
+          PY
