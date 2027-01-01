@@ -98,6 +98,10 @@ class Discovery:
         if (not isinstance(cached, list) or len(cached) > CAPACITY
                 or any(not public_name(h) for h in cached)):
             raise ValueError("Invalid saved sites.")
+        # Called for a fresh session or a new network, even if the list of
+        # saved names did not change. No old proof crosses that boundary.
+        for host in list(self.pending):
+            self._cancel(host)
         self.active_until.clear()
         self.next_probe.clear()
         self.deferred.clear()
@@ -134,14 +138,27 @@ class Discovery:
         if type(enabled) is not bool:
             raise ValueError("Invalid learning setting.")
         self.names = {r["target"]: r["mode"] for r in rules}
+        keep_work = not reset and enabled == self.enabled
         self.enabled = enabled
-        for host in list(self.pending):
-            self._cancel(host)
+
+        # Only an exact in-flight RRset can survive an unrelated rule edit.
+        # Preserve the original deadline. Policy and shared-address conflicts
+        # are re-evaluated against the entire new batch before publication.
+        def current(host, mode):
+            return (keep_work and self._eligible(host)
+                    and self.covered(host) == (mode == "tunnel")
+                    and (mode == "tunnel" or enabled or host in self.known))
+
+        for host, job in list(self.pending.items()):
+            if not job.expected or not current(host, job.mode):
+                self._cancel(host)
         # Pausing stops discovery of *new* names. Existing decisions still
         # expire, and must pass shared-IP policy again after every edit.
         self.known = {h: None for h in self.known if not reset and self._eligible(h)}
-        self.deferred.clear()
-        self.next_probe.clear()
+        self.deferred = {h: row for h, row in self.deferred.items()
+                         if row[1] and current(h, row[0])}
+        self.next_probe = {h: t for h, t in self.next_probe.items()
+                           if keep_work and self._eligible(h) and (h in self.known or self.covered(h))}
         self.active_until = {h: t for h, t in self.active_until.items()
                              if h in self.known or (self._eligible(h) and self.covered(h))}
         self.records = {h: r for h, r in self.records.items() if self._eligible(h)
@@ -283,13 +300,17 @@ class Discovery:
         """Expose only current, installed results to DNS workers, never queued hints."""
         known = set(self.known)
         live = {}
-        if not self.decisions.pending and not self.dirty:
+        if not self.dirty:
             for host, row in self.records.items():
                 if host not in known:
                     continue
                 addresses = frozenset(row.values)
-                if (addresses == self.decisions.dynamic.get(host)
-                        or "direct" in row.values.values()):
+                # Already installed, unchanged leases do not have to wait
+                # behind an unrelated manual lookup. A direct veto can
+                # withdraw an IP before the next batch is ready to publish.
+                if ((addresses == self.decisions.dynamic.get(host)
+                     and addresses <= self.decisions.net.routes)
+                        or (not self.decisions.pending and "direct" in row.values.values())):
                     live[host] = addresses, row.expires
         return known, live
 

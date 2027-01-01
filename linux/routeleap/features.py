@@ -32,6 +32,7 @@ class Features:
         self.verified = None
         self.expires = 0
         self.monitor = None
+        self.network_generation = time.monotonic_ns()
 
     def poll_network(self):
         if self.monitor is None:
@@ -39,6 +40,7 @@ class Features:
             self.monitor = Monitor()
         if not self.monitor.poll():
             return False
+        self.network_generation = time.monotonic_ns()
         self.verified = None
         self.cancel_check()
         # Do not carry decisions or pending DNS answers across networks.
@@ -91,7 +93,7 @@ class Features:
             self.net.guard_dns(None)
             self.dns = None
         if self.dns:
-            self.dns.invalidate()
+            self.dns.reconfigure(rules, scopes, learning, reset)
         self.cancel_check()
         self.engine.extra = []
         self.discovery.configure(rules, scopes, learning, reset)
@@ -183,7 +185,8 @@ class Features:
         return changed
 
     def status(self):
-        return dict(dns=self.dns.status() if self.dns else {}, held=self.discovery.held,
+        return dict(network_generation=self.network_generation,
+                    dns=self.dns.status() if self.dns else {}, held=self.discovery.held,
                     app_evidence=(autolearn.evidence(self.engine)
                                   if self.net.app_started and self.discovery.enabled else []),
                     ipv6_profile=bool(getattr(self.net.profile, "address6", None)),

@@ -42,6 +42,8 @@ _FRAME_LIMIT = 8
 _FRAME_TIMEOUT = 3
 _MAX_OBS = 256
 _SAVED_WAIT = 2.5
+_STUB_BUDGET = 3.0
+_MAX_CHANGES = 512
 
 
 def _stubs(uid):
@@ -199,31 +201,70 @@ def _read(sock, n, deadline):
     return bytes(buf)
 
 
-def _frame(sock):
-    deadline = time.monotonic() + 3
+def _frame(sock, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + _STUB_BUDGET
     return _read(sock, int.from_bytes(_read(sock, 2, deadline), "big"), deadline)
 
 
-def _send(sock, payload):
-    sock.settimeout(1)
-    sock.sendall(len(payload).to_bytes(2, "big") + payload)
+def _timeout(sock, deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError()
+    sock.settimeout(left)
 
 
-def _upstream(stub, data, tcp):
+def _upstream(stub, data, tcp, *, deadline=None):
+    # systemd-resolved owns DNS server order, split DNS, IPv6 link-local
+    # scopes and DNSSEC. The two loopback stubs are NOT interchangeable.
+    if deadline is None:
+        deadline = time.monotonic() + _STUB_BUDGET * 2 / 3
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
-        sock.settimeout(3)
+        _timeout(sock, deadline)
         sock.connect((stub, 53))
+        _timeout(sock, deadline)
         if tcp:
-            _send(sock, data)
-            return _frame(sock)
+            sock.sendall(len(data).to_bytes(2, "big") + data)
+            return _frame(sock, deadline)
         sock.send(data)
+        _timeout(sock, deadline)
         return sock.recv(65535)
+
+
+def _local_query(stub, data, tcp, request, current):
+    """Retry a transient stub failure once, within the original total budget."""
+    end = time.monotonic() + _STUB_BUDGET
+    for attempt in range(2):
+        if not current() or time.monotonic() >= end:
+            raise TimeoutError()
+        try:
+            raw = (_upstream(stub, data, tcp) if not attempt else
+                   _upstream(stub, data, True, deadline=end))
+        except (TimeoutError, ConnectionError, EOFError):
+            if attempt:
+                raise
+            continue
+        reply = dns.message.from_wire(raw)
+        if not request.is_response(reply) or not current() or time.monotonic() >= end:
+            raise ValueError("Stale DNS response")
+        # Forward truncated UDP unchanged so the caller can use TCP with its
+        # own EDNS size limit. Never turn a refusal or negative into a retry.
+        if attempt or reply.flags & dns.flags.TC or reply.rcode() != dns.rcode.SERVFAIL:
+            if attempt and not tcp and len(raw) > max(512, min(4096, request.payload)):
+                # A stream retry may exceed the original datagram budget.
+                # Return a small TC reply, never a partial RRset or observation.
+                truncated = dns.message.make_response(request)
+                truncated.flags |= dns.flags.RA | dns.flags.TC
+                return truncated.to_wire(), truncated
+            return raw, reply
+    raise TimeoutError()
 
 
 class _Stream:
     """A bounded length-prefixed DNS stream owned by the selector thread."""
     def __init__(self, epoch, now):
         self.epoch = epoch
+        self.label = []
         self.left = _FRAME_LIMIT
         self.deadline = now + _FRAME_TIMEOUT
         self.frame = bytearray()
@@ -259,14 +300,17 @@ class DNSProxy:
         self.filters = Filters(ads, trackers, custom)
         self.table = f"ip rldns_{uid}_{secrets.token_hex(6)}"
         self._stop = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._pending = OrderedDict()
         self._applied = threading.Condition(self._lock)
         self._waiting = threading.BoundedSemaphore(_WORKERS // 4)
         self._saved = set()
         self._live = {}
         self.dual_stack = False
-        self._epoch = 0
+        self._epoch = self._floor = 0
+        self._changed = {}
+        self._rules = {}
+        self._learning = None
         self._blocked = self._seen = 0
         self._slots = threading.BoundedSemaphore(_WORKERS)
         self._tcp_slots = threading.BoundedSemaphore(_TCP_WORKERS)
@@ -288,8 +332,45 @@ class DNSProxy:
         with self._lock:
             self._invalidate_locked()
 
+    def reconfigure(self, rules, scopes, learning, reset=False):
+        """Cancel a name and its descendants only when their rule changed."""
+        new = {r["target"]: (r["mode"], r["target"] in scopes) for r in rules}
+        with self._lock:
+            changed = {h for h in self._rules.keys() | new.keys()
+                       if self._rules.get(h) != new.get(h)}
+            broad = reset or learning != self._learning
+            self._learning, self._rules = learning, new
+            if broad or len(self._changed.keys() | changed) > _MAX_CHANGES:
+                self._invalidate_locked()
+            elif changed:
+                prior = self._epoch
+                self._changed.update(dict.fromkeys(changed, prior + 1))
+                self._epoch += 1
+                for host in list(self._pending):
+                    if not self._current(host, prior):
+                        del self._pending[host]
+                for host in list(self._saved):
+                    if not self._current(host, prior):
+                        self._saved.discard(host)
+                        self._live.pop(host, None)
+                self._applied.notify_all()
+
+    def _current(self, host, epoch):
+        with self._lock:
+            if self._stop.is_set() or epoch < self._floor:
+                return False
+            if epoch == self._epoch:
+                return True
+            while host:
+                if self._changed.get(host, 0) > epoch:
+                    return False
+                host = host.partition(".")[2]
+            return True
+
     def _invalidate_locked(self):
         self._epoch += 1
+        self._floor = self._epoch
+        self._changed.clear()
         self._pending.clear()
         self._saved.clear()
         self._live.clear()
@@ -307,7 +388,7 @@ class DNSProxy:
         # RRset. Keep at least three quarters of the DNS workers independent.
         # Never hold the helper thread or extend the upstream DNS lifetime.
         def ready():
-            if epoch != self._epoch or host not in self._saved or self._stop.is_set():
+            if not self._current(host, epoch) or host not in self._saved:
                 return True
             active, until = self._live.get(host, ((), 0))
             ipv6 = ":" in addresses[0]
@@ -320,7 +401,7 @@ class DNSProxy:
                     self._applied.wait_for(ready, timeout=min(_SAVED_WAIT, ttl - 1))
                 finally:
                     self._waiting.release()
-            return epoch == self._epoch and not self._stop.is_set()
+            return self._current(host, epoch)
 
     def drain(self):
         now = time.monotonic()
@@ -338,16 +419,19 @@ class DNSProxy:
     def _active(self):
         return not self._stop.is_set() and time.monotonic() < self._expires
 
-    def _resolve(self, stub, data, tcp, expected_epoch=None):
+    def _resolve(self, stub, data, tcp, expected_epoch=None, label=None):
         request = dns.message.from_wire(data)
         if request.flags & dns.flags.QR or request.opcode() != dns.opcode.QUERY or len(request.question) != 1:
             return None
         question = request.question[0]
         name = question.name.to_text(omit_final_dot=True)
+        host = name.lower()
+        if label is not None:
+            label.append(host)
         with self._lock:
             policy = self.filters
-            epoch = self._epoch
-            if self._stop.is_set() or expected_epoch is not None and expected_epoch != epoch:
+            epoch = self._epoch if expected_epoch is None else expected_epoch
+            if not self._current(host, epoch):
                 return None
             self._seen += 1
             blocked = question.rdclass == dns.rdataclass.IN and policy.blocked(name)
@@ -359,11 +443,12 @@ class DNSProxy:
             is_a = question.rdclass == dns.rdataclass.IN and question.rdtype == dns.rdatatype.A
             selected = resolver.lookup(name.lower()) if is_a else None
             if not selected:
-                raw = _upstream(stub, data, tcp)
-                reply = dns.message.from_wire(raw)
-                if not request.is_response(reply):
-                    return _answer(request, dns.rcode.SERVFAIL)
+                raw, reply = _local_query(stub, data, tcp, request, lambda: self._current(host, epoch))
+                upstream = raw
                 raw, selected = _local_answer(request, reply, raw, tcp)
+                if raw is not upstream:
+                    # Only addresses actually returned to the client may seed routes.
+                    reply = dns.message.from_wire(raw)
             if selected:
                 addresses, ttl = selected
                 # A synthesized A RRset is never DNSSEC-authenticated. Keep the
@@ -379,14 +464,14 @@ class DNSProxy:
             else:
                 observation = resolver.observation(question, reply)
             with self._lock:
-                if epoch != self._epoch:
+                if not self._current(host, epoch):
                     return _answer(request, dns.rcode.SERVFAIL)
                 if is_a:
                     resolver.note_ipv4(name.lower(), observation[2] if observation else 0)
             if observation:
                 host, addresses, ttl = observation
                 with self._lock:
-                    if epoch == self._epoch and self.filters is policy and not self._stop.is_set():
+                    if self._current(host, epoch) and self.filters is policy:
                         now = time.monotonic()
                         until = now + ttl
                         if self.dual_stack and host in self._pending:
@@ -410,8 +495,9 @@ class DNSProxy:
     def _udp(self, sock, peer, data, epoch):
         try:
             if peer[0].startswith("127.") and self._active():
-                raw = self._resolve(sock.getsockname()[0], data, False, epoch)
-                if raw is not None and epoch == self._epoch and self._active():
+                label = []
+                raw = self._resolve(sock.getsockname()[0], data, False, epoch, label)
+                if raw is not None and label and self._current(label[0], epoch) and self._active():
                     sock.sendto(raw, peer)
         except (OSError, EOFError, ValueError, dns.exception.DNSException):
             pass
@@ -454,11 +540,15 @@ class DNSProxy:
                 except BlockingIOError:
                     pass
 
+    def _stream_valid(self, client, now):
+        return (now < client.deadline and self._active() and
+                self._current(client.label[0] if client.label else "", client.epoch))
+
     def _stream(self, sock, client):
         if self._clients.get(sock) is not client:
             return
         now = time.monotonic()
-        if client.epoch != self._epoch or now >= client.deadline or not self._active():
+        if not self._stream_valid(client, now):
             self._drop(sock)
             return
         try:
@@ -473,9 +563,13 @@ class DNSProxy:
                         self._drop(sock)
                         return
                     client.reply = None
+                    client.label.clear()
+                    client.epoch = self._epoch
                     client.deadline = now + _FRAME_TIMEOUT
                     self._selector.modify(sock, selectors.EVENT_READ, client)
                 return
+            if not client.frame and client.size == 2:
+                client.epoch = self._epoch
             data = client.receive(sock)
             if data is None:
                 return
@@ -486,7 +580,7 @@ class DNSProxy:
             try:
                 self._selector.unregister(sock)
                 client.deadline = now + 15
-                client.task = self._pool.submit(self._resolve, stub, data, True, client.epoch)
+                client.task = self._pool.submit(self._resolve, stub, data, True, client.epoch, client.label)
             except Exception:
                 self._tcp_slots.release()
                 raise
@@ -498,7 +592,7 @@ class DNSProxy:
 
     def _sweep(self, now):
         for sock, client in list(self._clients.items()):
-            if client.epoch != self._epoch or now >= client.deadline:
+            if not self._stream_valid(client, now):
                 self._drop(sock)
                 continue
             if client.task is None or not client.task.done():

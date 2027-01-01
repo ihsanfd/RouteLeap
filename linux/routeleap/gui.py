@@ -678,7 +678,11 @@ class Panel(Reconnect, Controls, W.QWidget):
             self.save(profile=file, active=-1)
 
     def toggle(self, *, emergency=False):
-        if self.status['state'] == 'offline':
+        if self.login_wait is not None:
+            self.status = {'state': 'offline'}
+            self.cancel_request('emergency' if emergency else 'disconnect')
+            self.render()
+        elif self.status['state'] == 'offline':
             if not self.config['profile'] and self.config['active'] == -1:
                 profiles_ui.first_connection(self)
                 return
@@ -898,7 +902,10 @@ class Panel(Reconnect, Controls, W.QWidget):
         t, s = self.t, self.status
         state = s['state']
         self.state.setText(t('Tunnel verified', 'Tünel doğrulandı') if s.get('verified') is True else self.name(state))
-        if state == 'offline' and self.action_needed:
+        if self.login_wait is not None:
+            self.state.setText(t('Waiting for saved profile (up to 5 min)',
+                                 'Kayıtlı profil bekleniyor (en fazla 5 dk)'))
+        elif state == 'offline' and self.action_needed:
             self.state.setText(self.name('attention'))
         self.report_line.setText(self.recovery_summary())
         self.try_button.setText(t('Try now', 'Şimdi dene'))
@@ -939,6 +946,7 @@ class Panel(Reconnect, Controls, W.QWidget):
         self.enable_actions()
 
     def poll(self):
+        self.poll_login()
         try:
             events = self.session.poll()
             self.timer.setInterval(2 if getattr(self.session, 'outgoing', None) else 160)
@@ -973,6 +981,7 @@ class Panel(Reconnect, Controls, W.QWidget):
             elif event.get('event') in ('error', 'info'):
                 message = event.get('message', '')
                 if message == 'Network changed or resumed. Rechecking routes.':
+                    discord_login.invalidate(self)
                     self.app_learner.clear()
                     message = self.t(message, 'Ağ değişti veya sistem uyandı. Yollar yeniden denetleniyor.')
                 elif message == 'Trying another IPv4 address for the same WireGuard peer.':

@@ -12,6 +12,7 @@ import sys
 import time
 
 HOSTS = ("example.com", "www.iana.org")
+V6_HOSTS = tuple("v6/" + name for name in HOSTS)
 RESULTS = ("ok", "dns", "https", "unknown")
 STUB = "127.0.0.53"
 
@@ -77,12 +78,20 @@ def local():
 
 
 def control(name):
-    """A fixed public HEAD over the user's effective IPv4 path. No proxy or redirect."""
+    """Use a separate process per host and address family, only after opt-in."""
+    family = socket.AF_INET
+    if name in V6_HOSTS:
+        name = name[3:]
+        family = socket.AF_INET6
     if name not in HOSTS:
         raise ValueError("Unknown control")
     try:
-        rows = socket.getaddrinfo(name + ".", 443, socket.AF_INET, socket.SOCK_STREAM)
-        peers = [ipaddress.IPv4Address(r[4][0]) for r in rows]
+        rows = socket.getaddrinfo(name + ".", 443, family, socket.SOCK_STREAM)
+        peers = [ipaddress.ip_address(r[4][0]) for r in rows]
+        if any((a.version == 6) != (family == socket.AF_INET6)
+               or (a.version == 6 and (a.ipv4_mapped or a.scope_id
+                                       or a not in ipaddress.IPv6Network("2000::/3"))) for a in peers):
+            return "unknown"
         if not peers or any(not a.is_global or a.is_multicast or a.is_reserved
                             or str(a).startswith(("192.0.0.", "192.88.99.")) for a in peers):
             return "unknown"
@@ -90,7 +99,7 @@ def control(name):
         return "dns" if exc.errno in (socket.EAI_AGAIN, socket.EAI_NONAME, socket.EAI_FAIL) else "unknown"
     try:
         ctx = ssl.create_default_context()
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
+        with socket.socket(family, socket.SOCK_STREAM) as raw:
             raw.settimeout(2)
             raw.connect((str(peers[0]), 443))
             with ctx.wrap_socket(raw, server_hostname=name) as tls:
@@ -113,7 +122,7 @@ def control(name):
 
 
 def main(args):
-    if len(args) != 1 or args[0] not in ("local", *HOSTS) or not os.getuid() or os.getuid() != os.geteuid():
+    if len(args) != 1 or args[0] not in ("local", *HOSTS, *V6_HOSTS) or not os.getuid() or os.getuid() != os.geteuid():
         return 2
     signal.alarm(8)
     data = local() if args[0] == "local" else control(args[0])
@@ -128,14 +137,31 @@ if __name__ == "__main__":
 from PyQt5 import QtCore as C, QtWidgets as W
 
 
-def _healthy(kind, row):
-    return (row.get("stub") is True and row.get("udp") is True and row.get("tcp") is True
-            if kind == "dns" else all(row.get(k) == "ok" for k in HOSTS))
+def _baseline(kind, row):
+    if kind == "dns":
+        return row.get("stub") is True and row.get("udp") is True and row.get("tcp") is True
+    return frozenset(group for group in (HOSTS, V6_HOSTS)
+                     if all(row.get(key) == "ok" for key in group))
 
 
-def _lost(kind, row):
-    return (row.get("stub") is True and row.get("udp") is False and row.get("tcp") is False
-            if kind == "dns" else all(row.get(k) in ("dns", "https") for k in HOSTS))
+def _loss(kind, before, row):
+    """Pause only after losing every previously proven path at both controls."""
+    if not before:
+        return None
+    if kind == "dns":
+        return ("stub",) if (row.get("stub") is True and row.get("udp") is False
+                             and row.get("tcp") is False) else None
+    if any(row.get(k) == "ok" for k in HOSTS + V6_HOSTS):
+        return None
+    failures = []
+    for group in (HOSTS, V6_HOSTS):
+        if group not in before:
+            continue
+        first, second = (row.get(key) for key in group)
+        if first not in ("dns", "https") or first != second:
+            return None
+        failures.append((group[0], first))
+    return tuple(failures) or None
 
 
 class Doctor:
@@ -146,7 +172,8 @@ class Doctor:
         self.baseline = {}
         self.sampled = {}
         self.tasks = {}
-        self.failures = set()
+        self.failures = {}
+        self.network_generation = None
         self.phase = "before"
         self.state = "offline"
         self.consent = self.paused = self.closed = False
@@ -174,11 +201,11 @@ class Doctor:
         self.baseline.pop("network", None)
         self.sampled.pop("network", None)
         if active:
-            prompt = t("Compare system IPv4 DNS and HTTPS for example.com and www.iana.org before, "
+            prompt = t("Compare IPv4 and IPv6 DNS and HTTPS for example.com and www.iana.org before, "
                        "during and after connecting while this panel is running? Both sites see your exit IP. "
                        "A repeated failure of both previously reachable sites can pause routing.",
                        "Panel açıkken bağlantı öncesinde, sırasında ve sonrasında example.com ve www.iana.org "
-                       "için sistem IPv4 DNS ve HTTPS sonuçları karşılaştırılsın mı? İki site de çıkış IP’nizi "
+                       "için IPv4 ve IPv6 DNS ve HTTPS sonuçları karşılaştırılsın mı? İki site de çıkış IP’nizi "
                        "görür. Önceden erişilen iki hedef de art arda yanıt vermezse yönlendirme duraklatılabilir.")
             accepted = W.QMessageBox.question(self.panel, self.opt.text(), prompt,
                                               W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No)
@@ -189,7 +216,7 @@ class Doctor:
         self._labels()
 
     def _cancel(self, kind):
-        self.failures.discard(kind)
+        self.failures.pop(kind, None)
         pending = self.tasks.pop(kind, {})
         for process in list(pending.values()):
             process.kill()
@@ -200,7 +227,7 @@ class Doctor:
         if (self.closed or kind in self.tasks or self.panel.upgrading
                 or kind == "network" and not self.consent):
             return
-        keys = ("local",) if kind == "dns" else HOSTS
+        keys = ("local",) if kind == "dns" else HOSTS + V6_HOSTS
         pending = self.tasks[kind] = {key: C.QProcess(self.panel) for key in keys}
         row = {}
 
@@ -247,19 +274,25 @@ class Doctor:
             self.rows[self.phase] = row
         self._labels()
         if self.state == "offline":
-            self.baseline[kind] = _healthy(kind, row)
+            self.baseline[kind] = _baseline(kind, row)
             self.sampled[kind] = time.monotonic()
-        elif (self.state == "ready" and self.baseline.get(kind) and not self.paused
-              and (kind == "network" or self.panel.status.get("dns", {}).get("active") is True)
-              and _lost(kind, row)):
-            if kind in self.failures:
-                self.paused = True
-                self.panel.pause_recovery(kind)
-            else:
-                self.failures.add(kind)
-                C.QTimer.singleShot(2000, lambda: self._launch(kind) if kind in self.failures else None)
-        else:
-            self.failures.discard(kind)
+            return
+        loss = _loss(kind, self.baseline.get(kind), row)
+        if (self.state != "ready" or self.paused or not loss
+                or (kind == "dns" and self.panel.status.get("dns", {}).get("active") is not True)):
+            self.failures.pop(kind, None)
+            return
+        previous = self.failures.get(kind)
+        now = time.monotonic()
+        if previous and previous[0] == loss and now - previous[1] <= 15:
+            self.paused = True
+            self.panel.pause_recovery(kind)
+            return
+        # A cancelled timer cannot start a probe in another session, even if
+        # the new session has since failed the same check.
+        token = self.failures[kind] = (loss, now)
+        C.QTimer.singleShot(2000, lambda: self._launch(kind)
+                           if self.failures.get(kind) is token else None)
 
     def refresh(self):
         if self.state in ("ready", "offline", "retrying"):
@@ -269,6 +302,20 @@ class Doctor:
 
     def sync(self):
         state = self.panel.status["state"]
+        generation = self.panel.status.get("network_generation")
+        changed = (generation is not None and self.network_generation is not None
+                   and self.network_generation != generation)
+        if state == "offline":
+            self.network_generation = None
+        elif generation is not None:
+            self.network_generation = generation
+        if changed or (state == "retrying" and self.state == "ready"):
+            self._cancel("dns")
+            self._cancel("network")
+            self.baseline.clear()
+            self.sampled.clear()
+            self.rows.clear()
+            self.local = {}
         if self.state != state:
             previous, self.state = self.state, state
             if state in ("connecting", "ready") and previous == "offline":
@@ -295,6 +342,8 @@ class Doctor:
                     self._launch("dns")
                 if self.consent and (previous != "retrying" or self.phase not in self.rows):
                     self._launch("network")
+        elif changed and state == "ready":
+            self.refresh()
         self._labels()
 
     def _labels(self):
@@ -318,8 +367,12 @@ class Doctor:
             phases = tuple(zip(("before", "during", "after"),
                                (t("Before", "Önce"), t("During", "Açık"), t("After", "Sonra"))))
             for name in HOSTS:
-                lines.append(name + "   " + "   ·   ".join(
-                    label + " " + legend[self.rows.get(key, {}).get(name, "unknown")] for key, label in phases))
+                cells = []
+                for key, label in phases:
+                    row = self.rows.get(key, {})
+                    v4, v6 = (legend[row.get(k, "unknown")] for k in (name, "v6/" + name))
+                    cells.append(f"{label} {v4} / {v6}")
+                lines.append(name + " (IPv4 / IPv6)   " + "  ·  ".join(cells))
         return "\n".join(lines)
 
     def close(self):

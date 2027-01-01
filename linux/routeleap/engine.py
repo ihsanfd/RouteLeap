@@ -262,6 +262,7 @@ class Decisions:
         self.dynamic = {}
         self.dynamic_answers = {}
         self.base_routes = set()
+        self.exceptions = set()
         self.reset = False
         self.items = []
         self.learned = 0
@@ -277,11 +278,20 @@ class Decisions:
         self.abort()
         self.cancel = threading.Event()
         if not refresh:
-            # Keep the old generation in place until a new one has resolved.
-            # A reset only removes automatic routes and preserves explicit rules.
-            if reset:
-                self.net.apply(self.net.routes - getattr(self, "auto_only", set()),
-                               getattr(self, "exceptions", set()))
+            # A new direct choice vetoes any *known* matching destination
+            # immediately, even when an unrelated TLS job will take seconds.
+            # This stage may only withdraw. Grants require the full new batch.
+            direct = {r["target"] for r in rules if r["mode"] == "direct"}
+            veto = direct.intersection(self.net.routes) if self.rows or self.extra else set()
+            for rule, values in self.rows + self.extra:
+                name = rule["target"]
+                if name in direct or ("expires" in rule and
+                                      any(name.endswith("." + parent) for parent in direct)):
+                    veto.update(values)
+            if reset or veto:
+                self.exceptions = self.exceptions | veto
+                remove = veto | (getattr(self, "auto_only", set()) if reset else set())
+                self.net.apply(self.net.routes - remove, self.exceptions)
             self.items = [{"target": r["target"], "result": "pending"} for r in rules]
             self.learned = 0
         self.rules = rules
@@ -409,13 +419,23 @@ class Decisions:
 
     def withdraw_expired(self):
         """A slow manual generation must not extend a previous address lease."""
-        if not self.dynamic:
+        if not self.dynamic and not self.base_routes:
             return
-        live = {r["target"]: set(values) for r, values in self.extra
-                if r["expires"] > lease_time()}
-        retained = {h: addrs for h, addrs in self.dynamic.items() if live.get(h) == self.dynamic_answers.get(h, addrs)}
-        if retained != self.dynamic:
-            keep = self.base_routes.union(*retained.values())
+        # A fresh direct or failed observation is a veto, even when the
+        # RRset is byte-for-byte identical to a previous verified response.
+        now = lease_time()
+        live, veto = {}, set()
+        for rule, values in self.extra:
+            if rule["expires"] <= now:
+                continue
+            if rule["mode"] == "tunnel" or all(s == "verified" for s in values.values()):
+                live[rule["target"]] = set(values)
+            else:
+                veto.update(values)
+        retained = {h: addrs - veto for h, addrs in self.dynamic.items()
+                    if live.get(h) == self.dynamic_answers.get(h, addrs) and addrs - veto}
+        if retained != self.dynamic or veto.intersection(self.net.routes):
+            keep = self.base_routes.union(*retained.values()) - veto
             self.net.apply(self.net.routes & keep, self.exceptions)
             self.dynamic = retained
 

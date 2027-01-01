@@ -41,7 +41,9 @@ def _up(flags):
 
 def resolver_scope():
     """Capture only local resolver context in memory, with a bounded read."""
-    servers, suffixes = set(), set()
+    # Order matters during IPv6 or DHCP transitions even if all server
+    # addresses were already present in the old configuration.
+    servers, suffixes = {}, {}
     for path in ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"):
         try:
             with Path(path).open("rb") as data:
@@ -57,10 +59,10 @@ def resolver_scope():
             if len(fields) < 2:
                 continue
             if fields[0] == "nameserver":
-                servers.add(fields[1])
+                servers.setdefault(fields[1], None)
             if fields[0] in ("search", "domain"):
-                suffixes.update(v.rstrip(".") for v in fields[1:] if v != ".")
-    return tuple(sorted(servers)), tuple(sorted(suffixes))
+                suffixes.update(dict.fromkeys(v.rstrip(".") for v in fields[1:] if v != "."))
+    return tuple(servers), tuple(suffixes)
 
 
 def _snapshot():

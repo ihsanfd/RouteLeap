@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Desktop intent and session reports. The authorized helper handles network retries."""
 import hashlib
+import os
 import re
 import subprocess
 import time
@@ -38,7 +39,12 @@ class Reconnect:
         self.resume_requested = False
         self.action_needed = False
         self.discord_pending = None
+        self.discord_requested = False
+        self.discord_invalidated = None
+        self.discord_at_login = False
         self.login_handled = False
+        self.login_wait = None
+        self.login_deadline = None
         self.recovery_since = None
         self.notified = False
         self.shutting_down = False
@@ -87,6 +93,7 @@ class Reconnect:
     def cancel_request(self, reason):
         """Do not infer a user decision from worker exit or desktop shutdown."""
         self.discord_pending = None
+        self.login_wait = None
         self.login_handled = True
         self.resume_requested = self.action_needed = self.notified = False
         self.recovery_since = self.retry_at = None
@@ -114,6 +121,10 @@ class Reconnect:
     def confirm_profile(self, content, *, resume):
         identity = fingerprint(self.config['active'], self.config['profile'], content)
         requested = self.config['last_request']
+        if resume and (self.readonly or not preferences.login_connect()
+                       or discord_login._now() >= self.login_deadline):
+            raise ValueError(self.t('Automatic login no longer active. Connect manually.',
+                                    'Otomatik bağlantı artık etkin değil. Elle bağlanın.'))
         if resume and requested is not None and requested != identity:
             raise ValueError(self.t('Profile changed. Check your selection and connect manually.',
                                     'Profil değişmiş. Seçiminizi kontrol edip elle bağlanın.'))
@@ -122,12 +133,53 @@ class Reconnect:
             raise ValueError(self.t('Cannot save connection request. Check your settings.',
                                     'Bağlantı isteği kaydedilemedi. Ayarlarınızı kontrol edin.'))
 
+    def poll_login(self):
+        """Wait for an external profile mount without starting a privileged helper."""
+        if self.login_wait is None:
+            return
+        path, requested, due = self.login_wait
+        now = discord_login._now()
+        if (self.closed or self.quitting or self.shutting_down or self.upgrading
+                or self.cleanup_task or self.session.child is not None):
+            return
+        if (self.readonly or self.config['profile'] != path or self.config['active'] != -1
+                or self.config['last_request'] != requested or not self.connect_login.isChecked()):
+            self.login_wait = None
+            self.status = {'state': 'offline'}
+            self.render()
+            return
+        if now < due and now < self.login_deadline:
+            return
+        self.login_wait = None
+        self.status = {'state': 'offline'}
+        if not preferences.login_connect():
+            self.render()
+            return
+        if now >= self.login_deadline:
+            self.action_needed = True
+            self.notify_change(self.t('Saved profile still unavailable. Connect manually.',
+                                      'Kayıtlı profil hâlâ kullanılamıyor. Elle bağlanın.'))
+            self.render()
+            return
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            self.login_wait = path, requested, now + 2
+            self.status = {'state': 'connecting'}
+            return
+        except OSError:
+            pass  # Display the normal setup error below. Do not retry denied access.
+        self.begin_connection(resume=True)
+
     def begin_connection(self, *, resume=False):
         if (self.closed or self.upgrading or self.shutting_down or self.cleanup_task
                 or self.status['state'] != 'offline'):
             return
         self.discord_pending = None
         self.login_handled = True
+        if resume and self.login_deadline is None:
+            self.login_deadline = discord_login._now() + discord_login.WAIT
+            self.discord_at_login = self.config['discord_login']
         previous = self.config["last_request"]
         try:
             self.session.options = preferences.options(self.config)
@@ -138,6 +190,16 @@ class Reconnect:
                                  self.config['app_mode'], self.config['game'])
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             self.record('profile')
+            # Only the exact missing external profile qualifies. In particular,
+            # a missing policy engine or pkexec must never start a retry loop.
+            path = self.config['profile']
+            if (resume and previous and path and self.config['active'] == -1
+                    and isinstance(exc, FileNotFoundError) and exc.filename == path
+                    and self.session.child is None and discord_login._now() < self.login_deadline):
+                self.login_wait = path, previous, discord_login._now() + 2
+                self.status = {'state': 'connecting'}
+                self.render()
+                return
             self.action_needed = True
             self.log(str(exc) if isinstance(exc, ValueError) else
                      self.t('Check your profile and desktop dependencies.',
@@ -149,7 +211,7 @@ class Reconnect:
             self.session.managed = None
         self.action_needed = False
         self.resume_requested = True
-        if resume and previous and previous == self.config['last_request']:
+        if resume and self.discord_at_login and previous and previous == self.config['last_request']:
             discord_login.arm(self, previous)
         self.status = {'state': 'connecting'}
         self.render()
@@ -171,6 +233,7 @@ class Reconnect:
         state = event['state']
         self.retry_at = None
         if state == 'retrying':
+            discord_login.invalidate(self)
             reason = event.get('reason')
             self.record(reason if reason in ('tunnel', 'peer_dns', 'network') else 'network')
             if self.recovery_since is None:

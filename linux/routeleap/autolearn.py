@@ -130,6 +130,7 @@ class Learner:
         self.until = 0
         self.blocked = set()
         self.recent = Recent()
+        self.generation = None
 
     def clear(self, removed=()):
         self.recent.samples.clear()
@@ -148,6 +149,13 @@ class Learner:
             self.clear()
             self.blocked.clear()
             return
+        # A fast resume or route replacement need not produce a non-ready
+        # panel state. Even an identical address mapping belongs to a new
+        # observation window after the helper's network generation changes.
+        generation = panel.status.get("network_generation")
+        if generation != self.generation:
+            self.clear()
+            self.generation = generation
         if self.job is not None or now < self.until:
             return
         mapping = _current(panel)
@@ -171,7 +179,8 @@ class Learner:
             self.job = None
             deadline.stop()
             proc.deleteLater()
-            if code or status != C.QProcess.NormalExit or lease_time() - now >= 2:
+            if (generation != panel.status.get("network_generation")
+                    or code or status != C.QProcess.NormalExit or lease_time() - now >= 2):
                 return
             try:
                 current = _current(panel)

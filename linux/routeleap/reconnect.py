@@ -85,7 +85,8 @@ class Health:
             self.silent_since = None
         elif outgoing and self.silent_since is None:
             self.silent_since = now
-        if self.path and not self.started:
+        just_started = self.path and not self.started
+        if just_started:
             wake_peer(net)
             self.started = True
             if not self.authenticated:
@@ -97,8 +98,9 @@ class Health:
             reason = "tunnel"
         else:
             reason = None
-        if self.reason == "network" and self.path:
-            # A restored route is enough to retry now. It is not proof of TLS.
+        if self.reason == "network" and self.path and not just_started and not reason:
+            # Startup and a due tunnel retry already wake the same peer below
+            # or above. Request only one keepalive when the route returns.
             wake_peer(net)
         if reason != self.reason:
             self.retry.reset()
