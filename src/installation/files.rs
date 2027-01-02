@@ -14,7 +14,7 @@ use probe::Inventory;
 pub(super) use scm::{close_panel, create_stage};
 #[cfg(routeleap_install_fixture)]
 pub(super) use std::fs::create_dir as create_stage;
-use super::cache;
+use super::{Step, cache};
 #[cfg(not(routeleap_install_fixture))]
 #[path = "scm.rs"]
 mod scm;
@@ -510,6 +510,20 @@ fn cleanup(dir: &Path) -> io::Result<()> {
     cleanup_counted(dir, &mut 0)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Progress {
+    pub step: Step,
+    // Present only when recovery itself failed.
+    pub original: Option<(Step, io::ErrorKind, Option<i32>)>,
+}
+
+impl Progress {
+    fn start_service(&mut self, start: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        self.step = Step::Start;
+        start()
+    }
+}
+
 struct Locations {
     dir: PathBuf,
     previous: PathBuf,
@@ -568,7 +582,8 @@ impl Locations {
         })
     }
 
-    fn replace(&self, old: Option<Inventory>, link: &Path, shortcut: Shortcut) -> io::Result<()> {
+    fn replace(&self, old: Option<Inventory>, link: &Path, shortcut: Shortcut, report: &mut Progress) -> io::Result<()> {
+        report.step = Step::ServiceCheck;
         #[cfg(not(routeleap_install_fixture))]
         let mut service = scm::Registration::open(&self.dir)?;
         #[cfg(not(routeleap_install_fixture))]
@@ -584,11 +599,14 @@ impl Locations {
             [0; 6]
         };
         let inactive = state[0] != 0 && state[5] == 0;
+        report.step = Step::Maintenance;
         let mut pending = cache::Pending::prepare()?;
         let transaction = self.dir.with_file_name("RouteLeap.transaction");
+        report.step = Step::Transaction;
         journal::start(&transaction)?;
         let draft = transaction.join("menu.tmp");
         let new_link = shortcut == Shortcut::Missing;
+        report.step = Step::Shortcut;
         let (file, digest) = if new_link {
             let (file, digest) = draft_link(&self.dir.join("RouteLeap.exe"), &draft)?;
             (Some(file), digest)
@@ -601,6 +619,7 @@ impl Locations {
         for &(_, _, hash) in FILES {
             record.extend_from_slice(hash);
         }
+        report.step = Step::Transaction;
         let mut journal = journal::Journal::begin(
             transaction,
             old,
@@ -614,9 +633,11 @@ impl Locations {
         }
         #[cfg(routeleap_install_fixture)]
         fixture_failure(10)?;
+        report.step = Step::Cache;
         pending.stage(&journal.dir)?;
         #[cfg(routeleap_install_fixture)]
         fixture_failure(11)?;
+        report.step = Step::Payload;
         let stage = journal.dir.join("candidate");
         create_stage(&stage)?;
         write_new(&stage.join(MARKER), |out| out.write_all(&record))?;
@@ -635,10 +656,12 @@ impl Locations {
         }
         journal.verify_next(&stage)?;
         if new_link {
+            report.step = Step::Shortcut;
             publish_link(&draft, link, &digest)?;
         }
         #[cfg(routeleap_install_fixture)]
         fixture_failure(13)?;
+        report.step = Step::Pause;
         #[cfg(not(routeleap_install_fixture))]
         let dns_before = old.map(|_| crate::local_dns::snapshot()).transpose()?;
         journal.advance("prepared")?;
@@ -666,21 +689,27 @@ impl Locations {
         }
         #[cfg(routeleap_install_fixture)]
         fixture_failure(14)?;
+        report.step = Step::PublishFiles;
         move_new(&stage, &self.dir)?;
         #[cfg(routeleap_install_fixture)]
         fixture_failure(24)?;
         journal.advance("activating")?;
         #[cfg(routeleap_install_fixture)]
         fixture_failure(3)?;
+        report.step = Step::Service;
         #[cfg(not(routeleap_install_fixture))]
         if inactive {
             service.restore(true, true)?;
         } else {
-            service.activate()?;
+            service.activate(report)?;
             if old.is_some() {
+                report.step = Step::Panel;
                 super::verify_first_launch(resume)?;
             }
         }
+        #[cfg(routeleap_install_fixture)]
+        report.start_service(|| fixture_failure(6))?;
+        report.step = Step::Check;
         #[cfg(not(routeleap_install_fixture))]
         if let Some(before) = dns_before
             && before != crate::local_dns::snapshot()?
@@ -690,7 +719,7 @@ impl Locations {
             ));
         }
         #[cfg(routeleap_install_fixture)]
-        for phase in [4, 6, 7, 15] {
+        for phase in [4, 7, 15] {
             fixture_failure(phase)?;
         }
         journal.verify_next(&self.dir)?;
@@ -698,12 +727,14 @@ impl Locations {
         #[cfg(routeleap_install_fixture)]
         fixture_failure(16)?;
         let changed = pending.images.old != pending.images.next;
+        report.step = Step::Register;
         pending.publish()?;
         if changed {
             INSTALLATION_COMMITTED.store(true, Ordering::Release);
         }
         #[cfg(routeleap_install_fixture)]
         fixture_failure(17)?;
+        report.step = Step::Finalize;
         journal.advance("committed")?;
         INSTALLATION_COMMITTED.store(true, Ordering::Release);
         INACTIVE_REPAIR.store(inactive, Ordering::Release);
@@ -759,6 +790,10 @@ pub(super) fn fixture_failure(phase: u8) -> io::Result<()> {
     if take_failure(phase | 128) {
         std::process::exit(93);
     }
+    // The non-crash variant of 26 fails startup and then the rollback rename.
+    if phase == 6 && FIXTURE_FAILURE.load(Ordering::SeqCst) == 26 {
+        return Err(io::Error::from_raw_os_error(1053));
+    }
     if (phase == 16 && matches!(FIXTURE_FAILURE.load(Ordering::SeqCst) & 127, 26 | 27))
         || (phase == 2 && FIXTURE_FAILURE.load(Ordering::SeqCst) & 127 == 28)
     {
@@ -790,12 +825,14 @@ pub(super) fn recover_only() -> io::Result<()> {
     Err(io::ErrorKind::Interrupted.into())
 }
 
-pub(super) fn install() -> io::Result<()> {
+pub(super) fn install(report: &mut Progress) -> io::Result<()> {
+    report.step = Step::Files;
     let p = Locations::acquire(false)?;
     if exists(&p.previous)? {
         return Err(invalid("Doğrulanamayan yedek korundu / Unverified backup preserved"));
     }
     let old = exists(&p.dir)?.then(|| Inventory::verified(&p.dir)).transpose()?;
+    report.step = Step::Shortcut;
     let menu = folder(&FOLDERID_CommonPrograms)?;
     let _menu = lock_tree(&menu)?;
     let link = menu.join(LINK);
@@ -803,8 +840,11 @@ pub(super) fn install() -> io::Result<()> {
     if old.is_none() && shortcut == Shortcut::Changed {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    let result = p.replace(old, &link, shortcut);
-    if result.is_err() {
+    let result = p.replace(old, &link, shortcut, report);
+    if let Err(error) = &result {
+        let failed = report.step;
+        report.original = Some((failed, error.kind(), error.raw_os_error()));
+        report.step = Step::Rollback;
         // Never turn a cleanup error into a rollback. Even an ambiguous
         // publication failure is resolved from the receipt and journal.
         #[cfg(not(routeleap_install_fixture))]
@@ -818,6 +858,8 @@ pub(super) fn install() -> io::Result<()> {
                 }
             }
         }
+        report.step = failed;
+        report.original = None;
     }
     result
 }

@@ -475,36 +475,69 @@ fn session_event(id: u128, dirty: bool, create: bool) -> io::Result<OwnedHandle>
     }
 }
 
-// One private auto-reset pulse, not an unbounded queue. A stalled SCM loop
-// cannot count as alive just because the service process still exists.
+// A private auto-reset event carries no timestamp. The previous poll is
+// the earliest possible time of a new pulse. Charging it to the current
+// poll would grant a stalled service another lease after a long pause.
 #[cfg(feature = "desktop")]
-fn renew_service(end: &mut u64, now: u64, wake: u32) -> bool {
-    if now >= *end || !matches!(wake, 1 | WAIT_TIMEOUT) {
-        *end = 0;
-        return false;
+struct ServiceLease {
+    observed: u64,
+    end: u64,
+}
+
+#[cfg(feature = "desktop")]
+impl ServiceLease {
+    fn new(now: u64) -> Self {
+        Self {
+            observed: now,
+            end: now.saturating_add(super::safety::LEASE),
+        }
     }
-    if wake == 1 {
-        *end = now.saturating_add(super::safety::LEASE);
+
+    fn poll(&mut self, now: u64, wake: u32) -> bool {
+        if now >= self.end || !matches!(wake, 3 | WAIT_TIMEOUT) {
+            self.end = 0;
+            return false;
+        }
+        if wake == 3 {
+            self.end = self.observed.saturating_add(super::safety::LEASE);
+        }
+        self.observed = now;
+        true
     }
-    true
 }
 
 #[cfg(feature = "desktop")]
 pub(super) struct Guardian {
     id: u128,
     process: OwnedHandle,
+    panel: OwnedHandle,
     heartbeat: OwnedHandle,
     dirty: OwnedHandle,
-    end: u64,
+    lease: ServiceLease,
 }
 
 #[cfg(feature = "desktop")]
 impl Guardian {
     pub(super) fn bind(now: u64) -> io::Result<Self> {
         let binding = std::env::var(POLICY_ID).map_err(|_| DENIED)?;
-        let (pid, nonce) = binding.split_once(':').ok_or(DENIED)?;
-        let id = nonce.parse().map_err(|_| DENIED)?;
-        let pid = pid.parse().map_err(|_| DENIED)?;
+        let mut fields = binding.splitn(4, ':');
+        let mut next = || fields.next().ok_or(DENIED);
+        let pid = next()?.parse().map_err(|_| DENIED)?;
+        let panel_pid = next()?.parse().map_err(|_| DENIED)?;
+        let created = next()?.parse::<u64>().map_err(|_| DENIED)?;
+        let id = next()?.parse().map_err(|_| DENIED)?;
+        let (process, panel) = Self::owners(pid, panel_pid, created)?;
+        Ok(Self {
+            id,
+            process,
+            panel,
+            heartbeat: session_event(id, false, false)?,
+            dirty: session_event(id, true, false)?,
+            lease: ServiceLease::new(now),
+        })
+    }
+
+    fn owners(pid: u32, panel_pid: u32, created: u64) -> io::Result<(OwnedHandle, OwnedHandle)> {
         let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
@@ -512,22 +545,39 @@ impl Guardian {
         // Bind the process before opening the service-only nonce events:
         // a reused PID cannot keep this session alive after an SCM restart.
         let process = unsafe { OwnedHandle::from_raw_handle(raw) };
-        Ok(Self {
-            id,
-            process,
-            heartbeat: session_event(id, false, false)?,
-            dirty: session_event(id, true, false)?,
-            end: now.saturating_add(super::safety::LEASE),
-        })
+        // Observe the authenticated panel directly, even if SCM is hung and
+        // the worker still has a queued ARM or heartbeat from the old panel.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, panel_pid) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let panel = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if owner::creation(raw) != Some(created) {
+            return Err(DENIED.into());
+        }
+        Ok((process, panel))
     }
 
-    pub(super) fn alive(&mut self, now: u64) -> bool {
-        let handles = [self.process.as_raw_handle(), self.heartbeat.as_raw_handle()];
-        let wake = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 0) };
-        renew_service(&mut self.end, now, wake)
+    pub(super) fn alive(&mut self, now: u64, stop: &OwnedHandle) -> bool {
+        // Death and cancellation take precedence over a simultaneous pulse.
+        let handles = [
+            self.process.as_raw_handle(),
+            self.panel.as_raw_handle(),
+            stop.as_raw_handle(),
+            self.heartbeat.as_raw_handle(),
+        ];
+        let wake = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, 0) };
+        if self.lease.poll(now, wake) {
+            return true;
+        }
+        unsafe { SetEvent(stop.as_raw_handle()) };
+        false
     }
 
-    pub(super) fn begin(&self) -> io::Result<u128> {
+    pub(super) fn begin(&mut self, now: u64, stop: &OwnedHandle) -> io::Result<u128> {
+        if !self.alive(now, stop) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if unsafe { SetEvent(self.dirty.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -582,6 +632,7 @@ impl Recovery {
 // nor a later owner of the same names can complete this pair of handles.
 #[cfg(feature = "desktop")]
 struct Release {
+    effective: OwnedHandle,
     confirmed: OwnedHandle,
     failed: OwnedHandle,
 }
@@ -599,7 +650,13 @@ impl Release {
             // No takeover. A clean guardian signals its own acknowledgement.
             return;
         }
+        // A killed guardian could have published between the first reset
+        // and job termination. Its marker can still be held by the panel.
+        let revoked = unsafe { ResetEvent(self.effective.as_raw_handle()) } != 0;
         gate.finish(drained, dirty, repair);
+        if !revoked {
+            gate.failure.set(Some(ERROR_INVALID_DATA));
+        }
         let outcome = if gate.accepting() {
             &self.confirmed
         } else {
@@ -641,6 +698,7 @@ impl<'a> Custody<'a> {
             dirty: session_event(id, true, true)?,
             job,
             release: Release {
+                effective: watchdog::marker(watchdog::NRPT_EFFECTIVE)?,
                 confirmed: watchdog::marker(watchdog::NRPT_ACTIVE)?,
                 failed: watchdog::marker(watchdog::NRPT_FAILED)?,
             },
@@ -695,7 +753,15 @@ impl<'a> Session<'a> {
         #[cfg(feature = "desktop")]
         let custody = Custody::new(recovery)?;
         #[cfg(feature = "desktop")]
-        command.env(POLICY_ID, format!("{}:{}", std::process::id(), custody.id));
+        command.env(
+            POLICY_ID,
+            format!(
+                "{}:{pid}:{}:{}",
+                std::process::id(),
+                owner::creation(panel.as_raw_handle()).ok_or(DENIED)?,
+                custody.id
+            ),
+        );
         let worker = command
             .arg("session")
             .arg(format!("{id:032x}"))
@@ -790,6 +856,9 @@ impl Drop for Session<'_> {
     fn drop(&mut self) {
         #[cfg(feature = "desktop")]
         let started = Instant::now();
+        #[cfg(feature = "desktop")]
+        let _ = watchdog::revoke(&self.stop, &self.custody.release.effective);
+        #[cfg(not(feature = "desktop"))]
         unsafe {
             SetEvent(self.stop.as_raw_handle());
         }

@@ -114,9 +114,19 @@ const V043_DESKTOP_FIRST: [&str; 10] = {
     hashes
 };
 
+// Published 0.4.3 is a separate complete inventory from the early candidate.
+const V043_DESKTOP: [&str; 10] = {
+    let mut hashes = V042_DESKTOP;
+    hashes[0] = "69f7e09a5b379b0cfd49034ceef8c21d77e644a0a2793f491aa8cb63dab8a2d2";
+    hashes[1] = "a3b2befbcbda525481ed1c35ad4b47398ce7cd04ca4b36158d1b0187739fc2ae";
+    hashes[9] = "707f570487bd241004cefafe5568d0496fe4d6394df2132294d97b817a9a604d";
+    hashes
+};
+
 pub(super) const LEGACY_FILES: usize = V038.len();
 
 const PRIOR: &[(&str, &[&str])] = &[
+    ("0.4.3", &V043_DESKTOP),
     ("0.4.3", &V043_DESKTOP_FIRST),
     ("0.4.2", &V042_DESKTOP),
     ("0.4.1", &V041_DESKTOP),

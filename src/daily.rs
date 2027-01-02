@@ -5,14 +5,14 @@ mod plan;
 mod wake;
 use crate::{automatic, doh, paths, recovery, startup as login};
 use automatic::split::{self, DesktopIssue, SessionStats as Stats};
-use plan::{Attempt, Fault, Gate, Plan};
+use plan::{Attempt, Fault, Gate, Link, Plan};
 use routeleap::tunnel::{events::{self, Event, record}, profiles::{self, Hold, Intent, Target}};
 pub(crate) use events::timeline;
 use std::{
     hash::{BuildHasher, RandomState},
     io,
     net::{IpAddr, Ipv4Addr},
-    sync::{Arc, Condvar, Mutex, atomic::AtomicU64},
+    sync::{Arc, Condvar, Mutex, atomic::{AtomicU64, Ordering}},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -42,6 +42,7 @@ pub(crate) struct Snapshot {
     pub retry_secs: Option<u64>,
     pub last_success: Option<SystemTime>,
     pub last_success_generation: u64,
+    pub last_os_error: Option<i32>,
     pub last_error: Option<(u64, u64, io::ErrorKind, Failure)>,
     pub reconciliation: Option<bool>,
     pub checks: routeleap::doctor::NetworkChecks,
@@ -74,6 +75,8 @@ pub(crate) enum Failure {
     DnsActivation,
     PhysicalDns,
     Ipv4Required,
+    TunnelPort,
+    NetworkChange,
 }
 
 fn issue(error: &io::Error) -> Option<DesktopIssue> {
@@ -82,6 +85,8 @@ fn issue(error: &io::Error) -> Option<DesktopIssue> {
 
 pub(crate) fn classify(error: &io::Error) -> Failure {
     match issue(error) {
+        Some(DesktopIssue::Port) => return Failure::TunnelPort,
+        Some(DesktopIssue::Network) => return Failure::NetworkChange,
         Some(DesktopIssue::Cleanup) => return Failure::Cleanup,
         Some(DesktopIssue::RollbackUnconfirmed) => return Failure::RollbackUnconfirmed,
         Some(DesktopIssue::Access) => return Failure::Access,
@@ -157,7 +162,7 @@ fn fault(error: io::Error) -> Fault {
         kind,
         failure,
         state,
-        port: issue(error) == Some(DesktopIssue::Port),
+        os: error.raw_os_error(),
         cleanup: unfinished.is_some(),
     }
 }
@@ -172,12 +177,12 @@ fn profile_error(error: io::Error) -> Fault {
         Fault {
             state: State::Retrying,
             failure: Failure::Profile,
+            os: error.raw_os_error(),
             kind: error.kind(),
-            port: false,
             cleanup: false,
         }
     } else {
-        Fault::blocked(error.kind(), Failure::Profile)
+        Fault::blocked_error(&error, Failure::Profile)
     }
 }
 
@@ -216,7 +221,7 @@ impl Controller {
 
     fn next(&self) -> Option<Attempt> {
         let mut plan = self.lock();
-        let mut offline = false;
+        let mut resumes = RESUMES.load(Ordering::Acquire);
         let mut candidate = None;
         while !plan.exit {
             let time = now();
@@ -224,9 +229,18 @@ impl Controller {
             if plan.paused() {
                 // Read only local state after rollback. An interface notification
                 // alone (including our own cleanup) must not reinstall the rule.
+                drop(plan);
                 let current = automatic::route_state();
-                let old = *plan.routes.get_or_insert(current);
                 let online = automatic::network_ready().is_ok();
+                plan = self.lock();
+                let epoch = RESUMES.load(Ordering::Acquire);
+                if !plan.paused() || resumes != epoch {
+                    // Time asleep cannot prove a replacement route was stable.
+                    candidate = None;
+                    resumes = epoch;
+                    continue;
+                }
+                let old = *plan.routes.get_or_insert(current);
                 // Never count an interface broadcast, a transient withdrawal
                 // or a v6 addition on the same link as a stable new path.
                 let changed = if online && old.requires_restart(current) {
@@ -252,13 +266,32 @@ impl Controller {
             plan = match plan.due {
                 Some(due) => {
                     let mut wait = due.saturating_sub(time);
-                    if plan.view.state == State::Waiting && wait > 1_000 {
-                        // Internet can return without changing the route (e.g. a
-                        // router's uplink). Query Windows' local hint, not a URL.
-                        let missing = automatic::network_ready().is_err();
-                        if offline && !missing && plan.wake(time, false) { continue; }
-                        offline = missing;
-                        if missing { wait = 1_000; }
+                    if wait > 1_000 && plan.monitoring() {
+                        // DHCP can change only DNS, and a router can regain its
+                        // uplink without a route notification. Read local state
+                        // outside the lock, including once just after cleanup.
+                        let old = plan.routes;
+                        drop(plan);
+                        let (changed, link) = if automatic::network_ready().is_ok() {
+                            let current = automatic::route_state();
+                            let changed = old.is_some_and(|r| r.requires_restart(current));
+                            (changed, Link::Online(current.resolver_key()))
+                        } else {
+                            (false, Link::Offline)
+                        };
+                        plan = self.lock();
+                        if plan.exit || plan.due != Some(due) { continue; }
+                        let sampled = now();
+                        if plan.observed(sampled, changed, link) {
+                            let id = plan.view.generation;
+                            drop(plan);
+                            routeleap::doctor::network_changed();
+                            record(Event::Network, id, 1);
+                            plan = self.lock();
+                            continue;
+                        }
+                        let poll = if link == Link::Offline { 1_000 } else { 3_000 };
+                        wait = due.saturating_sub(sampled).min(poll);
                     }
                     self.changed.wait_timeout(plan, Duration::from_millis(wait))
                         .unwrap_or_else(|e| e.into_inner()).0
@@ -326,7 +359,13 @@ impl Controller {
         automatic::service_ready().map_err(fault)?;
         record(Event::ServiceReady, a.id, 1);
         if a.gate == Gate::Check { split::desktop_ready().map_err(fault)?; }
-        automatic::network_ready().map_err(fault)?;
+        if let Err(error) = automatic::network_ready() {
+            // Remember the failed admission check even if Windows reports
+            // Internet again before the controller enters its first wait.
+            let mut plan = self.lock();
+            if plan.current(a) { plan.link = Some(Link::Offline); }
+            return Err(fault(error));
+        }
         if a.cancelled() {
             return Ok(());
         }
@@ -339,13 +378,14 @@ impl Controller {
                 a.preflight(verify_cleanup)?;
             }
             let released = profiles::safety(saved, None)
-                .map_err(|e| Fault::blocked(e.kind(), Failure::Storage))?;
+                .map_err(|e| Fault::blocked_error(&e, Failure::Storage))?;
             if !released.permits(target) {
                 return Err(Fault::blocked(io::ErrorKind::Interrupted, Failure::Profile));
             }
         }
         let routes = automatic::route_state();
-        if !self.lock().admitted(a, routes) {
+        let resolver_key = routes.resolver_key();
+        if !self.lock().admitted(a, routes, resolver_key) {
             return Ok(());
         }
         if a.cancelled() {
@@ -403,9 +443,9 @@ impl Controller {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt(&mut attempt)));
             let failure = result.unwrap_or_else(|_| Err(Fault::blocked(io::ErrorKind::Other, Failure::Cleanup))).err();
             // Record the attempt, not the scheduling decision after reconciliation.
-            if let Some(f) = failure {
+            if let Some(f) = failure && attempt.reportable(f) {
                 record(Event::Failure, id, (f.failure as u64) << 32 | f.kind as u64);
-                if f.port { record(Event::Port, id, attempt.port as u64); }
+                if f.failure == Failure::TunnelPort { record(Event::Port, id, attempt.port as u64); }
             }
             let reconciliation = attempt
                 .reconcile_failure(failure, || {
@@ -604,7 +644,11 @@ impl Engine {
             let mut plan = self.controller.lock();
             plan.view.failure = Failure::Storage;
             plan.view.error = Some(e.kind());
-            plan.view.last_error = Some((id, now(), e.kind(), Failure::Storage));
+            if plan.view.reconciliation != Some(false) {
+                plan.view.last_os_error = e.raw_os_error();
+                plan.view.last_error = Some((id, now(), e.kind(), Failure::Storage));
+                plan.view.reconciliation = None;
+            }
             plan.view.state = State::Failed;
             record(Event::Storage, id, 0);
         }

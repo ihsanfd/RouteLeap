@@ -241,7 +241,9 @@ enum Stage {
         revisions: (u64, u64),
         reply: Receiver<DnsDecision>,
     },
-    PhysicalTcp {
+    // No current UDP peer. Earlier datagrams and any TCP continuations
+    // still compete under the original question's deadline.
+    Outstanding {
         original: Vec<u8>,
         attempts: Vec<Continuation>,
     },
@@ -637,7 +639,7 @@ fn retry_at(now: Instant, deadline: Instant, left: usize, strict_v6: bool) -> In
 
 // Include queue residence in the attempt. Reserve time for the remaining
 // resolver(s) and for a selected target's independent verification path.
-fn tcp_until(p: &Pending, now: Instant, left: usize) -> Instant {
+fn continuation_until(p: &Pending, now: Instant, left: usize) -> Instant {
     if left != 0 {
         return retry_at(now, p.deadline, left, false);
     }
@@ -691,23 +693,28 @@ fn retry_resolution(
                 *at = (*at).max(now + RETRY_AFTER);
             }
         } else {
-            // Preserve the connected peer's identity if opening every
-            // remaining candidate failed locally (a later TC still belongs to it).
-            p.retry_at = if p.strict && p.kind == 28 {
-                now
-            } else {
-                p.deadline
-            };
             if let Some(failure) = packet.take() {
+                // SERVFAIL retires this resolver, not a slower peer on the
+                // other family. Leave time for independent verification.
+                if matches!(p.stage, Stage::Physical(_)) && !p.earlier.is_empty() {
+                    p.next_server = servers.len();
+                    p.poll_slot = usize::MAX;
+                    p.retry_at = continuation_until(p, now, 0);
+                    p.stage = Stage::Outstanding { original: failure, attempts: Vec::new() };
+                    return;
+                }
                 p.stage = Stage::Unavailable(failure);
             }
+            // If opening the remaining candidates failed locally, keep the
+            // connected peer's identity: a later TC still belongs to it.
+            p.retry_at = if p.strict && p.kind == 28 { now } else { p.deadline };
             if let Recovery::Due(at) = &mut p.recovery {
                 *at = now;
             }
         }
     }
     if packet.is_some()
-        || matches!(p.stage, Stage::PhysicalTcp { .. })
+        || matches!(p.stage, Stage::Outstanding { .. })
         || !matches!(p.recovery, Recovery::Due(at) if now >= at)
     {
         return;
@@ -719,7 +726,7 @@ fn retry_resolution(
     // A required A lookup must not depend on a response from either the
     // physical resolver or public DoH. Reuse its original verification budget
     // and transaction table. Once in Tunnel, DoH retries cannot send it again.
-    if p.strict && matches!(p.stage, Stage::Physical(_) | Stage::PhysicalTcp { .. } | Stage::Unavailable(_)) {
+    if p.strict && matches!(p.stage, Stage::Physical(_) | Stage::Unavailable(_)) {
         let _ = send_question(p, Vec::new(), Ipv4Addr::UNSPECIFIED, None, used_ids, next_id, upstream);
     }
     // The non-strict admission above already requires external permission.
@@ -754,6 +761,9 @@ fn read_physical(
     ready: &impl Fn(usize) -> bool,
     now: Instant,
 ) -> Option<(usize, Data, Vec<u8>)> {
+    if !matches!(p.stage, Stage::Physical(_) | Stage::Outstanding { .. }) {
+        return None;
+    }
     if p.poll_slot != usize::MAX {
         let primary = if let Stage::Physical(socket) = &p.stage {
             Some((p.next_server - 1, socket))
@@ -773,14 +783,16 @@ fn read_physical(
             };
             if buf[2] & 2 == 0 {
                 if buf[3] & 15 == 2 && !primary.is_some_and(|(i, _)| i == index) {
-                    continue;
+                    // Poll offsets change on removal. Rebuild them next pass.
+                    p.earlier.swap_remove(offset - usize::from(primary.is_some()));
+                    break;
                 }
                 p.tcp = None;
             }
             return Some((index, data, buf[..n].to_vec()));
         }
     }
-    let Stage::PhysicalTcp { attempts, .. } = &mut p.stage else {
+    let Stage::Outstanding { attempts, .. } = &mut p.stage else {
         return None;
     };
     let mut slot = 0;
@@ -819,11 +831,11 @@ fn continue_tcp(
         reply,
     };
     p.earlier.retain(|(index, _)| *index != source);
-    if let Stage::PhysicalTcp { attempts, .. } = &mut p.stage {
+    if let Stage::Outstanding { attempts, .. } = &mut p.stage {
         attempts.push(attempt);
     } else {
-        p.retry_at = tcp_until(p, now, servers.len() - p.next_server);
-        let next = Stage::PhysicalTcp {
+        p.retry_at = continuation_until(p, now, servers.len() - p.next_server);
+        let next = Stage::Outstanding {
             original,
             attempts: vec![attempt],
         };
@@ -852,7 +864,7 @@ fn continue_tcp(
 fn terminal_failure(p: &Pending, now: Instant, public: impl FnOnce(&str) -> bool) -> Option<&[u8]> {
     let expired = now >= p.deadline;
     let failed = match &p.stage {
-        Stage::Physical(_) | Stage::PhysicalTcp { .. } => expired,
+        Stage::Physical(_) | Stage::Outstanding { .. } => expired,
         Stage::Unavailable(packet) => {
             (expired || matches!(p.recovery, Recovery::Off)) && packet[3] & 15 == 2
         }
@@ -1008,7 +1020,7 @@ fn forward_udp(
         for p in &mut pending {
             wake = wake.min(p.deadline);
             match p.recovery {
-                Recovery::Due(at) => if !matches!(p.stage, Stage::PhysicalTcp { .. }) { wake = wake.min(at); },
+                Recovery::Due(at) => if !matches!(p.stage, Stage::Outstanding { .. }) { wake = wake.min(at); },
                 Recovery::Waiting(_) => wake = wake.min(now + Duration::from_millis(5)),
                 Recovery::Off => {}
             }
@@ -1022,12 +1034,15 @@ fn forward_udp(
                     let poll_ms = if bell.is_some() { 10 } else { 1 };
                     wake = wake.min(*release).min(now + Duration::from_millis(poll_ms));
                 }
-                Stage::PhysicalTcp { .. } => {
+                Stage::Outstanding { attempts, .. } => {
                     p.poll_slot = usize::MAX;
                     for (_, prior) in &p.earlier {
                         p.poll_slot = p.poll_slot.min(watch(prior));
                     }
-                    wake = wake.min(p.retry_at).min(now + Duration::from_millis(5));
+                    wake = wake.min(p.retry_at);
+                    if !attempts.is_empty() {
+                        wake = wake.min(now + Duration::from_millis(5));
+                    }
                 }
                 Stage::Decision { .. }
                 | Stage::Observe6 { .. }
@@ -1253,7 +1268,7 @@ fn forward_udp(
                     | Stage::Tunnel { original, .. }
                     | Stage::Decision { original, .. }
                     | Stage::Direct { original, .. }
-                    | Stage::PhysicalTcp { original, .. } => {
+                    | Stage::Outstanding { original, .. } => {
                         if p.strict {
                             let packet = response(&p.query, &p.wire, p.kind, 2, &[]);
                             deliver(&local, &p.clients, &packet);
@@ -1312,7 +1327,7 @@ fn forward_udp(
                 if physical_reply
                     .as_ref()
                     .is_some_and(|reply| reply[2] & 2 == 0)
-                    || !matches!(p.stage, Stage::Physical(_) | Stage::PhysicalTcp { .. })
+                    || !matches!(p.stage, Stage::Physical(_) | Stage::Outstanding { .. })
                 {
                     p.earlier.clear();
                 }
@@ -1412,7 +1427,7 @@ fn forward_udp(
                     {
                         negative_cache.store(&p.wire, p.kind, p.revisions, Instant::now(), ttl, code);
                     }
-                    if truncated && matches!(&p.stage, Stage::Physical(_) | Stage::PhysicalTcp { .. }) {
+                    if truncated && matches!(&p.stage, Stage::Physical(_) | Stage::Outstanding { .. }) {
                         continue_tcp(p, original, source, servers, now, physical_tcp);
                     } else if truncated && p.strict {
                         let mut packet = response(&p.query, &p.wire, p.kind, 0, &[]);
@@ -1537,7 +1552,7 @@ fn forward_udp(
                             remove = true;
                         }
                     },
-                    Stage::Physical(_) | Stage::PhysicalTcp { .. } | Stage::Unavailable(_) => {}
+                    Stage::Physical(_) | Stage::Outstanding { .. } | Stage::Unavailable(_) => {}
                     Stage::Decision {
                         original,
                         revisions,

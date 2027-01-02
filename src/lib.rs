@@ -5,6 +5,8 @@
 pub mod automatic;
 pub mod client_hello;
 pub mod paths;
+#[cfg(feature = "desktop")]
+pub mod support;
 mod policy;
 pub mod tunnel;
 #[cfg(feature = "dev-live")]

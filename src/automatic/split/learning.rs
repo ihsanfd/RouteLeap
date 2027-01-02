@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     hash::{BuildHasher, RandomState},
     io,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, RwLock},
     thread,
     time::{Duration, Instant},
@@ -79,6 +79,49 @@ enum State {
     Tunneled,
     RecheckingDirect,
 }
+
+// History and live messages have distinct HTTPS endpoints. A working voice
+// socket, updater, CDN or another tenant on the same edge says nothing about them.
+fn discord_chat(name: &str) -> bool {
+    matches!(name, "discord.com" | "gateway.discord.gg")
+}
+
+#[derive(Default)]
+struct ChatPath {
+    peer: Option<IpAddr>,
+    opening: Option<u64>,
+    failed: bool,
+    retry_at: u64,
+}
+
+impl ChatPath {
+    fn failed_open(&mut self, event: &FlowEvent, tick: u64) -> bool {
+        if self.peer.is_none() { return false; }
+        // Only the latest opener can request work. The detail includes the
+        // worker's owner/flow tokens; a late reset on a used socket is normal.
+        if event.code == FlowEvent::NEW {
+            self.opening = Some(event.detail);
+        } else if self.opening == Some(event.detail) {
+            match event.code {
+                FlowEvent::RESPONSE | FlowEvent::REUSED => {
+                    self.opening = None;
+                    self.failed = false;
+                }
+                FlowEvent::RESET | FlowEvent::UNVERIFIED => {
+                    self.opening = None;
+                    if tick >= self.retry_at {
+                        self.failed = true;
+                        self.retry_at = tick.saturating_add(15_000);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 struct Entry {
     signal: Signal,
     epoch: (u64, u64),
@@ -91,6 +134,7 @@ struct Entry {
     verified: Option<(Ipv4Addr, Instant)>,
     alias4_until: Option<Instant>,
     alias6_until: Option<Instant>,
+    chat: Option<Box<[ChatPath; 2]>>,
     map_until: Option<Instant>,
     scoped: bool,
     // A negative A answer must not turn an AAAA lease into a site-wide rule.
@@ -113,7 +157,7 @@ impl Entry {
             .map_or_else(|| routing::target_revisions(&signal.name), |q| q.revisions);
         Self {
             signal, epoch, state: State::Suspected, direct_status: "unverified", touched: time,
-            alias4_until: None, alias6_until: None,
+            alias4_until: None, alias6_until: None, chat: None,
             evidence: decision::Evidence::default(), verified: None, only6: None, due: time, tier,
             successes: 0, refresh_after: 0, waiting_ips: Vec::new(), apps, dns,
             map_until: None, scoped: false,
@@ -224,6 +268,53 @@ impl Entry {
         }
     }
 
+    fn chat_grant(&mut self, peer: IpAddr) {
+        if !discord_chat(&self.signal.name) {
+            return;
+        }
+        let path = &mut self.chat.get_or_insert_with(Default::default)[usize::from(peer.is_ipv6())];
+        if path.peer != Some(peer) {
+            path.peer = Some(peer);
+            path.opening = None;
+            path.failed = false;
+        }
+    }
+
+    fn chat_feedback(&mut self, event: &FlowEvent, tx: Option<&std::sync::mpsc::SyncSender<Renew>>, tick: u64) {
+        let Some(paths) = &mut self.chat else { return };
+        let (six, until) = match (event.detail >> 8) & 255 {
+            4 => (false, self.alias4_until),
+            6 => (true, self.alias6_until),
+            _ => return,
+        };
+        if paths[usize::from(six)].failed_open(event, tick)
+            && until.is_some_and(|end| end > Instant::now())
+            && (six || self.dns.is_none())
+            && let Some(tx) = tx
+        {
+            // Keep the current alias usable. Only a fresh DNS answer, TLS
+            // proof and worker acknowledgement can change its next opener.
+            let _ = tx.try_send(Renew { name: self.signal.name.clone(), six, revisions: self.epoch });
+        }
+    }
+
+    fn prefer_chat_alternate<A: Copy + Into<IpAddr>>(
+        &self, answers: &mut [(A, u32)], observed: Instant, tick: u64,
+    ) -> bool {
+        let Some(paths) = &self.chat else { return false };
+        let Some(&(first, _)) = answers.first() else { return false };
+        let path = &paths[usize::from(first.into().is_ipv6())];
+        let Some(failed) = path.peer.filter(|_| path.failed && tick < path.retry_at) else {
+            return false;
+        };
+        let age = observed.elapsed().as_secs();
+        let Some(index) = answers.iter().position(|&(ip, ttl)| ip.into() != failed && u64::from(ttl) > age) else {
+            return false;
+        };
+        answers.swap(0, index);
+        true
+    }
+
     fn before_removal(&self) {
         if self
             .alias4_until
@@ -242,6 +333,7 @@ impl Entry {
         self.verified = None;
         self.alias4_until = None;
         self.alias6_until = None;
+        self.chat = None;
         self.waiting_ips.clear();
         if installed {
             self.evidence.cancel_comparison();
@@ -294,6 +386,7 @@ impl Entry {
     }
     fn publish_peer(&mut self, ip: Ipv4Addr, alias: Ipv4Addr, ttl: u32) {
         self.scoped = true;
+        self.chat_grant(ip.into());
         for q in self.dns.iter().chain(&self.followers) {
             if let Some(left) = peer_ttl(q, ip) {
                 q.respond(DnsDecision::Mapped(vec![(alias, left.min(ttl))]));
@@ -800,6 +893,9 @@ impl Learning {
             return;
         }
         entry.touched = now();
+        if self.last.installed.contains(usize::from(event.slot)) {
+            entry.chat_feedback(&event, self.renew.as_ref(), entry.touched);
+        }
         let status = match event.code {
             FlowEvent::NEW => "pending",
             FlowEvent::RESPONSE | FlowEvent::REUSED => "tunnel",
@@ -809,7 +905,7 @@ impl Learning {
             FlowEvent::RENEW if entry.only6.is_some() => "unverified",
             FlowEvent::RENEW => {
                 let request = Renew {
-                    name: name.clone(),
+                    name: entry.signal.name.clone(),
                     six: (event.detail >> 8) & 255 == 6,
                     revisions: entry.epoch,
                 };
@@ -1305,6 +1401,11 @@ impl Learning {
         if !routing::route_allowed(&q.name) || routing::direct(&q.name) {
             return Ok(());
         }
+        if discord_chat(&q.name)
+            && let Some(e) = self.entries.iter().flatten().find(|e| e.signal.name == q.name && e.epoch == q.revisions)
+        {
+            e.prefer_chat_alternate(&mut q.clean, q.observed, now());
+        }
         q.clean.truncate(race::LIMIT);
         let Some(index) = self.jobs.iter().position(Option::is_none) else {
             if self.waiting6.len() < 64 { self.waiting6.push_back(q); }
@@ -1388,6 +1489,7 @@ impl Learning {
                 )? {
                     e.alias6_until = Some(end);
                     if !q.direct {
+                        e.chat_grant(ip.into());
                         e.scoped = true;
                         e.touched = now();
                     }
@@ -1655,7 +1757,8 @@ impl Learning {
             }
             if installed {
                 if let Some(mut check) = dns {
-                    if !check.original.is_unspecified() && let Some((ip, until)) = e.verified
+                    let alternate = e.prefer_chat_alternate(&mut check.clean, check.observed, time);
+                    if !alternate && !check.original.is_unspecified() && let Some((ip, until)) = e.verified
                         && let Some(v) = check.clean.iter_mut().find(|v| v.0 == ip) {
                         let left = until.saturating_duration_since(Instant::now()).as_secs() as u32;
                         if left > 0 {
@@ -1694,7 +1797,7 @@ impl Learning {
                     // Even a familiar name can rotate to a new tenant or CDN.
                     if let Some(index) = self.jobs.iter().position(Option::is_none)
                         && !self.jobs.iter().flatten().any(|p| p.slot == Some(i as u16)) {
-                        let ip = dns_candidate(&check).0;
+                        let ip = if alternate { check.clean[0].0 } else { dns_candidate(&check).0 };
                         let others = check.clean.iter().map(|v|v.0).collect();
                         let end = check.deadline;
                         e.attach_dns(check);

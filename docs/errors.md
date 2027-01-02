@@ -2,7 +2,9 @@
 
 **İnternet erişiminiz kesildiyse** önce panelde veya sistem tepsisinde **İnternetimi geri getir** seçeneğini kullanın. Panel açıksa ve Windows kısayolu kaydettiyse **Ctrl+Alt+F10** da kullanılabilir. Panel açılmıyorsa [doğrulanmış Windows kurucusundaki](https://github.com/ihsanfd/RouteLeap/releases) çevrimdışı kurtarmayı kullanın. Temizlik tamamlandıktan sonra normal erişimi ayrıca kontrol edin.
 
-**Kodunuz varsa** aşağıdaki başlıklarda arayın. Bilgisayarda Ctrl+F ile örneğin `RL-I114` yazabilirsiniz. **I** kurulum ve bakımı, **C** bağlantıyı gösterir. Kod, işlemin hangi aşamada durduğunu belirtir. Aynı aşamada birden fazla neden olabilir.
+**Kodunuz varsa** önce kurucuda veya Bağlantı Doktoru’nda güncel kodla birlikte gösterilen öneriyi izleyin. Bu adım için internet gerekmez. Geçmişteki bir kod, hatanın hâlâ sürdüğünü göstermez.
+
+Ayrıntılar için Ctrl+F ile örneğin `RL-I114` arayın. **I** kurulum ve bakımı, **C** bağlantıyı gösterir. Kod, işlemin hangi aşamada durduğunu belirtir. Aynı aşamada birden fazla neden olabilir.
 
 [Kurulum](#kurulum) · [Bağlantı](#bağlantı) · [Destek](#destek)
 

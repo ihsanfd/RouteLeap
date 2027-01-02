@@ -30,8 +30,17 @@ unsafe extern "system" fn interface(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Route {
+    adapter: u64,
     interface: u32,
     gateway: [u8; 16],
+}
+
+impl Route {
+    fn same_adapter(self, other: Self) -> bool {
+        // IPv4 and IPv6 can have different indices on one Windows adapter.
+        // An index alone is not proof if Windows has since reused it.
+        self.adapter == other.adapter && (self.adapter != 0 || self.interface == other.interface)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,6 +97,7 @@ fn lookup(v6: bool) -> Option<Route> {
         }
     }
     Some(Route {
+        adapter: unsafe { selected.InterfaceLuid.Value },
         interface: selected.InterfaceIndex,
         gateway,
     })
@@ -130,18 +140,26 @@ impl Routes {
         (if v6 { self.v6 } else { self.v4 }).map(|route| route.interface)
     }
 
+    /// Process-local identity for reconnect backoff. Zero means no primary DNS.
+    #[cfg(feature = "desktop")]
+    pub fn resolver_key(self) -> u64 {
+        crate::tunnel::dns::physical::discover(self.interface(false), self.interface(true))
+            .resolver_key()
+    }
+
     // The authenticated outer socket is IPv4. A new or withdrawn optional
     // IPv6 default on that link is not a change of its owner. Adapter DNS
     // and the two-family comparison have stricter, independent snapshots.
+    fn v6_requires_restart(self, current: Option<Route>) -> bool {
+        match (self.v6, current) {
+            (Some(a), Some(b)) => a != b,
+            (Some(v6), None) | (None, Some(v6)) => self.v4.is_none_or(|v4| !v4.same_adapter(v6)),
+            (None, None) => false,
+        }
+    }
+
     pub fn requires_restart(self, current: Self) -> bool {
-        self.v4 != current.v4
-            || match (self.v6, current.v6) {
-                (Some(a), Some(b)) => a != b,
-                (Some(v6), None) | (None, Some(v6)) => {
-                    self.v4.is_none_or(|v4| v4.interface != v6.interface)
-                }
-                (None, None) => false,
-            }
+        self.v4 != current.v4 || self.v6_requires_restart(current.v6)
     }
 }
 
@@ -234,7 +252,7 @@ fn assess(baseline: Routes, current: Routes, missing_since: &mut Option<u64>, no
     // A complete replacement is actionable immediately. A disappearing
     // route can be a brief DHCP renewal; recheck after one second.
     if (current.v4.is_some() && current.v4 != baseline.v4)
-        || (current.v6.is_some() && current.v6 != baseline.v6)
+        || (current.v6.is_some() && baseline.v6_requires_restart(current.v6))
     {
         return true;
     }

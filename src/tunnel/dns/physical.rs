@@ -183,6 +183,17 @@ impl Servers {
         self.primary == other.primary && self.zones == other.zones
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn resolver_key(&self) -> u64 {
+        use std::hash::{BuildHasher, RandomState};
+        static SALT: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+        if self.primary.is_empty() {
+            return 0;
+        }
+        // Match same_resolvers: an IPv6 checkbox alone is not a DNS change.
+        SALT.hash_one((&self.primary, &self.zones)).max(1)
+    }
+
     // The primary list is never extended by another adapter. Even a scoped
     // adapter we cannot use reserves its namespace (empty = fail closed).
     fn add(&mut self, primary: bool, suffix: &str, list: Vec<Server>) {
@@ -256,15 +267,30 @@ impl Servers {
                 return Ok(*server);
             }
         }
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         Err(io::ErrorKind::NetworkUnreachable.into())
     }
 }
 
+// Keep Windows' first choice and the order within each transport family.
+// The first alternative on this adapter gets a turn even if the preferred
+// family fills the entire list. Never borrow a resolver from another scope.
+fn mixed(list: &[Server]) -> bool {
+    matches!(list, [a, b, ..] if a.endpoint.is_ipv6() != b.endpoint.is_ipv6())
+}
+
 fn push(list: &mut Vec<Server>, server: Option<Server>) {
-    if let Some(server) = server
-        && list.len() < LIMIT
-        && !list.contains(&server)
+    let Some(server) = server else { return };
+    if !mixed(list)
+        && list.first().is_some_and(|s| s.endpoint.is_ipv6() != server.endpoint.is_ipv6())
     {
+        if list.len() == LIMIT {
+            list.pop();
+        }
+        list.insert(1, server);
+    } else if list.len() < LIMIT && !list.contains(&server) {
         list.push(server);
     }
 }
@@ -352,7 +378,7 @@ pub(crate) fn discover(primary4: Option<u32>, primary6: Option<u32>) -> Servers 
                 let mut dns = a.FirstDnsServerAddress;
                 while let Some(entry) = unsafe { dns.as_ref() } {
                     push(&mut list, unsafe { decode(&entry.Address, v4, v6) });
-                    if list.len() == LIMIT {
+                    if list.len() == LIMIT && mixed(&list) {
                         break;
                     }
                     dns = entry.Next;

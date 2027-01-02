@@ -24,7 +24,7 @@ fn signal(time: u64, event: Event) {
             return;
         }
         let generation = plan.view.generation;
-        let sample = plan.view.wanted && !plan.paused();
+        let sample = plan.view.wanted && !plan.paused() && plan.routes.is_some();
         drop(plan);
         sample.then(|| (generation, crate::automatic::route_state()))
     };
@@ -41,7 +41,9 @@ fn signal(time: u64, event: Event) {
         && !plan.paused()
     {
         let changed = plan.routes.is_some_and(|old| old.requires_restart(current));
-        if plan.due.is_some() {
+        // Preserve the owner's baseline throughout teardown: a late safety
+        // failure still needs to compare against the path it actually used.
+        if plan.monitoring() {
             plan.routes = Some(current);
         }
         changed && plan.interrupt(time)

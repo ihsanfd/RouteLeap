@@ -607,7 +607,7 @@ impl Registration {
         service.stop(&self.image)
     }
 
-    pub(super) fn activate(&mut self) -> io::Result<()> {
+    pub(super) fn activate(&mut self, progress: &mut super::Progress) -> io::Result<()> {
         // An existing registration keeps its DACL, including on rollback.
         // IU: query config/status, start and stop only (CC, LC, RP, WP).
         if self.service.is_none() {
@@ -646,7 +646,7 @@ impl Registration {
             service.set_recovery(true)?;
         }
         service.start_type(mode)?;
-        service.start(&self.image)
+        progress.start_service(|| service.start(&self.image))
     }
 
     pub(super) fn restore(&mut self, promoted: bool, trusted_previous: bool) -> io::Result<()> {

@@ -16,6 +16,7 @@ mod tray;
 use crate::daily::{Engine, Failure, Resume, Snapshot, State};
 use launch::{Inbox, Request};
 use presentation::{Notice, can_retry, idle};
+use routeleap::support;
 use routeleap::tunnel::{enroll, filters, profiles};
 use std::{
     cell::{Cell, RefCell},
@@ -938,12 +939,12 @@ fn friendly(kind: io::ErrorKind) -> &'static str {
 }
 fn failure_text(kind: io::ErrorKind, failure: Failure) -> &'static str {
     match failure {
-        Failure::WireSock => tr("WireSock etkin. Bağlantıyı kesip yeniden dene.", "WireSock is active. Disconnect it and try again."),
+        Failure::WireSock => tr("WireSock etkin. WireSock bağlantısını kes.", "WireSock is active. Disconnect WireSock."),
         Failure::Nrpt => tr("Windows DNS politikası (NRPT) çakışıyor veya meşgul. Diğer VPN ve DNS uygulamalarını kontrol et.", "Windows DNS policy (NRPT) conflicts or is busy. Check other VPN and DNS applications."),
         Failure::Busy => friendly(io::ErrorKind::AlreadyExists),
         Failure::Protocol => tr(
-            "Uygulama ve hizmet sürümleri farklı. RouteLeap’i yeniden başlat veya güncelle.",
-            "Service version mismatch. Restart or update RouteLeap.",
+            "Panel ve hizmet sürümleri farklı. Kurulum durumunu kontrol et.",
+            "Panel and service versions differ. Check setup status.",
         ),
         Failure::Helper => tr(
             "RouteLeapService başlatılamadı. Kurulumu, Defender koruma geçmişini ve Kaspersky/ESET karantinasını kontrol et.",
@@ -1009,26 +1010,58 @@ fn failure_text(kind: io::ErrorKind, failure: Failure) -> &'static str {
             "Selected profile unavailable. Disconnect and check the saved profile.",
         ),
         Failure::ServiceStopped => tr(
-            "RouteLeap hizmeti durduruldu. Windows Hizmetler’den başlatıp yeniden dene.",
-            "RouteLeap service stopped. Start it in Windows Services and retry.",
+            "RouteLeap hizmeti durduruldu. Windows Hizmetler’de durumunu kontrol et.",
+            "RouteLeap service stopped. Check its status in Windows Services.",
         ),
         Failure::Storage => tr(
             "Bağlantı tercihi kaydedilemedi. Hesap izinlerini ve boş alanı kontrol et.",
             "Could not save the connection preference. Check account permissions and disk space.",
         ),
+        Failure::TunnelPort => tr("Tünel uç noktası yanıt vermedi. Ağı ve profili kontrol et.", "No tunnel endpoint reply. Check the network and profile."),
+        Failure::NetworkChange => tr("Ağ değişti. Bağlantının kararlı hâle gelmesini bekle.", "Network changed. Wait for the connection to settle."),
         Failure::Other => friendly(kind),
     }
 }
-// Never format an OS error, profile, target or path in the copyable report.
+
+fn fault_guidance(snapshot: Snapshot) -> String {
+    use std::fmt::Write;
+    let Some(cause) = presentation::current_fault(snapshot) else { return String::new() };
+    let action = |failure: Failure| support::connection_action(failure as u64, !EN.get());
+    let mut steps = String::new();
+    let recovery = presentation::recovery(snapshot);
+    let rollback = Failure::RollbackUnconfirmed;
+    let code = support::connection(cause as u64);
+    if recovery && cause != rollback && snapshot.reconciliation == Some(false) {
+        let _ = writeln!(steps, "{}: {code} · {}: {}", tr("İlk hata", "Original fault"),
+            tr("Geri alma", "Rollback"), support::connection(rollback as u64));
+        let _ = writeln!(steps, "{}: {}", tr("Önce", "First"), action(rollback));
+        let _ = writeln!(steps, "{}: {}", tr("Ardından", "Then"), action(cause));
+    } else {
+        let _ = writeln!(steps, "{code} · {}: {}", tr("Çözüm", "Next steps"), action(cause));
+    }
+    if recovery && snapshot.failure == Failure::Storage && cause != Failure::Storage {
+        let _ = writeln!(steps, "{}: {}", support::connection(Failure::Storage as u64), action(Failure::Storage));
+    }
+    steps
+}
+
+// Copy only fixed diagnostics and a real numeric OS code, never raw error text.
 fn failure_diagnostics(snapshot: Snapshot, now_ms: u64) -> String {
     let fault = snapshot.last_error.map_or_else(
         || tr("yok", "none").to_owned(),
         |(generation, at, kind, failure)| {
             let age = now_ms.saturating_sub(at) / 1000;
             format!(
-                "#{generation} · {age} {} · {}",
+                "#{generation} · {age} {} · {}\n{}",
                 tr("sn önce", "s ago"),
-                failure_text(kind, failure)
+                if matches!(failure, Failure::Cleanup | Failure::RollbackUnconfirmed)
+                    && snapshot.reconciliation == Some(true)
+                {
+                    tr("O denemede temizlik doğrulanamamıştı.", "Cleanup was unverified at the time.")
+                } else {
+                    failure_text(kind, failure)
+                },
+                support::connection_info(failure as u64, kind, snapshot.last_os_error)
             )
         },
     );
@@ -1037,19 +1070,42 @@ fn failure_diagnostics(snapshot: Snapshot, now_ms: u64) -> String {
         Some(false) => tr("Temizlik doğrulanamadı", "Cleanup unverified"),
         None => tr("Temizlik kontrol edilmedi", "Cleanup not checked"),
     };
-    format!(
+    let mut report = format!(
         "{}: {fault}\n{}: {cleanup}",
         tr(
             "Son başarısız denemenin ilk hatası",
             "Original fault of last failed attempt"
         ),
         tr("Kurtarma kontrolü", "Recovery check")
-    )
+    );
+    if snapshot.reconciliation == Some(false)
+        && !matches!(snapshot.last_error, Some((_, _, _, Failure::RollbackUnconfirmed)))
+    {
+        report.push_str(" · ");
+        report.push_str(&support::connection_reference(Failure::RollbackUnconfirmed as u64));
+    }
+    report
 }
 
 unsafe fn error(hwnd: HWND, e: io::Error) {
     unsafe {
         message(hwnd, failure_text(e.kind(), crate::daily::classify(&e)), MB_OK | MB_ICONERROR);
+    }
+}
+fn connection_message(e: &io::Error, failure: Failure) -> String {
+    let info = support::connection_info(failure as u64, e.kind(), e.raw_os_error());
+    format!("{}\n{}: {}\n{info}", failure_text(e.kind(), failure),
+        tr("Çözüm", "Next steps"), support::connection_action(failure as u64, !EN.get()))
+}
+
+fn connection_alert(e: &io::Error) -> Option<String> {
+    if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(1223) { return None; }
+    Some(connection_message(e, crate::daily::classify(e)))
+}
+
+unsafe fn connection_error(hwnd: HWND, e: io::Error) {
+    if let Some(alert) = connection_alert(&e) {
+        unsafe { message(hwnd, &alert, MB_OK | MB_ICONERROR); }
     }
 }
 unsafe fn slot(app: &App) -> u8 {
@@ -1136,13 +1192,16 @@ unsafe fn refresh(hwnd: HWND, app: &App) {
         if app.routes_page.get() && (app.route_view.get() != routeleap::routing::view_id() || doctor_changed) {
             update_routes(hwnd, app);
         }
+        let diagnostics_changed = previous.is_none_or(|s| s.last_error != snapshot.last_error
+            || s.last_os_error != snapshot.last_os_error || s.reconciliation != snapshot.reconciliation
+            || s.failure != snapshot.failure || presentation::current_fault(s) != presentation::current_fault(snapshot));
         if app.doctor_page.get() && app.report.borrow().is_none()
-            && (doctor_changed || previous.is_none_or(|s| s.session.health != snapshot.session.health)) {
+            && (doctor_changed || diagnostics_changed || previous.is_none_or(|s| s.session.health != snapshot.session.health)) {
             render_doctor(hwnd, app);
         }
         render_route_buttons(hwnd, app, routeleap::routing::learning(), app.saved_count.get());
-        let changed = previous.is_none_or(|s| s.state != snapshot.state || s.error != snapshot.error
-            || s.failure != snapshot.failure || s.wanted != snapshot.wanted || s.reconciliation != snapshot.reconciliation
+        let changed = diagnostics_changed || previous.is_none_or(|s| s.state != snapshot.state || s.error != snapshot.error
+            || s.wanted != snapshot.wanted
             || s.manually_stopped != snapshot.manually_stopped || s.retry_secs != snapshot.retry_secs
             || s.session.health != snapshot.session.health || s.checks != snapshot.checks || s.recent != snapshot.recent);
         if previous.is_none_or(|s| presentation::verified(s) != presentation::verified(snapshot)
@@ -1368,11 +1427,44 @@ unsafe fn doctor_status(hwnd: HWND, app: &App, snapshot: Snapshot, timing: &str)
     }
 }
 
+fn with_last_fault(mut summary: String, snapshot: Snapshot, now: u64) -> String {
+    let steps = fault_guidance(snapshot);
+    if !steps.is_empty() {
+        summary.insert_str(0, &steps.replace('\n', "\r\n"));
+    }
+    if snapshot.last_error.is_some() || snapshot.reconciliation == Some(false) {
+        summary.push_str("\r\n\r\n");
+        summary.push_str(&failure_diagnostics(snapshot, now).replace('\n', "\r\n"));
+    }
+    summary
+}
+
+fn doctor_snapshot(app: &App) -> Snapshot {
+    app.last.get().unwrap_or_else(|| app.engine.borrow().snapshot())
+}
+
 unsafe fn render_doctor(hwnd: HWND, app: &App) {
     unsafe {
         doctor_actions(hwnd, app);
         text(GetDlgItem(hwnd, DOCTOR_COPY as _), tr("Anonim özeti kopyala", "Copy anonymous summary"));
-        text(GetDlgItem(hwnd, DOCTOR_TEXT as _), &doctor_detail(app));
+        let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+        let snapshot = doctor_snapshot(app);
+        // A previous check can suggest connecting or retrying. While cleanup
+        // is unresolved show measurements, not that stale recommendation.
+        let summary = if !presentation::recovery(snapshot) {
+            doctor_detail(app)
+        } else if app.doctor_run.get().is_some()
+            && matches!(app.doctor_action.get(), DOCTOR | DOCTOR_NETWORK)
+            && doctor_problem(app).is_none() && app.doctor_job.borrow().is_none()
+        {
+            // Keep the completed service, policy and responder readings,
+            // but not DoctorRun's suggestion to connect for a tunnel check.
+            routeleap::doctor::message(EN.get())
+        } else {
+            snapshot.checks.description(EN.get())
+        };
+        let detail = with_last_fault(summary, snapshot, now);
+        text(GetDlgItem(hwnd, DOCTOR_TEXT as _), &detail);
     }
 }
 
@@ -1382,11 +1474,16 @@ unsafe fn doctor_actions(hwnd: HWND, app: &App) {
     let observing = routeleap::doctor::observing();
     let tunnel = app.last.get().is_some_and(|s| s.state == State::Active);
     let busy = app.doctor_job.borrow().is_some() || routeleap::doctor::checking();
+    let recovery = app.last.get().is_some_and(presentation::recovery);
     for (id, show) in [(DOCTOR_CANCEL, observing), (DOCTOR_RETRY, !observing),
                        (DOCTOR_NETWORK, !observing), (DOCTOR_TUNNEL, !observing && tunnel)] {
         unsafe {
             let control = GetDlgItem(hwnd, id as _);
             let enabled = id == DOCTOR_CANCEL || !busy;
+            if id == DOCTOR_RETRY {
+                text(control, if recovery { tr("Denetimi yinele", "Repeat check") }
+                    else { tr("Yeniden dene", "Run again") });
+            }
             if GetFocus() == control && (!diagnostics || !show || !enabled) {
                 SetFocus(GetDlgItem(hwnd, DOCTOR_TEXT as _));
             }
@@ -1537,7 +1634,71 @@ unsafe fn start_doctor(hwnd: HWND, app: &App, action: usize, target: Option<rout
     }
 }
 
-unsafe fn copy_summary(hwnd: HWND, report: Option<&str>) -> io::Result<()> {
+fn session_report(app: &App, snapshot: Snapshot, now_ms: u64, timeline: &str) -> String {
+    let s = snapshot.session;
+    let [p50, p95, p99, max] = s.ipc_in_us;
+    let state = presentation::title(snapshot);
+    let diagnostics = failure_diagnostics(snapshot, now_ms);
+    let steps = fault_guidance(snapshot);
+    let profile = app.active.get().is_some();
+    let saved = app.filled.get().contains(&true);
+    let action = presentation::action(snapshot, profile, saved);
+    let mut report = format!(
+        "RouteLeap {} · {state}\n{steps}{}\n{}: {action}\n{diagnostics}\n{}: {}\n\n{} ↑ / ↓ (B): {} / {}\n{}: {}\nUDP ↑ / ↓: {} / {}\n{}: {} / {}\n{}: {} / {}\n{}: {} / {}\nIPC ↓ p50 / p95 / p99 / max (µs): {}",
+        env!("CARGO_PKG_VERSION"),
+        presentation::timing(snapshot, std::time::SystemTime::now()),
+        tr("Ana ekran", "Home"),
+        tr("Oturum nesli", "Session generation"), snapshot.generation,
+        tr("Tünel", "Tunnel"), s.tx, s.rx,
+        tr("Tepe akış", "Peak flows"), s.peak_flows,
+        s.udp[0], s.udp[1],
+        tr("MTU üstü TCP / UDP", "Oversize TCP / UDP"), s.oversize[0], s.oversize[1],
+        tr("Düşen paket / IPC hatası", "Drops / IPC errors"), s.drops, s.ipc_errors,
+        tr("Yeniden bağlantı / el sıkışma", "Reconnects / rehandshakes"), s.reconnects, s.rekeys,
+        if max == 0 { tr("Örnek yok", "No samples").to_owned() }
+        else { format!("{p50} / {p95} / {p99} / {max}") },
+    );
+    report.push_str("\n\n");
+    report.push_str(presentation::detail(snapshot, profile, saved));
+    if snapshot.last_success.is_some() {
+        report.push_str(&format!("\n{}: #{}", tr("Son tünel doğrulamasının nesli", "Last tunnel proof generation"), snapshot.last_success_generation));
+    }
+    report.push_str(if profile { tr(
+        "\n\nYerel profil: seçili ve bu Windows hesabında saklı. Sağlayıcı kayıt durumu ayrıca doğrulanmadı.",
+        "\n\nLocal profile: selected and saved in this Windows account. Provider registration status has not been independently checked.",
+    ) } else { tr(
+        "\n\nYerel profil: seçili profil yok. Sağlayıcı kayıt durumu bilinmiyor.",
+        "\n\nLocal profile: none selected. Provider registration status is unknown.",
+    ) });
+    app.history.borrow().describe(&mut report);
+    let mut report = report.replace('\n', "\r\n");
+    for info in [s.health.description(EN.get()), snapshot.checks.description(EN.get())] {
+        report.push_str("\r\n\r\n");
+        report.push_str(&info);
+    }
+    report.push_str("\r\n\r\n");
+    report.push_str(timeline);
+    report
+}
+
+unsafe fn copy_diagnostics(hwnd: HWND, app: &App, now_ms: u64) -> io::Result<()> {
+    // Copy the displayed report unchanged. Only the shorter, anonymous Doctor
+    // summary needs its own diagnostics, including after a manual stop.
+    if let Some(report) = app.report.borrow().as_deref() {
+        return unsafe { copy_summary(hwnd, report) };
+    }
+    let summary = if app.doctor_job.borrow().is_some() {
+        "RouteLeap\r\nDoctor: starting".to_owned()
+    } else if let Some(problem) = doctor_problem(app) {
+        format!("RouteLeap {}\r\nDoctor: {problem:?}", env!("CARGO_PKG_VERSION"))
+    } else {
+        routeleap::doctor::summary()
+    };
+    let payload = with_last_fault(summary, doctor_snapshot(app), now_ms);
+    unsafe { copy_summary(hwnd, &payload) }
+}
+
+unsafe fn copy_summary(hwnd: HWND, report: &str) -> io::Result<()> {
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         System::{
@@ -1546,10 +1707,7 @@ unsafe fn copy_summary(hwnd: HWND, report: Option<&str>) -> io::Result<()> {
         },
     };
     unsafe {
-        let value = match report {
-            Some(report) => wide(report),
-            None => wide(&routeleap::doctor::summary()),
-        };
+        let value = wide(report);
         let memory = GlobalAlloc(GMEM_MOVEABLE, value.len() * size_of::<u16>());
         if memory.is_null() { return Err(io::Error::last_os_error()); }
         let ptr = GlobalLock(memory) as *mut u16;
@@ -1791,7 +1949,7 @@ unsafe fn connect(hwnd: HWND, app: &App) {
         app.discord.cancel();
         let result = app.engine.borrow_mut().start();
         if let Err(e) = result {
-            error(hwnd, e);
+            connection_error(hwnd, e);
         }
     }
 }
@@ -2181,7 +2339,7 @@ unsafe fn dispatch(hwnd: HWND, app: &App, launch: Launch) {
                 }
                 if let Err(e) = result {
                     show(hwnd);
-                    error(hwnd, e);
+                    connection_error(hwnd, e);
                 }
             }
             Request::FirstConnection => first_connection(hwnd, app),
@@ -2215,7 +2373,14 @@ unsafe fn manual_stop(hwnd: HWND, app: &App, emergency: bool) -> bool {
         }
         if let Err(e) = result {
             show(hwnd);
-            message(hwnd, failure_text(e.kind(), Failure::Storage), MB_OK | MB_ICONWARNING);
+            let snapshot = app.engine.borrow().snapshot();
+            let warning = if presentation::recovery(snapshot) {
+                let info = support::connection_info(Failure::Storage as u64, e.kind(), e.raw_os_error());
+                with_last_fault(info, snapshot, windows_sys::Win32::System::SystemInformation::GetTickCount64())
+            } else {
+                connection_message(&e, Failure::Storage)
+            };
+            message(hwnd, &warning, MB_OK | MB_ICONWARNING);
             return false;
         }
     }
@@ -2326,11 +2491,8 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
                 return false;
             }
             DOCTOR_COPY => {
-                let report = app.report.borrow();
-                let issue = doctor_problem(app).map(|problem|
-                    format!("RouteLeap {}\r\nDoctor: {problem:?}", env!("CARGO_PKG_VERSION")));
-                let pending = app.doctor_job.borrow().is_some().then_some("RouteLeap\r\nDoctor: starting");
-                let result = copy_summary(hwnd, report.as_deref().or(pending).or(issue.as_deref()));
+                let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+                let result = copy_diagnostics(hwnd, app, now);
                 text(GetDlgItem(hwnd, DOCTOR_COPY as _), if result.is_ok() {
                     tr("Kopyalandı · Tekrar kopyala", "Copied · Copy again")
                 } else { tr("Pano kullanılamıyor · Yeniden dene", "Clipboard unavailable · Retry") });
@@ -2551,71 +2713,9 @@ unsafe fn command(hwnd: HWND, app: &App, id: usize) -> bool {
             }
             HEALTH => {
                 routeleap::routing::request_sample();
-                let snapshot = app.engine.borrow_mut().snapshot();
-                let s = snapshot.session;
-                let [p50, p95, p99, max] = s.ipc_in_us;
-                let state = presentation::title(snapshot);
-                let diagnostics = failure_diagnostics(
-                    snapshot,
-                    windows_sys::Win32::System::SystemInformation::GetTickCount64(),
-                );
-                let action = presentation::action(
-                    snapshot,
-                    app.active.get().is_some(),
-                    app.filled.get().contains(&true),
-                );
-                let mut report = format!(
-                    "RouteLeap {} · {state}\n{}\n\n{} ↑ / ↓ (B): {} / {}\n{}: {}\nUDP ↑ / ↓: {} / {}\n{}: {} / {}\n{}: {} / {}\n{}: {} / {}\nIPC ↓ p50 / p95 / p99 / max (µs): {}",
-                    env!("CARGO_PKG_VERSION"),
-                    format_args!(
-                        "{}\n{}: {action}\n{diagnostics}\n{}: {}",
-                        presentation::timing(snapshot, std::time::SystemTime::now()),
-                        tr("Ana ekran", "Home"),
-                        tr("Oturum nesli", "Session generation"),
-                        snapshot.generation
-                    ),
-                    tr("Tünel", "Tunnel"),
-                    s.tx,
-                    s.rx,
-                    tr("Tepe akış", "Peak flows"),
-                    s.peak_flows,
-                    s.udp[0],
-                    s.udp[1],
-                    tr("MTU üstü TCP / UDP", "Oversize TCP / UDP"),
-                    s.oversize[0],
-                    s.oversize[1],
-                    tr("Düşen paket / IPC hatası", "Drops / IPC errors"),
-                    s.drops,
-                    s.ipc_errors,
-                    tr("Yeniden bağlantı / el sıkışma", "Reconnects / rehandshakes"),
-                    s.reconnects,
-                    s.rekeys,
-                    if max == 0 {
-                        tr("Örnek yok", "No samples").to_owned()
-                    } else {
-                        format!("{p50} / {p95} / {p99} / {max}")
-                    },
-                );
-                report.push_str("\n\n");
-                report.push_str(presentation::detail(snapshot, app.active.get().is_some(), app.filled.get().contains(&true)));
-                if snapshot.last_success.is_some() {
-                    report.push_str(&format!("\n{}: #{}", tr("Son tünel doğrulamasının nesli", "Last tunnel proof generation"), snapshot.last_success_generation));
-                }
-                report.push_str(if app.active.get().is_some() { tr(
-                    "\n\nYerel profil: seçili ve bu Windows hesabında saklı. Sağlayıcı kayıt durumu ayrıca doğrulanmadı.",
-                    "\n\nLocal profile: selected and saved in this Windows account. Provider registration status has not been independently checked.",
-                ) } else { tr(
-                    "\n\nYerel profil: seçili profil yok. Sağlayıcı kayıt durumu bilinmiyor.",
-                    "\n\nLocal profile: none selected. Provider registration status is unknown.",
-                ) });
-                app.history.borrow().describe(&mut report);
-                let mut report = report.replace('\n', "\r\n");
-                for info in [s.health.description(EN.get()), snapshot.checks.description(EN.get())] {
-                    report.push_str("\r\n\r\n");
-                    report.push_str(&info);
-                }
-                report.push_str("\r\n\r\n");
-                report.push_str(&crate::daily::timeline(EN.get()));
+                let snapshot = app.engine.borrow().snapshot();
+                let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+                let report = session_report(app, snapshot, now, &crate::daily::timeline(EN.get()));
                 show(hwnd);
                 doctor_page(hwnd, app, Some(report));
                 return false;
@@ -2803,7 +2903,6 @@ unsafe fn labels(hwnd: HWND) {
         (DOCTOR, tr("Bağlantı Doktoru", "Connection Doctor")),
         (DOCTOR_COPY, tr("Anonim teşhis özeti kopyala", "Copy anonymous diagnostic summary")),
         (DOCTOR_CANCEL, tr("Gözlemi iptal et", "Cancel observation")),
-        (DOCTOR_RETRY, tr("Yeniden dene", "Run again")),
         (DOCTOR_NETWORK, tr("Ağ testi…", "Network test…")),
         (DOCTOR_TUNNEL, tr("Tüneli sına", "Check tunnel")),
         (MAINTENANCE, tr("Onar / kaldır…", "Repair / remove…")),

@@ -2,7 +2,7 @@
 
 **Route one website through WireGuard without tunneling your entire browser.** Keep your game on its usual connection, or send a whole app through the tunnel. RouteLeap is a native Windows app written in Rust. It collects no analytics.
 
-**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/RouteLeap-0.4.3-Setup.exe)** · 7.91 MB · [Release notes for 0.4.3](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.3) · [Verify your download](#verify-your-download) · [Linux preview](#linux-preview) · [Windows error codes and troubleshooting (Turkish)](docs/errors.md)
+**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.4/RouteLeap-0.4.4-Setup.exe)** · 7.96 MB · [Release notes for 0.4.4](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.4) · [Verify your download](#verify-your-download) · [Linux preview](#linux-preview) · [Windows error codes and troubleshooting (Turkish)](docs/errors.md)
 
 <p align="center">
   <img src="docs/routeleap-windows.png" width="480" alt="RouteLeap for Windows before connecting, with Smart learning on and no saved routes">
@@ -66,6 +66,8 @@ When you drop a profile onto the panel, **Save** selects it without connecting, 
 
 Open **Connection Doctor** to check the service, the current session, DNS rules and local UDP and TCP replies. This works offline. The **Session report** shows the last tunnel check separately from Windows DNS and internet access.
 
+Setup and **Connection Doctor** show a suggested action alongside the error code, even offline. Follow the current warning first. An older code in the report does not mean the problem is still present.
+
 <details>
 <summary>Network tests and troubleshooting</summary>
 
@@ -78,9 +80,11 @@ A single failed site does not mean the connection is down. Use **Diagnose and re
 <details>
 <summary>Automatic retries, Windows startup and Discord</summary>
 
-After **Connect**, RouteLeap retries through an outage even when hidden. **Disconnect**, **Quit** and **Restore my internet** cancel future attempts across restarts. Sleep, updates and Windows shutdown do not. If temporary rule removal cannot be confirmed, recover first. RouteLeap will not start a service stopped by an administrator.
+After **Connect**, RouteLeap retries through an outage even when hidden. A pending retry can move forward when the network returns, available DNS servers change or the computer wakes. **Disconnect**, **Quit** and **Restore my internet** cancel future attempts across restarts. Sleep, updates and Windows shutdown do not. If temporary rule removal cannot be confirmed, recover first. RouteLeap will not start a service stopped by an administrator.
 
 The service starts with Windows. While disconnected, it stays idle without temporary DNS rules or an active packet driver. With **Start with Windows** enabled, signing back in to the same account reconnects the same profile if your last request was **Connect**. After a manual stop, only the panel starts. On first migration, an enabled `auto-login` with no saved decision uses the selected profile. Windows startup restrictions apply. RouteLeap will not substitute a different profile.
+
+If a routed Discord chat connection gets no initial reply or resets early, RouteLeap can try another verified address on the next connection to `discord.com` or `gateway.discord.gg`. This does not move a voice call or an established chat connection. It cannot fix a Discord outage or a channel permission issue.
 
 Optional Discord startup is off by default. If you use the supported desktop app, turn off Discord's own startup and enable **Settings → Start with Windows → Open Discord when the connection is ready**. If you last chose **Connect**, RouteLeap waits up to five minutes at sign-in for the tunnel, DNS and routing policy, then requests launch once. It does not test Discord connectivity or voice. To restore independent startup, use **Discord → User Settings → Windows Settings**.
 
@@ -103,7 +107,7 @@ RouteLeap encrypts profiles and saved rules locally with Windows DPAPI. Your DNS
 
 ## Verify your download
 
-Compare the installer hash with [SHA256SUMS for 0.4.3](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/SHA256SUMS). For older versions, use the manifest attached to that release.
+Compare the installer hash with [SHA256SUMS for 0.4.4](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.4/SHA256SUMS). For older versions, use the manifest attached to that release.
 
 Setup and RouteLeapService have no Windows publisher signature. SmartScreen may warn you, and managed devices may block installation. See [Windows download guidance](ANTIVIRUS.md).
 
@@ -111,7 +115,7 @@ Setup and RouteLeapService have no Windows publisher signature. SmartScreen may 
 <summary>PowerShell command and update checks</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.4.3-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.4.4-Setup.exe -Algorithm SHA256
 ```
 
 The panel checks GitHub for releases every 12 hours or on request. Enable beta releases in Settings to see pre-releases. **Update available** shows the installed and offered versions. Only **Download and install** starts the download. Before asking for administrator approval, RouteLeap verifies the Ed25519 signature on `SHA256SUMS` and the installer hash. These checks cover the update files and do not establish the Windows publisher's identity.
@@ -125,7 +129,7 @@ An update resumes an active connection with the same profile even if **Start wit
 
 For offline maintenance, open **Settings → Repair / remove**, run `Uninstall.exe` from the installation folder or use Windows **Installed apps** or **Programs and Features**. These options open the same maintenance tool. Updates and removal need administrator approval.
 
-If the panel won't open, choose **Restore my internet** in the maintenance tool. If the tool is missing or outdated, run the verified 0.4.3 installer. After recovering an interrupted operation, reopen Setup and choose the intended action again. If an interrupted 0.4.2 operation requires the original tool, put the verified `RouteLeap-0.4.2-Setup.exe` next to the 0.4.3 installer. Don't delete unknown files.
+If the panel won't open, choose **Restore my internet** in the maintenance tool. If the tool is missing or outdated, run the verified 0.4.4 installer. After recovering an interrupted operation, reopen Setup and choose the intended action again. If an interrupted 0.4.2 operation requires the original tool, put the verified `RouteLeap-0.4.2-Setup.exe` next to the 0.4.4 installer. Don't delete unknown files.
 
 **Uninstall → Remove completely** removes the app and service along with this account's saved profiles, settings, routes and verified installation backups. To retain your data, choose **Uninstall and keep profiles and settings**. Original imports, other accounts and items of uncertain ownership are left alone. Check the final report for retained items and any required restart.
 

@@ -1,6 +1,6 @@
 [package]
 name = "routeleap"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.101"
 license = "AGPL-3.0-only"

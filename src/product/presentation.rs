@@ -8,11 +8,32 @@ pub(super) fn idle(state: State) -> bool {
 }
 
 pub(super) fn recovery(snapshot: Snapshot) -> bool {
+    if snapshot.reconciliation == Some(false) {
+        return matches!(snapshot.state, State::Off | State::Failed | State::Blocked | State::Waiting | State::Retrying);
+    }
     matches!(snapshot.state, State::Blocked | State::Failed)
-        && (matches!(
-            snapshot.failure,
-            Failure::Cleanup | Failure::RollbackUnconfirmed
-        ) || (snapshot.failure == Failure::Storage && snapshot.reconciliation == Some(false)))
+        && matches!(snapshot.failure, Failure::Cleanup | Failure::RollbackUnconfirmed)
+}
+
+// A retained diagnostic can outlive its failed attempt. Only promote an
+// outstanding fault to the top of Home, Doctor and the session report.
+pub(super) fn current_fault(snapshot: Snapshot) -> Option<Failure> {
+    if recovery(snapshot) {
+        return Some(match snapshot.last_error {
+            Some((_, _, _, cause)) => cause,
+            None if snapshot.failure == Failure::Other => Failure::RollbackUnconfirmed,
+            None => snapshot.failure,
+        });
+    }
+    if !matches!(snapshot.state, State::Failed | State::Blocked | State::Retrying | State::Waiting)
+        || snapshot.error == Some(io::ErrorKind::Interrupted) {
+        return None;
+    }
+    if snapshot.error.is_some() || snapshot.failure != Failure::Other {
+        Some(snapshot.failure)
+    } else {
+        None
+    }
 }
 
 fn paused(snapshot: Snapshot) -> bool {
@@ -102,6 +123,7 @@ pub(super) fn detail(snapshot: Snapshot, profile: bool, saved: bool) -> &'static
             "Durdurma kararı kaydedilemedi ve temizlik doğrulanamadı. İnternetimi geri getir’i seç.",
             "Stop preference not saved and cleanup unverified. Select Restore my internet.",
         ),
+        _ if recovery(snapshot) => failure_text(io::ErrorKind::Other, Failure::Cleanup),
         State::Off if snapshot.checks.cleanup == Some(true) => match () {
             _ if snapshot.checks.problem()
                 || snapshot.checks.mixed
@@ -176,7 +198,7 @@ pub(super) fn detail(snapshot: Snapshot, profile: bool, saved: bool) -> &'static
             "Waiting for the selected profile. No other profile will be used.",
         ),
         State::Waiting | State::Retrying if unscheduled(snapshot) && snapshot.failure == Failure::Other => tr(
-            "Yeni deneme planlanmadı. Ağı kontrol edip Şimdi dene’yi seç.", "No retry scheduled. Check the network and select Try now.",
+            "Yeni deneme planlanmadı. Ağ bağlantısını kontrol et.", "No retry scheduled. Check the network connection.",
         ),
         State::Waiting | State::Retrying if snapshot.error.is_none() && snapshot.failure == Failure::Other => tr(
             "Bağlantı otomatik olarak yeniden denenecek.", "The connection will be retried automatically.",

@@ -2,13 +2,13 @@
   <img src="docs/routeleap.png" width="420" alt="RouteLeap">
 </p>
 
-# RouteLeap 0.4.3
+# RouteLeap 0.4.4
 
 **Hangi uygulama ve sitelerin WireGuard kullanacağını seçin. Diğer bağlantılarınız kendi hattınızdan devam etsin.**
 
 Windows x64 için Rust ile geliştirildi · Kullanım istatistiği toplamaz · [English](README.md) · [AGPL-3.0](LICENSE)
 
-**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/RouteLeap-0.4.3-Setup.exe)** · 7,91 MB · [v0.4.3](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.3) · [İndirmeyi doğrula](#dogrulama) · [Hata kodları ve çözümleri](docs/errors.md)
+**[Windows x64 için indir](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.4/RouteLeap-0.4.4-Setup.exe)** · 7,96 MB · [v0.4.4](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.4) · [İndirmeyi doğrula](#dogrulama) · [Hata kodları ve çözümleri](docs/errors.md)
 
 [Ubuntu Desktop 24.04 x64 için Linux ön sürümü](https://github.com/ihsanfd/RouteLeap/releases/tag/linux-v0.4.3-preview.1) · [Linux kurulumu ve kurtarma](https://github.com/ihsanfd/RouteLeap/blob/linux-v0.4.3-preview.1/linux/README.md#türkçe)
 
@@ -34,7 +34,11 @@ Bir WireGuard profiline ihtiyacınız var. RouteLeap hazır VPN sunucusu veya he
 
 ### Bağlantıyı sürdürme
 
-**Bağlan** sonrasında ağ kesilirse RouteLeap panel gizliyken de yeniden dener. **Bağlantıyı kes**, **Çıkış** veya **İnternetimi geri getir** bu isteği sonraki oturumlar için de iptal eder. Pencereyi gizlemek, uyku, güncelleme ve Windows’u kapatmak iptal değildir. Yönetici tarafından durdurulmuş hizmeti uygulama açmaz.
+**Bağlan** sonrasında ağ kesilirse RouteLeap panel gizliyken de yeniden dener. Ağ geri geldiğinde, kullanılabilir DNS sunucuları değiştiğinde veya bilgisayar uyandığında bekleyen deneme öne alınabilir. **Bağlantıyı kes**, **Çıkış** veya **İnternetimi geri getir** bu isteği sonraki oturumlar için de iptal eder. Pencereyi gizlemek, uyku, güncelleme ve Windows’u kapatmak iptal değildir. Yönetici tarafından durdurulmuş hizmeti uygulama açmaz.
+
+RouteLeap üzerinden yönlendirilen Discord sohbet bağlantısı ilk yanıtı alamazsa veya başta kesilirse, RouteLeap bir sonraki bağlantıda `discord.com` ya da `gateway.discord.gg` için doğrulanmış başka bir adresi deneyebilir. Sesli görüşmenin ve açık sohbet bağlantılarının yolu değişmez. Discord kesintileri veya kanal izinleri bu yolla düzeltilemez.
+
+Kurucu ve **Bağlantı Doktoru**, hata koduyla birlikte çevrimdışı uygulayabileceğiniz bir adım gösterir. Önce güncel uyarıyı izleyin. Geçmişteki bir kod sorunun sürdüğü anlamına gelmez.
 
 Erişim kesilirse panelden veya tepsi menüsünden **İnternetimi geri getir**’i seçin. **Ctrl+Alt+F10** yalnızca panel çalışırken ve Windows kısayolu kaydettiyse kullanılabilir. Kurtarma, geçici RouteLeap kurallarının kaldırıldığını denetler. Windows ağ ayarlarını sıfırlamaz ve internetin geri geldiğini varsaymaz. Güvenle geri alınmış geçici hazırlık hatalarında yeniden denenir. Etkin kuralın kaldırıldığı doğrulanamazsa önce kurtarma gerekir. Normal erişimi korumak için duraklatıldıysa **Bağlantı Doktoru**’nu inceleyin.
 
@@ -54,7 +58,7 @@ Hizmet Windows ile başlar. Bağlantı kesildiğinde paket sürücüsü ve geçi
 
 Güncelleme, açık bağlantıyı **Windows ile başlat** kapalıyken de aynı profille sürdürür. Elle durdurulan bağlantıyı açmaz. Güncelleme başarısız olursa **Tekrar kontrol et** sürüm listesini yeniler. İndirmek için sürümü yeniden onaylayın.
 
-**Çevrimdışı bakım:** Kurulum klasöründeki `Uninstall.exe`, **Ayarlar → Onar / kaldır**, Windows **Yüklü uygulamalar** ve **Programlar ve Özellikler** aynı korumalı bakım aracını açar. İndirilen kurucuya veya internete gerek yoktur. Panel açılmıyorsa **İnternetimi geri getir**’i seçebilirsiniz. Araç eksikse veya kurulum eskiyse doğrulanmış 0.4.3 kurucusunu açın. Yarım işlem kurtarıldıysa kurucuyu yeniden açıp asıl işleminizi seçin. Yarım kalan bir 0.4.2 işleminde bakım aracının aslı istenirse, doğrulanmış `RouteLeap-0.4.2-Setup.exe` dosyasını 0.4.3 kurucusunun yanına koyun. Bilinmeyen dosyaları silmeyin.
+**Çevrimdışı bakım:** Kurulum klasöründeki `Uninstall.exe`, **Ayarlar → Onar / kaldır**, Windows **Yüklü uygulamalar** ve **Programlar ve Özellikler** aynı korumalı bakım aracını açar. İndirilen kurucuya veya internete gerek yoktur. Panel açılmıyorsa **İnternetimi geri getir**’i seçebilirsiniz. Araç eksikse veya kurulum eskiyse doğrulanmış 0.4.4 kurucusunu açın. Yarım işlem kurtarıldıysa kurucuyu yeniden açıp asıl işleminizi seçin. Yarım kalan bir 0.4.2 işleminde bakım aracının aslı istenirse, doğrulanmış `RouteLeap-0.4.2-Setup.exe` dosyasını 0.4.4 kurucusunun yanına koyun. Bilinmeyen dosyaları silmeyin.
 
 **Kaldır → Tamamen kaldır**, uygulama ve hizmetin yanı sıra bu hesaptaki kayıtlı profilleri, ayarları, yolları ve doğrulanan kurulum yedeklerini de siler. Verilerinizi saklamak için **Profilleri ve ayarları koruyarak kaldır**’ı seçin. İçe aktardığınız özgün dosyalar, diğer hesaplar ve sahipliği doğrulanamayan öğeler silinmez. Son ekranda kalan öğeleri ve varsa yeniden başlatma gereğini kontrol edin.
 
@@ -72,7 +76,7 @@ Profiller ve kayıtlı kurallar Windows DPAPI ile yerel olarak şifrelenir. Rout
 
 ## İndirmeyi doğrulama
 
-Kurucunun dosya özetini [0.4.3 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
+Kurucunun dosya özetini [0.4.4 sürümünün SHA256SUMS dosyasıyla](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.4/SHA256SUMS) karşılaştırın. Eski bir sürüm için o sürümle yayımlanan dosyayı kullanın.
 
 Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen uyarı verebilir, kuruluşunuzun politikaları kurulumu engelleyebilir. [Windows indirme rehberi](ANTIVIRUS.md)
 
@@ -80,7 +84,7 @@ Kurucu ve RouteLeapService, Windows yayıncı imzası taşımıyor. SmartScreen 
 <summary>PowerShell komutu ve güncelleme kontrolleri</summary>
 
 ```powershell
-Get-FileHash .\RouteLeap-0.4.3-Setup.exe -Algorithm SHA256
+Get-FileHash .\RouteLeap-0.4.4-Setup.exe -Algorithm SHA256
 ```
 
 Panel 12 saatte bir veya isteğiniz üzerine GitHub’daki sürümleri kontrol eder. Ön sürümleri görmek için Ayarlar’da beta sürümlerini etkinleştirin. **Güncelleme var** kurulu ve yeni sürümü gösterir. İndirme yalnız **İndir ve kur**’u seçince başlar. RouteLeap yönetici onayı istemeden önce `SHA256SUMS` dosyasının Ed25519 imzasını ve kurucunun özetini doğrular. Bu kontroller Windows yayıncısının kimliğini kanıtlamaz.

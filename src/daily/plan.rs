@@ -7,6 +7,14 @@ use std::{io, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::SystemTime};
 const BACKOFF: [u64; 7] = [1, 2, 4, 8, 15, 30, 60];
 const STABLE: u64 = 30_000;
 
+// Local Windows hint and effective resolver configuration, never a probe or
+// evidence of tunnel health. Only a waiting controller compares these keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Link {
+    Offline,
+    Online(u64),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Gate {
     #[default]
@@ -23,9 +31,9 @@ pub(super) enum Gate {
 #[derive(Clone, Copy)]
 pub(super) struct Fault {
     pub kind: io::ErrorKind,
+    pub os: Option<i32>,
     pub failure: Failure,
     pub state: State,
-    pub port: bool,
     pub cleanup: bool,
 }
 
@@ -56,11 +64,15 @@ impl Fault {
     pub fn blocked(kind: io::ErrorKind, failure: Failure) -> Self {
         Self {
             kind,
+            os: None,
             failure,
             state: State::Blocked,
-            port: false,
             cleanup: false,
         }
+    }
+
+    pub fn blocked_error(error: &io::Error, failure: Failure) -> Self {
+        Self { os: error.raw_os_error(), ..Self::blocked(error.kind(), failure) }
     }
 
     pub fn after_cleanup(self, reconciliation: Option<bool>) -> Self {
@@ -100,6 +112,13 @@ pub(super) struct Attempt {
 impl Attempt {
     pub fn cancelled(&self) -> bool { self.stop.load(Ordering::Acquire) }
 
+    // A cancelled worker may return a pipe or network error while draining.
+    // Only a separate safety or cleanup fault belongs in the report and journal.
+    pub fn reportable(&self, fault: Fault) -> bool {
+        !self.cancelled() || fault.cleanup || fault.failure.hold().is_some()
+            || fault.failure == Failure::DnsActivation
+    }
+
     pub fn preflight(&mut self, verify: impl FnOnce(bool) -> io::Result<()>) -> Result<bool, Fault> {
         if self.gate != Gate::Reconcile { return Ok(false); }
         verify(self.repair).map_err(|e| {
@@ -108,7 +127,7 @@ impl Attempt {
             } else {
                 Failure::Cleanup
             };
-            Fault::blocked(e.kind(), failure)
+            Fault::blocked_error(&e, failure)
         })?;
         // This gate concerned the previous worker. A failure while draining the
         // new worker must get its own single reconciliation, even after Stop.
@@ -141,6 +160,7 @@ pub(super) struct Plan {
     pub due: Option<u64>,
     pub source: Option<Resume>,
     pub routes: Option<Routes>,
+    pub link: Option<Link>,
     target: Option<Target>,
     hold: Option<Hold>,
     active: Option<Arc<AtomicBool>>,
@@ -231,14 +251,16 @@ impl Plan {
         let Some(stop) = &self.active else {
             return self.wake(now, false);
         };
-        if self.view.state == State::Stopping || stop.swap(true, Ordering::AcqRel) {
-            return false;
+        if self.view.state == State::Stopping {
+            // A worker already draining on its own still owns its result.
+            // Retain the wake without disguising a failure as cancellation.
+            return !stop.load(Ordering::Acquire) && self.expedite(now);
         }
+        if stop.swap(true, Ordering::AcqRel) { return false; }
         self.revoke_readiness();
         self.outage.get_or_insert(now);
         self.view.state = State::Stopping;
-        self.due = Some(now.saturating_add(250));
-        true
+        self.expedite(now)
     }
 
     pub fn cancel(&mut self, manual: bool) {
@@ -251,6 +273,7 @@ impl Plan {
         self.revoke_readiness();
         self.target = None;
         self.routes = None;
+        self.link = None;
         self.source = None;
         self.due = None;
         self.outage = None;
@@ -334,11 +357,18 @@ impl Plan {
             return;
         }
         if !clean {
+            // A manual restore is still recovery of the failed attempt, not
+            // another connection. A clean intervening session breaks that link.
+            if self.view.last_error.is_none_or(|(id, ..)| {
+                self.gate != Gate::Reconcile && id != self.view.generation
+            }) {
+                self.view.last_os_error = None;
+                self.view.last_error = Some((self.view.generation, now, io::ErrorKind::Other, Failure::Cleanup));
+            }
             self.gate = Gate::Reconcile;
             self.view.state = State::Failed;
             self.view.failure = Failure::Cleanup;
             self.view.error = Some(io::ErrorKind::Other);
-            self.view.last_error = Some((self.view.generation, now, io::ErrorKind::Other, Failure::Cleanup));
         } else {
             self.view.state = State::Off;
             self.view.error = None;
@@ -363,20 +393,40 @@ impl Plan {
         true
     }
 
+    pub fn monitoring(&self) -> bool {
+        self.gate == Gate::Open && self.link.is_some()
+            && matches!(self.view.state, State::Waiting | State::Retrying)
+    }
+
+    pub fn observed(&mut self, now: u64, changed_route: bool, link: Link) -> bool {
+        if !self.monitoring() { return false; }
+        let changed = self.link.replace(link) != Some(link);
+        // An empty list or failed enumeration isn't recovery. Remember the
+        // gap so the same usable resolver returning is still a useful edge.
+        matches!(link, Link::Online(1..)) && (changed_route || changed) && self.wake(now, false)
+    }
+
+    // Keep the first deadline in a burst. A different change just after that
+    // retry belongs to the next slot, not to the full outage backoff.
+    fn expedite(&mut self, now: u64) -> bool {
+        let earliest = self.last_wake.map_or(0, |t| t.saturating_add(1_000));
+        let due = now.saturating_add(250).max(earliest);
+        if self.due.is_some_and(|t| t <= due) { return false; }
+        self.last_wake = Some(due);
+        self.due = Some(due);
+        true
+    }
+
     pub fn wake(&mut self, now: u64, user: bool) -> bool {
         if !self.view.wanted || self.active.is_some() || self.exit { return false; }
         if user {
             self.repair = self.gate == Gate::Reconcile;
             if self.gate == Gate::Paused { self.gate = Gate::Open; }
             self.due = Some(now);
+            true
         } else {
-            if self.gate != Gate::Open || self.last_wake.is_some_and(|t| now.saturating_sub(t) < 1000) {
-                return false;
-            }
-            self.last_wake = Some(now);
-            self.due = self.due.map(|t| t.min(now.saturating_add(250)));
+            self.gate == Gate::Open && self.due.is_some() && self.expedite(now)
         }
-        true
     }
 
     pub fn begin(&mut self, now: u64) -> Option<Attempt> {
@@ -384,6 +434,10 @@ impl Plan {
             return None;
         }
         self.due = None;
+        // A callback during preflight must not compare the new attempt with
+        // the old owner's path. Admission establishes a fresh baseline.
+        self.routes = None;
+        self.link = None;
         self.view.generation = self.view.generation.wrapping_add(1);
         // A running recheck no longer has a countdown, but isn't a terminal
         // block either. Keep the Check gate until local admission succeeds.
@@ -418,12 +472,13 @@ impl Plan {
         true
     }
 
-    pub fn admitted(&mut self, attempt: &Attempt, routes: Routes) -> bool {
+    pub fn admitted(&mut self, attempt: &Attempt, routes: Routes, resolver_key: u64) -> bool {
         if !self.current(attempt) {
             return false;
         }
         self.source = None;
         self.routes = Some(routes);
+        self.link = Some(Link::Online(resolver_key));
         self.hold = None;
         self.gate = Gate::Open;
         self.view.state = State::Starting;
@@ -472,10 +527,12 @@ impl Plan {
         let fault = fault.map(|f| f.after_cleanup(attempt.reconciliation));
         let cleanup = fault.filter(|f| matches!(f.failure, Failure::Cleanup | Failure::RollbackUnconfirmed));
         let safety = fault.is_some_and(|f| f.failure.hold().is_some());
-        if let Some(f) = original
-            && (!attempt.cancelled() || safety || attempt.reconciliation.is_some())
-        {
-            self.view.last_error = Some((attempt.id, now, f.kind, f.failure));
+        if let Some(f) = original && attempt.reportable(f) {
+            // A failed preflight rechecks the old worker, not a new connection.
+            if attempt.gate != Gate::Reconcile || self.view.last_error.is_none() {
+                self.view.last_os_error = f.os;
+                self.view.last_error = Some((attempt.id, now, f.kind, f.failure));
+            }
             self.view.reconciliation = attempt.reconciliation;
         }
         // Even a cancelled old generation may report failed cleanup. It cannot
@@ -504,11 +561,14 @@ impl Plan {
             return;
         }
         let Some(f) = fault else { self.cancel(false); return };
+        // The tunnel can observe a scoped resolver replacement without any
+        // route notification. Repeated identical failures still back off.
+        let new_path = f.failure == Failure::NetworkChange && self.view.failure != f.failure;
         self.view.state = f.state;
         self.view.error = Some(f.kind);
         self.view.failure = f.failure;
         self.outage.get_or_insert(now);
-        self.port = if f.port { (self.port + 1) % 4 } else { 0 };
+        self.port = if f.failure == Failure::TunnelPort { (self.port + 1) % 4 } else { 0 };
         if matches!(f.failure, Failure::Access | Failure::HttpsAccess | Failure::Uncertain) {
             self.gate = Gate::Paused;
             self.hold = f.failure.hold();
@@ -516,15 +576,18 @@ impl Plan {
             self.due = None;
             return;
         }
-        let wait = if f.state == State::Blocked {
+        if f.state == State::Blocked {
             self.gate = Gate::Check;
-            15_000
-        } else {
-            self.gate = Gate::Open;
-            let base = BACKOFF[self.tier] * 1000;
-            self.tier = (self.tier + 1).min(BACKOFF.len() - 1);
-            (base - base / 20 + jitter % (base / 10 + 1)).min(60_000)
-        };
-        self.due = Some(now.saturating_add(wait));
+            self.due = Some(now.saturating_add(15_000));
+            return;
+        }
+        self.gate = Gate::Open;
+        let base = BACKOFF[self.tier] * 1000;
+        self.tier = (self.tier + 1).min(BACKOFF.len() - 1);
+        let wait = (base - base / 20 + jitter % (base / 10 + 1)).min(60_000);
+        let retry = now.saturating_add(wait);
+        // Only a transient outcome can retain a wake received during teardown.
+        self.due = Some(self.due.map_or(retry, |pending| pending.min(retry)));
+        if new_path { self.expedite(now); }
     }
 }

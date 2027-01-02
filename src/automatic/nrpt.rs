@@ -109,15 +109,18 @@ function Remove-Selected {
             if ($deadline.ElapsedMilliseconds -ge $effectiveWaitMs) { throw 'Ambiguous effective loopback root remains' }
             Start-Sleep -Milliseconds 100
         }
-        $final=@(Get-DnsClientNrptRule)
-        if (@(Select-Rollback $final $tag).Count -or
-            @($final | Where-Object { Points-To-Resolver $_ }).Count) {
-            throw 'NRPT ownership changed during release'
-        }
     } finally {
         # Preserve the existing post-mutation refresh, after policy convergence.
         # An inspection or a repeated cleanup must not flush the machine cache.
         if ($changed) { Clear-DnsClientCache }
+    }
+    # The refresh itself can overlap a policy update. Neither the old local
+    # inventory nor a pre-refresh effective read certifies final release.
+    $final=@(Get-DnsClientNrptRule)
+    if (@(Select-Rollback $final $tag).Count -or
+        @($final | Where-Object { Points-To-Resolver $_ }).Count -or
+        @(Effective-Loopback).Count) {
+        throw 'NRPT ownership changed during release'
     }
     return $changed
 }
@@ -153,6 +156,17 @@ function Check-Active {
 }
 "#;
 
+const ARM_ROOT: &str = r#"
+function Add-Root($stop) {
+    if ($stop.WaitOne(0)) { throw 'Stopping' }
+    Add-DnsClientNrptRule -Namespace '.' -NameServers '127.0.0.1' -Comment $tag | Out-Null
+    # The guardian drains this child before removal. Cancellation wins over
+    # a simultaneous subscription, including a stop during the provider call.
+    $events=[Threading.WaitHandle[]]@($stop,$watching)
+    if (!$added.Set() -or [Threading.WaitHandle]::WaitAny($events,3000) -ne 1) { throw 'Guardian unavailable' }
+}
+"#;
+
 const INSTALL_AUTO: &str = r#"
 function Snapshot($rules) {
     foreach ($rule in $rules) {
@@ -176,12 +190,7 @@ $before=@(Get-DnsClientNrptPolicy -Effective)
 Check-Namespaces ($local + $before) $false
 $baseline=@(Snapshot $before)
 $stop=[Threading.EventWaitHandle]::OpenExisting('Global\RouteLeap.Packet.EmergencyStop')
-try {
-    if ($stop.WaitOne(0)) { throw 'Stopping' }
-    Add-DnsClientNrptRule -Namespace '.' -NameServers '127.0.0.1' -Comment $tag | Out-Null
-} finally { $stop.Dispose() }
-# The guardian subscribes after our own write but before either final read.
-if (!$added.Set() -or !$watching.WaitOne(3000)) { throw 'Guardian unavailable' }
+try { Add-Root $stop } finally { $stop.Dispose() }
 Check-Active
 $remaining=@(Snapshot @($after | Where-Object { @($_.Namespace) -cnotcontains '.' }))
 $baseline=@($baseline | Sort-Object -CaseSensitive)
@@ -511,7 +520,7 @@ impl Rules {
 $lock=[Threading.Mutex]::OpenExisting('Global\RouteLeap.Automatic')
 $added=[Threading.EventWaitHandle]::OpenExisting('{added}')
 $watching=[Threading.EventWaitHandle]::OpenExisting('{watching}')
-{VERIFY}{INSTALL_AUTO}"#
+{VERIFY}{ARM_ROOT}{INSTALL_AUTO}"#
         ));
         let deadline = Instant::now() + Duration::from_secs(3);
         rules.pending = Some((spawn(&script)?, deadline));

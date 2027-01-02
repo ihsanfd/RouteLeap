@@ -12,14 +12,14 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            CreateFontW, DC_BRUSH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+            COLOR_BTNFACE, CreateFontW, DC_BRUSH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
             DrawFocusRect, DrawTextW, FillRect, GetStockObject, HDC, HFONT, SelectObject,
             SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT, UpdateWindow,
             GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, InvalidateRect,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS},
+            Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, EM_SETSEL, ODS_DISABLED, ODS_FOCUS},
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
                 AdjustWindowRectExForDpi, SetProcessDpiAwarenessContext,
@@ -310,12 +310,12 @@ pub(super) fn reason(e: &io::Error) -> &'static str {
     match (e.raw_os_error(), e.kind()) {
         (Some(1062), _) => tr("Hizmet durdurulmuş. Güncellemeden önce hizmet durumunu denetleyin.", "Service stopped. Check the service before updating."),
         (Some(32 | 33 | 1053 | 1061 | 1072 | 1224), _) | (_, ResourceBusy | TimedOut | WouldBlock) =>
-            tr("Uygulama veya hizmet meşgul. Açık iletişim kutularını kapatıp yeniden deneyin.", "Application or service busy. Close open dialogs and retry."),
-        (Some(112), _) => tr("Yeterli disk alanı yok. Yer açıp yeniden deneyin.", "Insufficient disk space. Free space and retry."),
+            tr("Uygulama veya hizmet meşgul. Açık iletişim kutularını kapatıp işlemin bitmesini bekleyin.", "Application or service busy. Close open dialogs and wait for the operation to finish."),
+        (Some(112), _) => tr("Yeterli disk alanı yok. Sistem diskinde yer açın.", "Insufficient disk space. Free space on the system drive."),
         (_, PermissionDenied) => tr("Erişim reddedildi. Etkin hesabı ve yönetici iznini denetleyin.", "Access denied. Check the interactive account and administrator permissions."),
         (_, AlreadyExists) => tr("Başka bir işlem veya sahipliği farklı bir öğe var. Kurulumu kapatıp durumu yeniden denetleyin.", "Another operation or unrelated item conflicts. Close setup and check again."),
         (_, InvalidData) => tr("Dosya, kurulum kaydı veya sahiplik doğrulanamadı. Güvenilir çevrimdışı kurucuyu açın.", "File, receipt or ownership could not be verified. Open the trusted offline installer."),
-        (_, NotFound) => tr("Gerekli öğe eksik. Güvenilir çevrimdışı kurucuyla onarın.", "Required item missing. Repair with the trusted offline installer."),
+        (_, NotFound) => tr("Gerekli öğe eksik. Doğrulanmış çevrimdışı kurucuda kurulum durumuna bakın.", "Required item missing. Check installation status in the verified offline installer."),
         _ => tr("İşlem tamamlanamadı. Kurucuyu yeniden açıp durumu denetleyin.", "Operation incomplete. Reopen setup and review the current state."),
     }
 }
@@ -327,11 +327,136 @@ impl std::fmt::Display for Failure {
 }
 impl std::error::Error for Failure {}
 
+const FAILURE_CLASS: *const u16 = w!("RouteLeapSetupFailure");
+const FAILURE_EDIT: usize = 201;
+const FAILURE_COPY: usize = 202;
+
+unsafe extern "system" fn failure_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_COMMAND && wp & 0xffff == FAILURE_COPY {
+            let edit = GetDlgItem(hwnd, FAILURE_EDIT as _);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            SendMessageW(edit, WM_COPY, 0, 0);
+            SetFocus(edit);
+            return 0;
+        }
+        if msg == WM_CLOSE || (msg == WM_COMMAND && matches!((wp & 0xffff) as i32, IDOK | IDCANCEL)) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if msg == WM_NCDESTROY {
+            let font = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HFONT;
+            if !font.is_null() { DeleteObject(font); }
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+// A scrollable, selectable edit keeps both codes and guide links accessible.
+unsafe fn failure_window(message: &str) -> io::Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        static REGISTERED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(failure_proc), hInstance: GetModuleHandleW(null()),
+                lpszClassName: FAILURE_CLASS, hbrBackground: (COLOR_BTNFACE + 1) as _,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                ..zeroed()
+            };
+            RegisterClassW(&class) != 0
+        });
+        if !*REGISTERED { return Err(io::Error::last_os_error()); }
+        let dpi = GetDpiForSystem().max(96) as i32;
+        let mut work = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let scale = |v: i32| v * dpi / 96;
+        let width = scale(640).min(work.right - work.left);
+        let height = scale(480).min(work.bottom - work.top);
+        let hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, FAILURE_CLASS, w!("RouteLeap"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            work.left + (work.right - work.left - width) / 2,
+            work.top + (work.bottom - work.top - height) / 2, width, height,
+            null_mut(), null_mut(), instance, null());
+        if hwnd.is_null() { return Err(io::Error::last_os_error()); }
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        // Keep the buttons and several lines of advice visible even when
+        // the work area is smaller than the requested high-DPI dialog.
+        let dpi = dpi.min(client.right * 96 / 400).min(client.bottom * 96 / 260).max(1);
+        let scale = |v: i32| v * dpi / 96;
+        let margin = scale(16);
+        let hint_height = scale(36);
+        let button_height = scale(32);
+        let edit_top = margin + hint_height;
+        let button_top = client.bottom - margin - button_height;
+        let hint = text(tr("Metni seçip Ctrl+C ile kopyalayabilirsiniz.",
+            "Select the text and press Ctrl+C to copy."));
+        let content = text(&message.replace('\n', "\r\n"));
+        let label = CreateWindowExW(0, w!("STATIC"), hint.as_ptr(), WS_CHILD | WS_VISIBLE,
+            margin, margin, client.right - 2 * margin, hint_height,
+            hwnd, null_mut(), instance, null());
+        let edit = CreateWindowExW(WS_EX_CLIENTEDGE, w!("EDIT"), content.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE as u32
+                | ES_READONLY as u32 | ES_AUTOVSCROLL as u32,
+            margin, edit_top, client.right - 2 * margin, button_top - margin - edit_top,
+            hwnd, FAILURE_EDIT as _, instance, null());
+        let copy = CreateWindowExW(0, w!("BUTTON"), text(tr("Tümünü kopyala", "Copy all")).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP, margin, button_top, scale(160), button_height,
+            hwnd, FAILURE_COPY as _, instance, null());
+        let close = CreateWindowExW(0, w!("BUTTON"), text(tr("Kapat", "Close")).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            client.right - margin - scale(100), button_top, scale(100), button_height,
+            hwnd, IDOK as _, instance, null());
+        if label.is_null() || edit.is_null() || copy.is_null() || close.is_null() {
+            let error = io::Error::last_os_error();
+            DestroyWindow(hwnd);
+            return Err(error);
+        }
+        let font = CreateFontW(-scale(15), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+        if !font.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, font as isize);
+            for child in [label, edit, copy, close] {
+                SendMessageW(child, WM_SETFONT, font as usize, 0);
+            }
+        }
+        Ok(hwnd)
+    }
+}
+
+pub(super) fn show_failure(message: &str) -> io::Result<()> {
+    unsafe {
+        let hwnd = failure_window(message)?;
+        ShowWindow(hwnd, SW_SHOW);
+        SetFocus(GetDlgItem(hwnd, FAILURE_EDIT as i32));
+        let mut msg = MSG::default();
+        while IsWindow(hwnd) != 0 {
+            let result = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if result == -1 {
+                let error = io::Error::last_os_error();
+                DestroyWindow(hwnd);
+                return Err(error);
+            }
+            if result == 0 {
+                DestroyWindow(hwnd);
+                PostQuitMessage(msg.wParam as i32);
+                break;
+            }
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn failure(e: &io::Error, action: Action, report: &Report) -> Failure {
     let mut summary = if report.counts.network == files::Network::Checking {
         if e.kind() == io::ErrorKind::WouldBlock {
-            tr("Kurulumun sürücüsü hâlâ kullanımda. Ortak sürücüler durdurulmadı. Kullanan uygulamaları kapatıp Kaldır’ı yeniden seçin.",
-                "This installation’s driver is still in use. Shared drivers were not stopped. Close the applications using it and select Uninstall again.").to_owned()
+            tr("Kurulumun sürücüsü hâlâ kullanımda. Ortak sürücüler durdurulmadı. Kullanan uygulamaları kapatın ve önce İnternetimi geri getir’i seçin.",
+                "This installation’s driver is still in use. Shared drivers were not stopped. Close the applications using it and select Restore my internet first.").to_owned()
         } else {
             format!("{}\n{}", tr("Paket işçisi veya geçici DNS kurallarının temizliği doğrulanamadı. İnternetimi geri getir’i seçin.",
                 "Could not verify packet worker or temporary DNS cleanup. Select Restore my internet."), reason(e))
@@ -346,6 +471,25 @@ pub(super) fn failure(e: &io::Error, action: Action, report: &Report) -> Failure
     };
     if let Some(version) = files::recovered_version() {
         summary.push_str(&format!("\n{}: {version}", tr("Doğrulanan kurtarılmış sürüm", "Verified recovered version")));
+    }
+    let recovered = files::recovery_completed() && files::RecoveryIssue::from_error(e).is_none();
+    if (!cancelled(e) && !recovered) || report.progress.original.is_some() {
+        use routeleap::support::setup_info;
+        if let Some((step, kind, os)) = report.progress.original {
+            summary.push_str(tr(
+                "\nÖnce geri alma sorununu çözün. Yeni kurulum başlatmayın; kurucuda İşlemi kurtar seçeneğine bakın.",
+                "\nResolve rollback first. Do not start another installation; check setup for Recover transaction.",
+            ));
+            if kind == io::ErrorKind::Interrupted || os == Some(1223) {
+                summary.push_str(tr("\nİlk işlem iptal edildi.", "\nOriginal operation cancelled."));
+            } else {
+                summary.push_str(tr("\n\nİlk hata\n", "\n\nOriginal error\n"));
+                summary.push_str(&setup_info(step, kind, os, turkish()));
+            }
+            summary.push_str(tr("\n\nGeri alma hatası", "\n\nRollback error"));
+        }
+        summary.push('\n');
+        summary.push_str(&setup_info(report.progress.step, e.kind(), e.raw_os_error(), turkish()));
     }
     if action == Action::Restore {
         summary.push('\n');

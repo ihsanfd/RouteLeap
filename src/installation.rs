@@ -5,6 +5,7 @@ mod files;
 mod ui;
 
 use files::{Counts, Probe, Shortcut, State};
+use routeleap::support::{self, Step};
 
 use crate::paths::{folder, hr, invalid, wide};
 use std::ffi::{OsStr, OsString};
@@ -402,6 +403,7 @@ struct Report {
     stopped: bool,
     restored: bool,
     phase: &'static str,
+    progress: files::Progress,
 }
 
 impl Report {
@@ -504,8 +506,10 @@ fn restore(user: &ShellUser, panel: &Path, report: &mut Report) -> io::Result<()
 }
 
 fn perform(request: Request, view: Option<View>, maintenance: bool, report: &mut Report) -> io::Result<()> {
+    report.progress.step = Step::Lock;
     report.phase = tr("Bakım kimliği ve işlem kilidi", "Maintenance identity and setup lock");
     let _lock = cache::exclusive(maintenance)?;
+    report.progress.step = Step::Inventory;
     report.phase = tr("Kurulum envanteri ve hizmet", "Installation inventory and service");
     if request.action == Action::Restore {
         if view.is_none() || request.erase {
@@ -519,7 +523,11 @@ fn perform(request: Request, view: Option<View>, maintenance: bool, report: &mut
         };
         if !allowed { return Err(io::ErrorKind::InvalidData.into()); }
     }
-    if request.action == Action::Recover { return files::recover_only(); }
+    if request.action == Action::Recover {
+        report.progress.step = Step::Rollback;
+        return files::recover_only();
+    }
+    report.progress.step = Step::Account;
     report.phase = tr("Etkin Windows hesabı", "Interactive Windows account");
     let user = if view.is_some() || request.action == Action::Remove {
         let user = ShellUser::current()?;
@@ -530,14 +538,16 @@ fn perform(request: Request, view: Option<View>, maintenance: bool, report: &mut
     } else { None };
     let panel = panel_path()?;
     if request.action == Action::Restore {
+        report.progress.step = Step::Restore;
         return restore(user.as_ref().unwrap(), &panel, report);
     }
     let install = request.action != Action::Remove;
-    report.phase = tr("Korumalı bakım aracı ve Windows kaydı", "Protected maintenance tool and Windows registration");
+    report.phase = tr("Kurulum ve bakım", "Installation and maintenance");
     if install {
-        let result = files::install();
+        let result = files::install(&mut report.progress);
         report.install_result(result, files::installation_committed())?;
     } else {
+        report.progress.step = Step::Remove;
         if files::probe()?.state == State::Interrupted {
             report.phase = tr(
                 "Önce çevrimdışı kurucuda İşlemi kurtar’ı seçin",
@@ -567,6 +577,7 @@ fn perform(request: Request, view: Option<View>, maintenance: bool, report: &mut
         }
         report.registration_clear = true;
     }
+    report.progress.step = Step::Preferences;
     if install && let (Some(before), Some(user)) = (view, user) {
         user.with_user(|| {
             if matches!(before.desktop, Some(Shortcut::Owned | Shortcut::Missing))
@@ -596,7 +607,11 @@ fn execute(request: Request, view: Option<View>, maintenance: bool) -> io::Resul
     }
     if let Err(error) = result {
         let summary = ui::failure(&error, request.action, &report);
-        return Err(io::Error::new(error.kind(), summary));
+        // Wrapping the display text discards raw OS 1223. Keep its meaning.
+        let kind = if ui::cancelled(&error) && report.progress.original.is_none() {
+            io::ErrorKind::Interrupted
+        } else { error.kind() };
+        return Err(io::Error::new(kind, summary));
     }
     if view.is_none() && report.counts.desktop_unverified {
         message(&ui::removed(&report), MB_OK | MB_ICONINFORMATION);
@@ -667,10 +682,15 @@ pub fn run(args: &[String]) -> io::Result<()> {
         let summary = if let Some(summary) = error.get_ref().and_then(|e| e.downcast_ref::<ui::Failure>()) {
             summary.to_string()
         } else {
-            ui::reason(error).to_owned()
+            let reason = ui::reason(error);
+            if ui::cancelled(error) { reason.to_owned() } else {
+                format!("{reason}\n{}", support::setup_info(Step::Setup, error.kind(), error.raw_os_error(), turkish()))
+            }
         };
-        let icon = if files::recovery_completed() || ui::cancelled(error) { MB_ICONINFORMATION } else { MB_ICONERROR };
-        message(&summary, MB_OK | icon);
+        if ui::show_failure(&summary).is_err() {
+            let icon = if files::recovery_completed() || ui::cancelled(error) { MB_ICONINFORMATION } else { MB_ICONERROR };
+            message(&summary, MB_OK | icon);
+        }
     }
     result
 }

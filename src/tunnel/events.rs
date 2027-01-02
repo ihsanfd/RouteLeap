@@ -188,7 +188,7 @@ fn format_timeline(journal: &Journal, english: bool) -> String {
             "Direct TCP reset during TLS startup",
         ),
     ];
-    const FAILURES: [&str; 20] = [
+    const FAILURES: [&str; 22] = [
         "other",
         "WireSock",
         "NRPT",
@@ -209,11 +209,16 @@ fn format_timeline(journal: &Journal, english: bool) -> String {
         "dns-activation",
         "physical-dns",
         "ipv4-required",
+        "tunnel-endpoint",
+        "network-changed",
     ];
     let label = |pair: &(&'static str, &'static str)| if english { pair.1 } else { pair.0 };
     let mut text = String::from(if english { "Local events (UTC, newest first)\r\n" } else { "Yerel olaylar (UTC, son olay önce)\r\n" });
     if journal.failed { text.push_str(if english { "History not saved.\r\n" } else { "Geçmiş kaydedilemedi.\r\n" }); }
     let today = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
+    // One historical reference per code, not a recommendation to act now.
+    // All unknown on-disk values share the last slot.
+    let mut recorded = [false; FAILURES.len() + 1];
     for row in journal.rows.iter().rev() {
         let t = row.time;
         let day = (t / 86_400_000) as i64 - today as i64;
@@ -234,9 +239,27 @@ fn format_timeline(journal: &Journal, english: bool) -> String {
             }
         } else if row.kind == Event::Failure as u8 {
             let failure = FAILURES.get((d >> 32) as usize).unwrap_or(&"unknown");
-            let _ = write!(text, "{}: {failure} ({})\r\n", label(&LABELS[row.kind as usize]), d as u32);
+            recorded[((d >> 32) as usize).min(FAILURES.len())] = true;
+            let code = crate::support::connection(d >> 32);
+            let _ = write!(text, "{}: {failure} ({}) · {code}\r\n", label(&LABELS[row.kind as usize]), d as u32);
+        } else if row.kind == Event::Blocked as u8 {
+            recorded[d.min(FAILURES.len() as u64) as usize] = true;
+            let _ = write!(text, "{}: {}\r\n", label(&LABELS[row.kind as usize]), crate::support::connection(d));
         } else {
             let _ = write!(text, "{}: {d}\r\n", label(LABELS.get(row.kind as usize).unwrap_or(&LABELS[0])));
+        }
+    }
+    if recorded.contains(&true) {
+        text.push_str(if english {
+            "\r\nHistory only · If a fault recurs, follow the current recovery warning first.\r\n"
+        } else {
+            "\r\nGeçmiş · Hata tekrarlanırsa önce güncel kurtarma uyarısını uygula.\r\n"
+        });
+        for (id, seen) in recorded.into_iter().enumerate() {
+            if seen {
+                let _ = write!(text, "{}: {}\r\n", crate::support::connection(id as u64),
+                    crate::support::connection_action(id as u64, !english));
+            }
         }
     }
     text

@@ -39,10 +39,33 @@ pub(super) unsafe fn focus_home(hwnd: HWND, app: &App) {
 pub(super) unsafe fn render(hwnd: HWND, snapshot: Snapshot, profile: bool, saved: bool) {
     unsafe {
         text(GetDlgItem(hwnd, STATUS as _), &presentation::title(snapshot));
-        text(GetDlgItem(hwnd, DETAILS as _), presentation::detail(snapshot, profile, saved));
+        let detail = presentation::detail(snapshot, profile, saved);
+        let recovery = presentation::recovery(snapshot);
+        if let Some(cause) = presentation::current_fault(snapshot) {
+            let code = routeleap::support::connection(cause as u64);
+            let mut heading = code.to_owned();
+            if snapshot.reconciliation == Some(false) && cause != Failure::RollbackUnconfirmed {
+                heading.push_str(" · ");
+                heading.push_str(routeleap::support::connection(Failure::RollbackUnconfirmed as u64));
+            }
+            heading.push_str(tr(" · Çözüm: Oturum raporu", " · Next steps: Session report"));
+            heading.push_str("\r\n");
+            // Two short lines fit this static label. The full steps are in
+            // the scrollable report; recovery must be visible here as well.
+            heading.push_str(if recovery && snapshot.failure == Failure::Storage {
+                tr("Durdurma kaydedilemedi. Önce İnternetimi geri getir’i seç.",
+                    "Stop not saved. Select Restore my internet first.")
+            } else if recovery {
+                tr("Önce İnternetimi geri getir’i seç.", "Select Restore my internet first.")
+            } else {
+                detail.split_inclusive(". ").next().unwrap_or(detail).trim_end()
+            });
+            text(GetDlgItem(hwnd, DETAILS as _), &heading);
+        } else {
+            text(GetDlgItem(hwnd, DETAILS as _), detail);
+        }
         let toggle = GetDlgItem(hwnd, TOGGLE as _);
         text(toggle, presentation::action(snapshot, profile, saved));
-        let recovery = presentation::recovery(snapshot);
         let enabled = !recovery && (snapshot.state != State::Stopping || snapshot.wanted);
         if !enabled && GetFocus() == toggle {
             SetFocus(GetDlgItem(hwnd, RECOVER as _));

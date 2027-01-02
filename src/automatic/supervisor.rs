@@ -734,6 +734,11 @@ pub(super) fn worker(id: u128, panel_pid: u32) -> io::Result<()> {
     }
     let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
     let signal = event.clone();
+    // Pin the same stop-only object while the guardian owns the session.
+    // The command reader must not depend on a responsive packet loop or
+    // look up a potentially reused name after the controller disappears.
+    #[cfg(feature = "desktop")]
+    let control_stop = watchdog::open_marker(watchdog::STOP_EVENT)?;
     let (tx, input) = mpsc::sync_channel(1);
     thread::Builder::new().spawn(move || {
         while reader.read_exact(&mut command).is_ok() {
@@ -754,6 +759,10 @@ pub(super) fn worker(id: u128, panel_pid: u32) -> io::Result<()> {
         }
         // The L3 loop also watches pipe EOF; wake it for a cooperative drain.
         // Without renewals both independent hard deadlines still apply.
+        #[cfg(feature = "desktop")]
+        unsafe {
+            SetEvent(control_stop.as_raw_handle());
+        }
         #[cfg(feature = "dev-live")]
         if !bridge {
             revoke();
