@@ -2,7 +2,7 @@
 
 **Route one website through WireGuard without tunneling your entire browser.** Keep your game on its usual connection, or send a whole app through the tunnel. RouteLeap is a native Windows app written in Rust. It collects no analytics.
 
-**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/RouteLeap-0.4.3-Setup.exe)** · 7.91 MB · [Release notes for 0.4.3](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.3) · [Verify your download](#verify-your-download) · [Linux preview](#linux-preview)
+**[Download for Windows x64](https://github.com/ihsanfd/RouteLeap/releases/download/v0.4.3/RouteLeap-0.4.3-Setup.exe)** · 7.91 MB · [Release notes for 0.4.3](https://github.com/ihsanfd/RouteLeap/releases/tag/v0.4.3) · [Verify your download](#verify-your-download) · [Linux preview](#linux-preview) · [Windows error codes and troubleshooting (Turkish)](docs/errors.md)
 
 <p align="center">
   <img src="docs/routeleap-windows.png" width="480" alt="RouteLeap for Windows before connecting, with Smart learning on and no saved routes">
